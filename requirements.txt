@@ -1,0 +1,4 @@
+web3==8.0.0
+eth-account==0.14.0
+python-telegram-bot[job-queue]==22.8
+tzdata==2026.6
