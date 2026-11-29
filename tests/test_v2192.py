@@ -76,7 +76,7 @@ def fmt_time(dt):
 
 def jobs_fixture():
     return {
-        5: {"id": 5, "status": "scheduled", "chain": "robinhood", "contract": NFT, "name": "Doodle Mob",
+        5: {"id": 5, "status": "scheduled", "chain": "robinhood", "contract": NFT, "name": "Sample Collection",
             "start_utc": (now + timedelta(minutes=30)).isoformat()},
         6: {"id": 6, "status": "failed", "chain": "robinhood", "contract": NFT,
             "start_utc": now.isoformat()},
@@ -104,7 +104,7 @@ check("another chain is separate", [j for j, _ in fd("base", NFT)] == [9]
 check("contract match ignores case", [j for j, _ in fd("robinhood", NFT.upper().replace("0X", "0x"))] == [5])
 txt = ns["_dup_block_text"](fd("robinhood", NFT), "robinhood")
 check("refusal names the live job and says not armed",
-      txt.startswith("⛔ Not armed") and "Job #5 (Doodle Mob)" in txt and "Replace" in txt)
+      txt.startswith("⛔ Not armed") and "Job #5 (Sample Collection)" in txt and "Replace" in txt)
 ns["jobs"][5]["status"] = "firing"
 d_fire = fd("robinhood", NFT)
 check("firing job: no Replace offered", ns["_dup_blocks_replace"](d_fire)

@@ -74,12 +74,12 @@ check("a firing job blocks on its own chain only",
       sb("base", W[2]["address"]) == 3 and sb("robinhood", W[2]["address"]) is None)
 
 ns["jobs"] = {
-    3: {"status": "done", "name": "teset", "finished_utc": "2026-11-23T06:45:00",
+    3: {"status": "done", "name": "sample", "finished_utc": "2026-12-02T06:45:00",
         "rpc_result_lines": ["[rpc-result] job #3 wallet 1 try 0 endpoint=https://sequencer.mainnet.chain.robinhood.com result=accepted latency_ms=106.8 warm=1",
                              "[rpc-result] job #3 wallet 1 try 0 endpoint=https://robinhood-mainnet.g.alchemy.com result=accepted latency_ms=181.0 warm=1"],
         "fire_stages_lines": ["[fire-stages] job #3 wallet 1 try 0 states=0.0ms total=0.9ms"],
         "block_ts_minus_start": [{"wallet": 1, "block": 121218124, "delta_seconds": 0}]},
-    4: {"status": "done", "name": "next", "finished_utc": "2026-11-24T06:45:00",
+    4: {"status": "done", "name": "next", "finished_utc": "2026-12-03T06:45:00",
         "fire_metrics": [{"wallet": 1, "open_to_send_ms": 1.2, "open_to_accept_ms": 110.0,
                           "accepted_via": "https://sequencer.mainnet.chain.robinhood.com",
                           "block": 5, "pos": 1, "minted": True}],

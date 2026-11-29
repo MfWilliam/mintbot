@@ -63,15 +63,15 @@ NFT = "0x" + "11" * 20
 BIG = "1" * 78
 now = datetime.now(timezone.utc)
 JOBS = {
-    3: {"id": 3, "status": "done", "chain": "robinhood", "contract": NFT, "name": "teset <b>&",
-        "wallets": [W1], "start_utc": now.isoformat(), "finished_utc": "2026-11-23T06:45:00",
+    3: {"id": 3, "status": "done", "chain": "robinhood", "contract": NFT, "name": "sample <b>&",
+        "wallets": [W1], "start_utc": now.isoformat(), "finished_utc": "2026-12-02T06:45:00",
         "result": f"wallet 1 (0x1111...1111): MINTED #113 tx 0x{'b1' * 32} (https://x/tx/0x{'b1' * 32})"},
     7: {"id": 7, "status": "scheduled", "chain": "robinhood", "contract": NFT, "name": "N" * 60,
         "wallets": [W1], "start_utc": (now + timedelta(hours=1)).isoformat(), "qty": 1, "price_eth": 0},
     8: {"id": 8, "status": "firing", "chain": "robinhood", "contract": NFT, "name": "hot",
         "wallets": [W1], "start_utc": now.isoformat()},
     9: {"id": 9, "status": "failed", "chain": "robinhood", "contract": NFT, "name": "lost",
-        "wallets": [W1], "start_utc": now.isoformat(), "finished_utc": "2026-11-22T06:45:00",
+        "wallets": [W1], "start_utc": now.isoformat(), "finished_utc": "2026-12-01T06:45:00",
         "result": "wallet 1 (0x1111...1111): FAILED after 3 tries. Last error: sold out"},
 }
 marked = {}
@@ -155,7 +155,7 @@ check("stale hsend shows 'list is old'", "old" in ns["_scr_hsend"]("deadbeef")[0
 
 # ---- no full addresses, escaping
 home_html = ns["_ui_clean"](ns["_scr_hist"]()[0])
-check("HTML-escapes collection names", "teset &lt;b&gt;&amp;" in home_html and "<b>&" not in home_html)
+check("HTML-escapes collection names", "sample &lt;b&gt;&amp;" in home_html and "<b>&" not in home_html)
 check("wallet screens never show a full address",
       W1 not in ns["_ui_clean"](ns["_scr_wallet"](1, WALLETS[0])[0])
       and "0x1111…1111" in ns["_scr_wallets"]()[0])
@@ -216,7 +216,7 @@ ns["_blockscout_nfts"] = lambda chain, addr: []
 check("holdings: an NFT sent away is not listed", ns["_holdings"]()[0] == [])
 ns["_source_busy"] = lambda chain, addr: 7
 ok, text, url = ns["_hold_send"]({"chain": "robinhood", "contract": NFT, "token_id": "113",
-                                  "addr": W1, "wallet_no": 1, "name": "teset"})
+                                  "addr": W1, "wallet_no": 1, "name": "sample"})
 check("NFT send refused while that wallet's job fires soon", not ok and "job #7" in text)
 
 # ---- fire result
@@ -230,7 +230,7 @@ job = dict(JOBS[3], fire_metrics=[{"wallet": 1, "open_to_send_ms": 0.9, "open_to
            block_ts_minus_start=[{"wallet": 1, "delta_seconds": 0}])
 fh, frows = ns["_fire_result_html"](job, 3, states, ns["CHAINS"]["robinhood"], True,
                                     ["[fire-stages] total=0.9ms", "[rpc-result] <x>"])
-check("fire result: bold headline with escaped name", fh.startswith("✅ <b>Job #3 · teset &lt;b&gt;&amp; · MINTED</b>"))
+check("fire result: bold headline with escaped name", fh.startswith("✅ <b>Job #3 · sample &lt;b&gt;&amp; · MINTED</b>"))
 check("fire result: facts line", "send +0.9ms · accepted 107ms (sequencer) · landed +0s · pos 1" in fh)
 check("fire result: debug lines in a collapsed quote, escaped",
       "<blockquote expandable>[fire-stages] total=0.9ms\n[rpc-result] &lt;x&gt;</blockquote>" in fh)

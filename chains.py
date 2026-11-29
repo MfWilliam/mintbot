@@ -4,15 +4,13 @@
 # needs to change. Each entry needs:
 #   chain_id : the number the chain uses (MetaMask shows it too)
 #   rpcs     : public RPC URLs for the chain, in order. The bot tries
-#              : each one until one answers (v2.10 fallbacks). Verified
-#              : live 2026-11-14: Base has 3 working, Arbitrum and
-#              : HyperEVM 2 each. Robinhood has 2 since v2.16.7: the
-#              : official endpoint plus PublicNode (verified live
-#              : 2026-11-16, chain ID 4663, ~0.4-0.9s per call, same
-#              : speed as the official one; its value is failover,
-#              : not speed). Blockmachine's free endpoint was tried
-#              : and rejected the same day: it answered but took
-#              : 13s and 152s for a chainId call.
+#              : each one until one answers (v2.10 fallbacks). Each
+#              : chain has 2-3 working public RPCs. Robinhood has 2
+#              : since v2.16.7: the official endpoint plus PublicNode
+#              : (chain ID 4663, ~0.4-0.9s per call, same speed as
+#              : the official one; its value is failover, not speed).
+#              : Blockmachine's free endpoint was tried and rejected:
+#              : it answered but took 13s and 152s for a chainId call.
 #   send_only_rpcs : endpoints that take transactions but answer no
 #              : reads (sequencer endpoints). Used for broadcasting
 #              : only, never for chainId / balance / sim / clock reads.
@@ -47,8 +45,7 @@ CHAINS = {
             "https://robinhood-rpc.publicnode.com",
         ],
         # (v2.17.12) Read-lag-prone RPCs: the official endpoint lags
-        # ~6-10 blocks behind Alchemy (measured Nov 2026, still ~10
-        # behind on the Nov 20 probe), so until the probe proves it
+        # ~6-10 blocks behind Alchemy, so until the probe proves it
         # fresh it must not win the read ranking over PublicNode:
         # nonces and fees read from a stale block are the wrong
         # numbers for a race. Still a broadcast destination and a
@@ -81,9 +78,9 @@ CHAINS = {
         ],
         # Sequencer endpoint, blast-only (see Robinhood above).
         # Defined but DISABLED and unverified: it closed the
-        # connection without a response when probed from this VM
-        # on 2026-11-16, and wallet 1 holds 0 gas on Base, so no
-        # send test is possible until a Base wallet is funded.
+        # connection without a response when probed, and no Base
+        # wallet holds gas yet, so no send test is possible until
+        # a Base wallet is funded.
         "send_only_rpcs": [
             "https://mainnet-sequencer.base.org",
         ],
@@ -145,7 +142,7 @@ CHAINS = {
 }
 
 # Default mint function selector: mint(uint256) -> 0xa0712d68.
-# Most of the free mints Will chases use this shape. If a mint uses a
+# Most free mints use this shape. If a mint uses a
 # different function, pass --selector 0x........ to /mint.
 DEFAULT_MINT_SELECTOR = "0xa0712d68"
 
