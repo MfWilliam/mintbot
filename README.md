@@ -20,6 +20,82 @@ python tests/test_v2193.py
 A release is one commit, and the changelog below is the release
 history.
 
+## Setup (do once, ~15 minutes)
+
+### 1. Make a mint wallet
+
+1. In MetaMask, create a **brand new wallet** just for minting.
+   Call it "MintBot" so you never mix it up with your main wallet.
+2. Add the Robinhood Chain network to MetaMask:
+   - Network name: `Robinhood Chain`
+   - RPC URL: `https://rpc.mainnet.chain.robinhood.com`
+   - Chain ID: `4663`
+   - Currency symbol: `ETH`
+   - Block explorer: `https://robinhoodchain.blockscout.com`
+   (Base, Arbitrum and HyperEVM work the same way, and the details are
+   in `chains.py` if you want to add them to MetaMask too.)
+3. Send a **small** amount of ETH to this new wallet on Robinhood
+   Chain, just enough for gas and any mint you plan (free mints only
+   need gas, which is tiny, about 0.02 gwei).
+4. In MetaMask, export this wallet's **private key** (Account details
+   → Show private key). You will need it in the next step. Never
+   share it with anyone, never paste it in a chat.
+
+### 2. Run it somewhere
+
+**On a host (recommended).** Any small Python host works. The bot
+is one process and fits in ~256 MB, so a free tier is enough.
+Upload the repo files, set these four values in the host's
+environment settings, and set the start file to `mintbot.py`:
+
+```
+BOT_TOKEN=your token from @BotFather
+PRIVATE_KEY=the mint wallet's private key from step 1
+OWNER_ID=your Telegram user id (message @userinfobot, it replies with "Id")
+MAIN_WALLET=your main wallet address
+```
+
+Only your Telegram id can use the bot. Anyone else messaging it
+gets silence.
+
+**On your own machine.** Install **Python 3.14** (64-bit) from
+python.org. Do NOT use Python 3.15 yet. The web3 library's `ckzg`
+piece has no ready-made install for 3.15, and the install fails
+trying to build it. On the first install screen, tick
+**"Add python.exe to PATH"**. Check it with `py -3.14 --version`
+(Windows) or `python3.14 --version`. Copy the repo files somewhere
+simple, e.g. your Desktop, then install the libraries:
+
+```
+cd %USERPROFILE%\Desktop\mintbot
+py -3.14 -m pip install -r requirements.txt
+```
+
+(Use `py -3.14 -m pip`, not plain `pip`. Windows can have more than
+one Python, and this makes sure the libraries land in the 3.14 one
+that will run the bot. On macOS/Linux the same command is
+`python3.14 -m pip install -r requirements.txt`. If the folder is
+somewhere else, use that path instead. If pip complains about
+permissions, use a virtual environment instead: `py -3.14 -m venv
+venv`, then `venv\Scripts\activate`, then install again, and
+activate it every time before starting the bot.)
+
+Then copy `.env.example` to a new file called `.env` (same folder)
+and fill in the four lines above. The file must be called exactly
+`.env`, not `main.env` or `.env.txt`. If the bot says it cannot
+find `.env`, check the real name in the terminal.
+
+Start it with:
+
+```
+py -3.14 mintbot.py
+```
+
+### 3. Check it
+
+Open Telegram, find your bot, send `/start`. If it replies, you
+are live.
+
 ## Multi-wallet (v2.7+)
 
 One job can fire once from **each** mint wallet, so a 1-per-wallet
@@ -240,82 +316,6 @@ bot on the host, that clears any stuck flow.
 - It has to be running when a mint is due. Most people run it on a
   small host; it also runs on your own machine, but then that machine
   has to be on and awake, or the bot sleeps with it.
-
-## Setup (do once, ~15 minutes)
-
-### 1. Make a mint wallet
-
-1. In MetaMask, create a **brand new wallet** just for minting.
-   Call it "MintBot" so you never mix it up with your main wallet.
-2. Add the Robinhood Chain network to MetaMask:
-   - Network name: `Robinhood Chain`
-   - RPC URL: `https://rpc.mainnet.chain.robinhood.com`
-   - Chain ID: `4663`
-   - Currency symbol: `ETH`
-   - Block explorer: `https://robinhoodchain.blockscout.com`
-   (Base, Arbitrum and HyperEVM work the same way, and the details are
-   in `chains.py` if you want to add them to MetaMask too.)
-3. Send a **small** amount of ETH to this new wallet on Robinhood
-   Chain, just enough for gas and any mint you plan (free mints only
-   need gas, which is tiny, about 0.02 gwei).
-4. In MetaMask, export this wallet's **private key** (Account details
-   → Show private key). You will need it in the next step. Never
-   share it with anyone, never paste it in a chat.
-
-### 2. Run it somewhere
-
-**On a host (recommended).** Any small Python host works. The bot
-is one process and fits in ~256 MB, so a free tier is enough.
-Upload the repo files, set these four values in the host's
-environment settings, and set the start file to `mintbot.py`:
-
-```
-BOT_TOKEN=your token from @BotFather
-PRIVATE_KEY=the mint wallet's private key from step 1
-OWNER_ID=your Telegram user id (message @userinfobot, it replies with "Id")
-MAIN_WALLET=your main wallet address
-```
-
-Only your Telegram id can use the bot. Anyone else messaging it
-gets silence.
-
-**On your own machine.** Install **Python 3.14** (64-bit) from
-python.org. Do NOT use Python 3.15 yet. The web3 library's `ckzg`
-piece has no ready-made install for 3.15, and the install fails
-trying to build it. On the first install screen, tick
-**"Add python.exe to PATH"**. Check it with `py -3.14 --version`
-(Windows) or `python3.14 --version`. Copy the repo files somewhere
-simple, e.g. your Desktop, then install the libraries:
-
-```
-cd %USERPROFILE%\Desktop\mintbot
-py -3.14 -m pip install -r requirements.txt
-```
-
-(Use `py -3.14 -m pip`, not plain `pip`. Windows can have more than
-one Python, and this makes sure the libraries land in the 3.14 one
-that will run the bot. On macOS/Linux the same command is
-`python3.14 -m pip install -r requirements.txt`. If the folder is
-somewhere else, use that path instead. If pip complains about
-permissions, use a virtual environment instead: `py -3.14 -m venv
-venv`, then `venv\Scripts\activate`, then install again, and
-activate it every time before starting the bot.)
-
-Then copy `.env.example` to a new file called `.env` (same folder)
-and fill in the four lines above. The file must be called exactly
-`.env`, not `main.env` or `.env.txt`. If the bot says it cannot
-find `.env`, check the real name in the terminal.
-
-Start it with:
-
-```
-py -3.14 mintbot.py
-```
-
-### 3. Check it
-
-Open Telegram, find your bot, send `/start`. If it replies, you
-are live.
 
 ## Using it - buttons (easiest)
 
