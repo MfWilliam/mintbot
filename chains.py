@@ -145,7 +145,7 @@ CHAINS = {
 }
 
 # Default mint function selector: mint(uint256) -> 0xa0712d68.
-# Most of the free mints this bot chases use this shape. If a mint uses a
+# Most of the free mints Will chases use this shape. If a mint uses a
 # different function, pass --selector 0x........ to /mint.
 DEFAULT_MINT_SELECTOR = "0xa0712d68"
 

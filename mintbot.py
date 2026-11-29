@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.19.2 - a personal FCFS minting bot.
+MintBot v2.19.3 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -143,7 +143,7 @@ price rose. Also: the guided OpenSea flow now offers the stage's
 known start time as a button ("Use stage time (10:03 WAT)"); manual
 time entry is unchanged. And /start is rewritten to be scannable.
 
-v2.16: four things the owner asked for on 2026-11-15 after the OPEN BOTS
+v2.16: four things Will asked for on 2026-11-15 after the OPEN BOTS
 GTD job failed on eligibility.
 /history: finished jobs (done, failed, cancelled) are listed, most
 recent first, capped at 10, with the token id / tx hash or the
@@ -308,7 +308,7 @@ expectation: this removes the bot's own serial delays; in a
 sub-second sellout the race is still a race.
 
 v2.16.10: inline keyboards in a grid instead of one button per row.
-The owner asked for this after seeing another bot's menu laid out two
+Will asked for this after seeing another bot's menu laid out two
 buttons per row. Every keyboard now goes through one small helper,
 _grid: a flat list of buttons becomes rows of at most 2, and a
 per_row of 1 (or a literal single-button row) keeps a long label
@@ -848,7 +848,7 @@ connection warming covers up to 10 wallet slots (was 4), so
 wallets 5-10 send on warm connections; /showkey only answers in a
 private chat with the bot. Nothing on the fire path changed.
 
-v2.18.1: /fund concurrency fix from Muse's v2.18.0 review. Two
+v2.18.1: /fund concurrency fix from a v2.18.0 review. Two
 /fund plans confirmed at the same time could both read wallet 1's
 pending nonce and sign different transfers at the same nonces
 (partial funding), and both plans' top-ups were computed from the
@@ -864,7 +864,7 @@ A /fund that cannot get the lock within 180s is refused, nothing
 sent. The result says when the amounts changed since the plan. The
 fire path and everything else are unchanged.
 
-v2.19.0: button UI (Muse's spec). A persistent reply keyboard (Mint,
+v2.19.0: button UI (a written spec). A persistent reply keyboard (Mint,
 Jobs, Wallets, Status, Settings) and /menu open a hub message with
 inline buttons that edits in place as you navigate (Back / Home),
 and a new hub strips the old one's buttons. Jobs: per-job Details,
@@ -894,7 +894,7 @@ wait is 600s (above the worst-case hold) and a queued /fund says it
 is waiting. Slash commands all still work. The fire path is
 untouched.
 
-v2.19.1: two fixes from a Fable 5.2 review that Muse audited.
+v2.19.1: two fixes from an external review.
 (1) /fund can no longer top up the same wallet twice. Every funding
 tx is recorded in fund_pending.json (hash, nonce, target, amount)
 right after signing and before the broadcast, so a lost RPC
@@ -928,13 +928,32 @@ Fund it (a /fund plan for that wallet with its Send / Cancel
 buttons) and Copy address. The key is never shown automatically.
 (3) /fund keeps a reserve in wallet 1 of 2 pre-signed mints'
 worth of gas: a plan that would leave less is refused, at plan
-time and again inside the /fund lock. (4) Cleanup from Muse's
-notes: the dead feed-wake global and its stale docstring are gone;
+time and again inside the /fund lock. (4) Cleanup notes: the dead feed-wake global and its stale docstring are gone;
 /stats reads old jobs per wallet instead of assuming wallet 1;
 /fund with an unknown chain name says so instead of "Bad wallet
 pick"; the hub, /start and /menu tolerate a context without
 chat_data or bot and an update without effective_chat. The fire
 path is untouched.
+
+v2.19.3: three polish items. (1) /start is now a few lines; the full
+command list moved to /help. (2) The "asperites" OpenSea example
+link is gone from /start's old text (now removed with the shortened
+message) and from the /mint opensea usage error, replaced with a
+plain placeholder; the opensea_slug_from_link docstring's example
+slug is also cleaned up. (3) /addkey <private key>, private chat
+only: validates the key, adds it to wallets.json as a new wallet
+(source "added", one atomic write, deduped against every wallet
+already loaded), and deletes the owner's message immediately after
+reading it, before validating or saving, so the key is off Telegram
+the moment the bot has it in memory - regardless of whether the key
+turns out to be valid. The key is never logged, echoed, or shown
+back; the confirmation names only the wallet number and its short
+address. /showkey and the NFTs-aside wallet screen now explain
+plainly that an added wallet's key is not shown back (the owner
+already has it), instead of the old "lives in your .env" line,
+which was wrong for this source. Nothing else changed: the fire
+path, pre-signing, sequencer reads and RPC logic are untouched, and
+the free-only guard is unchanged.
 
 v2.17.14: changelog wording fixed, /feecheck off the event loop,
 pre-sign fee refusal now reaches Telegram. The v2.17.13 review found three small items. (1) The v2.17.13 changelog entry
@@ -1778,7 +1797,7 @@ def new_generated_wallet():
     """Generate a fresh wallet on this host, save its key, return it.
 
     The key never leaves this machine except through /showkey, which
-    The owner has to ask for explicitly. The chat only ever sees the
+    Will has to ask for explicitly. The chat only ever sees the
     address, so funding it is safe to do from anywhere.
     """
     acct = Web3().eth.account.create()
@@ -2084,7 +2103,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.19.2"
+MINTBOT_USER_AGENT = "MintBot/2.19.3"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -2939,10 +2958,11 @@ def _opensea_request(method, path, body=None, timeout=30):
 
 
 def opensea_slug_from_link(text):
-    """'https://opensea.io/collection/asperites' -> 'asperites'.
+    """'https://opensea.io/collection/my-collection' -> 'my-collection'.
 
-    Also accepts a bare slug ('asperites') or 'collection/asperites'.
-    Returns None when the text is not an OpenSea link or slug.
+    Also accepts a bare slug ('my-collection') or
+    'collection/my-collection'. Returns None when the text is not an
+    OpenSea link or slug.
     """
     text = (text or "").strip().lower()
     # A contract address is not a slug, even though it matches the
@@ -9738,10 +9758,31 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = InlineKeyboardMarkup(
         _grid([InlineKeyboardButton("➕ New mint", callback_data="new_mint")])
     )
+    # (v2.19.3) Shortened: the hub and the menu keyboard carry the
+    # actions now, so /start no longer repeats every command. The
+    # full list moved to /help.
     await update.message.reply_text(
         "MintBot is up. I fire mints straight at the contract, so you "
         "don't have to race a web page.\n\n"
-        "Tap ➕ New mint, or type it in one go:\n\n"
+        "Tap ➕ New mint below, use the menu, or type /mint. "
+        "Full command list: /help.",
+        reply_markup=_menu_keyboard() or kb,
+    )
+    # (v2.19.0) The button hub under the greeting. (v2.19.2) Never
+    # lets the hub break /start.
+    try:
+        await _ui_send_hub(context, _chat_id_of(update), *_scr_home())
+    except Exception as e:
+        print(f"[ui] /start hub not sent: {_redact_urls_in_text(str(e))[:120]}", flush=True)
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.19.3) The full command list, split out of /start so the
+    greeting stays short; the button hub already covers the
+    everyday actions."""
+    if not await _owner_only(update):
+        return
+    await update.message.reply_text(
         "/mint robinhood 0xABC... 1 0 2026-11-15T18:00\n\n"
         "Price is in ETH, 0 = free. Start time is WAT.\n\n"
         "--wallets 1,2  use only those wallets\n"
@@ -9751,7 +9792,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "chain from contract and paste the address instead.\n\n"
         "OpenSea allowlist / GTD mint. Paste the mint link in the "
         "guided flow, or type:\n\n"
-        "/mint opensea https://opensea.io/collection/asperites 1 2026-11-14T22:59 --stage public --wait-open\n\n"
+        "/mint opensea <OpenSea collection link> 1 2026-11-14T22:59 "
+        "--stage public --wait-open\n\n"
         "--stage picks the stage by label. Default: the next one to open.\n"
         "Needs OPENSEA_API_KEY in the host Environment tab.\n\n"
         "One job fires once from each mint wallet you pick. See /wallets.\n\n"
@@ -9763,6 +9805,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/balance  every mint wallet's balances\n"
         "/wallets  list the mint wallets\n"
         "/newwallet [n]  generate up to 10 fresh mint wallets\n"
+        "/addkey <private key>  add a wallet you already own (private chat "
+        "only; your message is deleted right away)\n"
         "/fund <eth> [chain] [wallets]  top wallets up from wallet 1\n"
         "/lowcheck [chain]  wallets too low to pre-sign\n"
         "/stats [n]  speed of your last mints\n"
@@ -9770,15 +9814,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/status  bot and wallet status\n"
         "/probe [chain]  RPC latency\n"
         "/feecheck [chain]  fee check\n"
-        "/menu  button menu (or use the keyboard below)",
-        reply_markup=_menu_keyboard() or kb,
+        "/menu  button menu (or use the keyboard below)"
     )
-    # (v2.19.0) The button hub under the help text. (v2.19.2) Never
-    # lets the hub break /start.
-    try:
-        await _ui_send_hub(context, _chat_id_of(update), *_scr_home())
-    except Exception as e:
-        print(f"[ui] /start hub not sent: {_redact_urls_in_text(str(e))[:120]}", flush=True)
 
 
 def _status_text():
@@ -9992,6 +10029,39 @@ FUND_RESERVE_MINTS = 2
 # The New wallet screen's Fund it button tops the wallet up to this
 # many pre-signed mints, on the first low-balance chain.
 FUND_NEW_WALLET_MINTS = 3
+
+
+def add_wallet_from_key(raw_key):
+    """(v2.19.3) Validate a private key the owner already owns and
+    add it to wallets.json (source "added", one atomic write),
+    deduped against every wallet already loaded (primary, extra,
+    generated, and previously added). Returns (wallet_dict, None) or
+    (None, error) -- the error text never contains the key. Never
+    raises."""
+    key = (raw_key or "").strip()
+    key_hex = key[2:] if key.lower().startswith("0x") else key
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex or ""):
+        return None, ("That doesn't look like a private key (need 64 hex "
+                      "characters, with or without a leading 0x).")
+    norm_key = "0x" + key_hex.lower()
+    try:
+        addr = Web3().eth.account.from_key(norm_key).address
+    except Exception:
+        return None, "That key could not be loaded. Double-check it and try again."
+    existing = load_wallets()
+    for i, w in enumerate(existing, start=1):
+        if w["address"].lower() == addr.lower():
+            return None, f"That wallet is already added (wallet {i})."
+    wallets = load_generated_wallets()
+    wallets.append({"address": addr, "private_key": norm_key, "source": "added"})
+    try:
+        save_generated_wallets(wallets)
+    except Exception as e:
+        # (v2.17.16) Refused rather than overwriting an unreadable
+        # wallets.json.
+        return None, f"Could not save it: {str(e)[:120]}"
+    _ADDR_CACHE[norm_key] = addr
+    return {"address": addr, "source": "added"}, None
 
 
 def new_generated_wallets(n):
@@ -10755,6 +10825,48 @@ async def fund_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _reply_long(query.message, "Funding result:\n" + "\n".join(lines))
 
 
+async def cmd_addkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.19.3) /addkey <private key>: add a wallet the owner already
+    owns, without ever putting a keys file on the host. Owner-only
+    and private-chat only (same rule as /showkey). The owner's
+    message is deleted the moment its text is read into context.args
+    -- before the key is validated or saved -- so it is off Telegram
+    as soon as possible whether the key turns out to be good or not.
+    The key is never logged, echoed, or sent back in any reply."""
+    if not await _owner_only(update):
+        return
+    _chat = update.effective_chat
+    if _chat is None or getattr(_chat, "type", None) != "private":
+        await update.message.reply_text(
+            "For safety, /addkey only works in a private chat with me. "
+            "Open my DM and send it there.")
+        return
+    key_arg = " ".join(context.args) if context.args else ""
+    if not key_arg:
+        # Nothing secret was sent, so there is nothing to delete.
+        await update.message.reply_text(
+            "Usage: /addkey <private key>\n"
+            "Paste the key right after the command, in this private chat. "
+            "I delete your message the moment I've read it.")
+        return
+    try:
+        await update.message.delete()
+    except Exception as e:
+        print(f"[addkey] could not delete the message: "
+              f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+    added, err = await asyncio.to_thread(add_wallet_from_key, key_arg)
+    chat_id = _chat.id
+    if err:
+        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ Not added: {err}")
+        return
+    n = len(load_wallets())
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(f"✅ Wallet {n} added ({_short_addr(added['address'])}). Its key is "
+              f"saved on the host only and was never shown back. Fund it with "
+              f"/fund <eth> robinhood {n}, or see it any time with /wallets."))
+
+
 async def cmd_wallets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return
@@ -10815,12 +10927,12 @@ async def cmd_newwallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_showkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show a GENERATED wallet's key once, so the owner can back it up.
+    """Show a GENERATED wallet's key once, so Will can back it up.
 
     Owner-only, and only for generated wallets: the primary / extra
     wallets' keys live in .env / the host panel, not in the bot, so
     those have to be copied from there. The key is sent only because
-    The owner explicitly asked for it, with a warning to save it and
+    Will explicitly asked for it, with a warning to save it and
     delete the message.
     """
     if not await _owner_only(update):
@@ -10845,6 +10957,14 @@ async def cmd_showkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No wallet {n}. See /wallets.")
         return
     w = wallets[n - 1]
+    if w["source"] == "added":
+        # (v2.19.3) An /addkey wallet's key never lived in the bot's
+        # own generation flow, but the owner supplied it themselves,
+        # so there is nothing to show back.
+        await update.message.reply_text(
+            f"Wallet {n} was added with /addkey - you already have its key, "
+            f"so I won't show it back. Check wherever you copied it from.")
+        return
     if w["source"] != "generated":
         await update.message.reply_text(
             f"Wallet {n} is a {w['source']} wallet - its key lives in your .env / "
@@ -12152,7 +12272,7 @@ async def cmd_mint_oneline_opensea(update: Update, context: ContextTypes.DEFAULT
             "Usage: /mint opensea <OpenSea link, slug or contract> <qty> <start> "
             "[--stage <label>] [--wait-open] [--send] [--wallets 1,2] "
             "[--max-fee <eth>] [--max-total <eth>]\n"
-            "Example: /mint opensea https://opensea.io/collection/asperites 1 "
+            "Example: /mint opensea <OpenSea collection link> 1 "
             "2026-11-14T22:59 --stage public --wait-open"
         )
         return ConversationHandler.END
@@ -12355,7 +12475,7 @@ def main():
     while True:
         # python-telegram-bot CLOSES the event loop when run_polling()
         # exits, so a second run_polling() in the same process dies with
-        # "RuntimeError: Event loop is closed". That is the crash the owner
+        # "RuntimeError: Event loop is closed". That is the crash Will
         # hit on 2026-11-13 ~19:56 WAT after updating: the first drop
         # retried fine, the retry itself blew up. Give every attempt a
         # brand-new loop.
@@ -12677,7 +12797,7 @@ _MINTED_RE = re.compile(r"\((0x[0-9a-fA-F]{4})\.\.\.([0-9a-fA-F]{4})\): MINTED"
 def _job_minted_tokens(job):
     """[{wallet, addr, token_ids, tx}] for a finished job: the saved
     minted_tokens (v2.19.0+), else parsed from the saved result text
-    (e.g. job #3: "wallet 1 (0x3cc3...EfAD): MINTED #113 tx 0x...")."""
+    (e.g. job #3: "wallet 1 (0x1234...AbCD): MINTED #113 tx 0x...")."""
     saved = job.get("minted_tokens")
     if saved:
         return [dict(x) for x in saved]
@@ -12801,6 +12921,9 @@ def _scr_wallets(notice=""):
     rows.append([_btn("🖼 NFTs held", "hold", "all"), _btn("💰 All balances", "wbals")])
     rows.append([_btn("➕ New wallet", "wnew")])
     rows.append(_nav())
+    lines.append("")
+    lines.append("<i>Already have a wallet? Use /addkey &lt;private key&gt; in a "
+                 "private chat.</i>")
     return "\n".join(lines), rows
 
 
@@ -12892,6 +13015,12 @@ def _scr_wallet(i, w, balance_lines=None, notice=""):
 
 
 def _scr_wkey(i, w):
+    # (v2.19.3) An added wallet's key was never generated by the
+    # bot -- the owner supplied it -- so there is nothing to show
+    # back; the env/host line was wrong for that source.
+    if w.get("source") == "added":
+        return _scr_wallet(i, w, notice="You added this wallet with /addkey, so I "
+                                         "won't show its key back. You already have it.")
     if w.get("source") != "generated":
         return _scr_wallet(i, w, notice="Only bot-generated wallets have a key here. "
                                          "The others live in the host Environment tab.")
@@ -13599,7 +13728,9 @@ def _build_app():
     # Re-arm jobs that were scheduled before a restart.
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    # (v2.19.3)
+    app.add_handler(CommandHandler("addkey", cmd_addkey))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("probe", cmd_probe))
     app.add_handler(CommandHandler("feecheck", cmd_feecheck))

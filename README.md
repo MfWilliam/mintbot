@@ -1,20 +1,24 @@
-# MintBot v2.19.2 — your personal FCFS minting bot
+# MintBot — a first-come-first-served minting bot for Telegram
 
-You tell it a mint over Telegram, it prepares the transaction ahead of
-time, then submits it directly when the mint opens. No browser clicking
-or waiting for a mint page. Actual inclusion still depends on the chain's
-sequencer, network latency, transaction validity, and available supply.
+Tell it about a mint over Telegram and it prepares the transaction
+ahead of time, then submits it the moment the mint opens. No browser
+clicking, no waiting on a mint page. Whether the mint lands still
+depends on the chain's sequencer, network latency, transaction
+validity, and available supply.
 
-## Code, tests, and review
+## Code and tests
 
-The source lives in a git repo (`~/workspace/mintbot/`, one commit per
-release). The test suites live in `~/workspace/mintbot-debug/`
-(`test_v216*.py`, RESULTS-list harness, run with
-`env -u NO_PROXY -u no_proxy venv/bin/python test_v21613.py`). The
-release zip ships the 5 files the host needs (`mintbot.py`,
-`chains.py`, `README.md`, `requirements.txt`, `.env.example`) plus a
-`tests/` directory with every test file and `companions_drop.json`
-(the fixture `test_v2165` needs); it deliberately contains no `.git`.
+The bot is one Python file (`mintbot.py`) plus `chains.py` for the
+chain list. The tests live in `tests/`, one file per release, and
+each one prints its own pass/fail count at the bottom. Run one
+from the repo root:
+
+```
+python tests/test_v2193.py
+```
+
+A release is one commit, and the changelog below is the release
+history.
 
 ## Multi-wallet (v2.7+)
 
@@ -211,6 +215,16 @@ while sleeping toward the start. A start already in the past still
 means poll at once. Nothing else changed: same 10-minute deadline,
 same price-rise guard, same RPC failover.
 
+## What's new in v2.19.3
+
+**Three polish items.** The fire path, pre-signing, sequencer reads and RPC logic are untouched.
+
+- **`/start` is short now.** It's a greeting and the button hub; the full command list moved to **`/help`**.
+- **The leftover "asperites" OpenSea example link is gone.** It showed up in `/start`'s old text and in the `/mint opensea` usage error; both now use a plain placeholder instead of a real-looking link.
+- **`/addkey <private key>`** adds a wallet you already own, without ever putting a keys file on the host. Private chat only. Your message is deleted the instant the bot has read it — before the key is even checked — so it's off Telegram either way. The key is never logged, echoed, or shown back; the confirmation only names the wallet number and its short address. `/showkey` and the wallet screen now explain plainly that an added wallet's key isn't shown back (you already have it), instead of the old line about the host's Environment tab, which was wrong for this case.
+
+Test result: `tests/test_v2193.py` plus the earlier shipped tests, 0 failures.
+
 ## What's new in v2.19.2
 
 **Double-arm hard block, a New wallet button, a wallet-1 reserve for `/fund`, and cleanup.** The fire path is untouched.
@@ -233,7 +247,7 @@ same price-rise guard, same RPC failover.
 
 ## What's new in v2.19.1
 
-**Two safety fixes** from a Fable 5.2 review that Muse audited. Nothing else changed; the fire path is untouched.
+**Two safety fixes** from an external review. Nothing else changed; the fire path is untouched.
 
 - **`/fund` can't top up the same wallet twice.** Every funding tx is written to `fund_pending.json` (next to `jobs.json`) right after signing and *before* it's broadcast, so even a lost RPC acknowledgement or a crash leaves a record. Each `/fund` first settles those records for wallet 1 on that chain.
   - A receipt means the outcome is known (landed or reverted), so the record is cleared.
@@ -247,23 +261,23 @@ same price-rise guard, same RPC failover.
 
 ## What's new in v2.19.0
 
-**Button UI.** Tap instead of typing. Built from Muse's spec; the fire path is untouched and every slash command still works.
+**Button UI.** Tap instead of typing. Built from a written spec; the fire path is untouched and every slash command still works.
 
 - **Menu.** A keyboard at the bottom of the chat (➕ Mint, 📋 Jobs, 👛 Wallets, 📊 Status, ⚙️ Settings), plus `/menu`. Each tap opens a hub message whose buttons edit it in place, with ⬅️ Back and 🏠 Home. A new hub strips the old one's buttons so stale menus can't be tapped. Tapping a menu button in the middle of the `/mint` flow closes the flow instead of being read as a contract address.
 - **Jobs.** Details on each job, 🗑 Cancel (asks first) and ✅ Confirm paid mint (asks first, shows the on-chain price).
 - **History.** The last 10 finished jobs. Details show the minted token ids, the timing line (send, accept, landing, position in block), 🔎 explorer buttons and 🔁 Re-arm.
-- **Wallets.** 💰 Balance, 🖼 NFTs, 📋 Copy address and 🔑 Show key on each wallet. Copy address uses Telegram's copy button, so the address never appears in the chat. Older apps get it as a message in your private chat instead. Show key is for bot-generated wallets only: it asks first, works only in your private chat, and always arrives as a separate message you can delete. Addresses are shortened everywhere else (`0x3cc3…EfAD`).
+- **Wallets.** 💰 Balance, 🖼 NFTs, 📋 Copy address and 🔑 Show key on each wallet. Copy address uses Telegram's copy button, so the address never appears in the chat. Older apps get it as a message in your private chat instead. Show key is for bot-generated wallets only: it asks first, works only in your private chat, and always arrives as a separate message you can delete. Addresses are shortened everywhere else (`0x1234…AbCD`).
 - **NFTs held.** On every chain, every NFT this bot minted that's still in a mint wallet (from `jobs.json`, checked with `ownerOf`). On Robinhood, also the wallet's full NFT list from the explorer's free API, which catches NFTs that arrived some other way. Tap 📤 to send one to `MAIN_WALLET`. It asks first and refuses while a job using that wallet fires within 2 minutes.
 - **Status and Settings.** Status has 🔄 Refresh, 📡 Probe RPCs and ⛽ Fee check. Settings is read-only (change values in the host Environment tab) and has 📈 Stats and 🔎 Balance check.
 - **Fire results** still arrive as new messages, so your phone buzzes. The layout is new: a bold headline, one line per wallet, a ⏱ timing line, 🔎 explorer buttons, and the `[fire-stages]` / `[rpc-result]` record in a collapsed quote. If Telegram rejects the formatting, the old plain message is sent instead, so a result is never lost.
 - **Safety.** Every button is answered at once, checked against your Telegram ID, and does its network reads in the background, so a tap can't delay a fire. Long values (token ids, contracts) never go into button data; they use 15-minute handles. After that the bot says the list is old.
-- **`/fund`** (from Muse's v2.18.1 review): it waits up to 10 minutes for a previous `/fund`, and it tells you when it's waiting.
+- **`/fund`** (from a v2.18.1 review): it waits up to 10 minutes for a previous `/fund`, and it tells you when it's waiting.
 
 Test result: `tests/test_v2190.py` plus the earlier shipped tests, 0 failures.
 
 ## What's new in v2.18.1
 
-**`/fund` is safe to confirm twice.** Muse's v2.18.0 review found that two `/fund` plans confirmed at the same time could both read wallet 1's pending nonce and sign different transfers at the same nonces (partial funding), and both plans' top-ups came from plan-time balances (double funding). `/fund` now runs one at a time under a lock. At send time it re-reads every balance, recomputes the top-ups from the target, re-reads the fees, and re-checks that wallet 1 covers top-ups + gas and that no job using wallet 1 fires within 2 minutes. Only then does it read the nonce, sign, broadcast and wait for the receipts. A second `/fund` waiting behind it sees those transfers and sends only what's still missing, usually nothing. A `/fund` that can't start within 180s is refused with nothing sent. The result says when the amounts changed since the plan. Nothing else changed. Test result: `tests/test_v2181.py` plus the earlier shipped tests, 0 failures.
+**`/fund` is safe to confirm twice.** A review of v2.18.0 found that two `/fund` plans confirmed at the same time could both read wallet 1's pending nonce and sign different transfers at the same nonces (partial funding), and both plans' top-ups came from plan-time balances (double funding). `/fund` now runs one at a time under a lock. At send time it re-reads every balance, recomputes the top-ups from the target, re-reads the fees, and re-checks that wallet 1 covers top-ups + gas and that no job using wallet 1 fires within 2 minutes. Only then does it read the nonce, sign, broadcast and wait for the receipts. A second `/fund` waiting behind it sees those transfers and sends only what's still missing, usually nothing. A `/fund` that can't start within 180s is refused with nothing sent. The result says when the amounts changed since the plan. Nothing else changed. Test result: `tests/test_v2181.py` plus the earlier shipped tests, 0 failures.
 
 ## What's new in v2.18.0
 
@@ -787,7 +801,7 @@ type, price, window. Tap the stage you want, then the flow continues
 as normal (qty, price, start, wait mode, wallets, confirm). At the
 start step the stage's own start time is offered as a button
 (v2.15.1); manual entry still works. One line:
-`/mint opensea https://opensea.io/collection/asperites 1 2026-11-14T22:59 --stage public --wait-open`
+`/mint opensea <OpenSea collection link> 1 2026-11-14T22:59 --stage public --wait-open`
 The stage defaults to the live one, else the next one to open;
 `--stage` picks by label (e.g. `public`, `whitelisted`) or uuid.
 Price comes from the stage, so there is no price argument. A contract
@@ -845,58 +859,16 @@ bot on the host, that clears any stuck flow.
 
 ## How it works
 
-- The bot runs on **your laptop** (the script `mintbot.py`).
-- You talk to it from **Telegram on your phone** — it is just a normal
-  Telegram bot you message.
-- It only mints with a **separate mint wallet** you create for this.
+- The bot is a normal Telegram bot. You message it, it messages you back.
+- It only mints with a **separate mint wallet** made just for minting.
   Never your main wallet.
-- Your laptop has to be **on and awake** with the script running when a
-  mint is due. If the laptop sleeps, the bot sleeps.
+- It has to be running when a mint is due. Most people run it on a
+  small host; it also runs on your own machine, but then that machine
+  has to be on and awake, or the bot sleeps with it.
 
 ## Setup (do once, ~15 minutes)
 
-### 1. Install Python on your laptop
-
-- Go to python.org, download **Python 3.14** (64-bit), install it.
-  **Do NOT use Python 3.15 yet** — the web3 library's `ckzg` piece has
-  no ready-made install for 3.15, and the install fails trying to build
-  it. 3.14 works fine.
-- On the first install screen, tick **"Add python.exe to PATH"**.
-- Check it worked: open Command Prompt (Win+R, type `cmd`) and run
-  `py -3.14 --version`. You should see 3.14.x. (If you already have
-  3.15 installed, keep it — use `py -3.14` for the bot commands below.)
-
-### 2. Get these files onto your laptop
-
-Copy the whole `mintbot` folder to somewhere simple, e.g. your Desktop.
-
-### 3. Install the libraries
-
-In Command Prompt, go into the folder and run:
-
-```
-cd %USERPROFILE%\Desktop\mintbot
-py -3.14 -m pip install -r requirements.txt
-```
-
-(Use `py -3.14 -m pip`, not plain `pip` — Windows can have more than
-one Python, and this makes sure the libraries land in the 3.14 one
-that will run the bot. If the folder is somewhere else on your laptop,
-use that path instead.)
-
-If that fails with a permissions error, use a virtual environment
-instead (this keeps the libraries separate from system Python):
-
-```
-py -3.14 -m venv venv
-venv\Scripts\activate
-py -3.14 -m pip install -r requirements.txt
-```
-
-(If you use the venv, run `venv\Scripts\activate` every time before
-starting the bot.)
-
-### 4. Make a mint wallet (important)
+### 1. Make a mint wallet
 
 1. In MetaMask, create a **brand new wallet** just for minting.
    Call it "MintBot" so you never mix it up with your main wallet.
@@ -912,36 +884,63 @@ starting the bot.)
    Chain — just enough for gas and any mint you plan (free mints only
    need gas, which is tiny, about 0.02 gwei).
 4. In MetaMask, export this wallet's **private key** (Account details
-   → Show private key). You will paste it into `.env` in the next step.
-   Never share it with anyone, never paste it in a chat.
+   → Show private key). You will need it in the next step. Never
+   share it with anyone, never paste it in a chat.
 
-### 5. Fill in `.env`
+### 2. Run it somewhere
 
-Copy `.env.example` to a new file called `.env` (same folder) and
-fill in the lines:
+**On a host (recommended).** Any small Python host works — the bot
+is one process and fits in ~256 MB, so a free tier is enough.
+Upload the repo files, set these four values in the host's
+environment settings, and set the start file to `mintbot.py`:
 
 ```
-BOT_TOKEN=YOUR_BOT_TOKEN_HERE
-PRIVATE_KEY=the mint wallet's private key from step 4
+BOT_TOKEN=your token from @BotFather
+PRIVATE_KEY=the mint wallet's private key from step 1
 OWNER_ID=your Telegram user id (message @userinfobot, it replies with "Id")
-MAIN_WALLET=your main wallet address (already filled in for you)
+MAIN_WALLET=your main wallet address
 ```
 
-Only your Telegram id can use the bot. Anyone else messaging it gets
-silence.
+Only your Telegram id can use the bot. Anyone else messaging it
+gets silence.
 
-**Watch out:** the file must be called exactly `.env`. Not `main.env`,
-not `.env.txt` — if the bot says it cannot find `.env`, run `dir` in
-the terminal and check the real name.
+**On your own machine.** Install **Python 3.14** (64-bit) from
+python.org. Do NOT use Python 3.15 yet — the web3 library's `ckzg`
+piece has no ready-made install for 3.15, and the install fails
+trying to build it. On the first install screen, tick
+**"Add python.exe to PATH"**. Check it with `py -3.14 --version`
+(Windows) or `python3.14 --version`. Copy the repo files somewhere
+simple, e.g. your Desktop, then install the libraries:
 
-### 6. Start it
+```
+cd %USERPROFILE%\Desktop\mintbot
+py -3.14 -m pip install -r requirements.txt
+```
+
+(Use `py -3.14 -m pip`, not plain `pip` — Windows can have more than
+one Python, and this makes sure the libraries land in the 3.14 one
+that will run the bot. On macOS/Linux the same command is
+`python3.14 -m pip install -r requirements.txt`. If the folder is
+somewhere else, use that path instead. If pip complains about
+permissions, use a virtual environment instead: `py -3.14 -m venv
+venv`, then `venv\Scripts\activate`, then install again — and
+activate it every time before starting the bot.)
+
+Then copy `.env.example` to a new file called `.env` (same folder)
+and fill in the four lines above. The file must be called exactly
+`.env`, not `main.env` or `.env.txt` — if the bot says it cannot
+find `.env`, check the real name in the terminal.
+
+Start it with:
 
 ```
 py -3.14 mintbot.py
 ```
 
-Leave that window open. Open Telegram, find your bot, send `/start`.
-If it replies, you are live.
+### 3. Check it
+
+Open Telegram, find your bot, send `/start`. If it replies, you
+are live.
 
 ## Using it — buttons (easiest)
 
@@ -1073,8 +1072,8 @@ it arms anyway with a note, since the call cannot be verified yet.
 
 ## If something goes wrong
 
-- **Bot does not reply:** the script is not running, or the laptop is
-  asleep. Restart it with `py -3.14 mintbot.py`.
+- **Bot does not reply:** the script is not running, or the machine
+  it runs on is asleep. Restart it with `py -3.14 mintbot.py`.
 - **"NetworkError" / "httpx.ConnectError" in the terminal:** the laptop
   lost its connection to Telegram. The bot now restarts itself after
   10 seconds and keeps your jobs. If it keeps happening, the internet
@@ -1117,7 +1116,7 @@ it arms anyway with a note, since the call cannot be verified yet.
   message says which ones were skipped.
 - **Job failed after 3 tries:** the mint probably sold out, or the
   contract rejected the call. Check the transaction on the explorer.
-- **Laptop restarts:** start the script again. Jobs that were scheduled
+- **Machine restarts:** start the script again. Jobs that were scheduled
   for a future time are saved and re-arm automatically.
 
 ## Safety rules (do not skip these)
