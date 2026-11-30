@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.19.3 - a personal FCFS minting bot.
+MintBot v2.20.1 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -168,6 +168,10 @@ v2.19.1: /fund records every funding tx in fund_pending.json right after signing
 v2.19.2: Arming a second live job for the same contract on the same chain is refused on every path; the refusal offers Replace, which cancels the old job and arms the new one in one tap. The Wallets screen has a New wallet button with Back up key now, Fund it, and Copy address. /fund refuses any plan that would leave wallet 1 with less than 2 pre-signed mints' worth of gas. The fire path is untouched.
 
 v2.19.3: /start is a short greeting with a button hub; the full command list moved to /help. /addkey adds a wallet you already own from a private chat; the message is deleted as soon as it is read. The /mint opensea usage error uses a plain placeholder instead of a real-looking example link. The fire path, pre-signing, sequencer reads, and RPC logic are untouched.
+
+v2.20.0: Calldata mint, /wlcheck, and a little button feel. /mintcalldata mints any contract with calldata you supply, simulated per wallet before arming; a wallet that reverts right now is skipped, and a paid value parks the job as needs-confirm. /wlcheck checks each wallet against an OpenSea allowlist using the eligibility query, never the mint-build endpoint. The guided flow's Checking messages animate with a short spinner during setup only. The fire path, pre-sign gate, SeaDrop path, free-only guard and owner gate are untouched.
+
+v2.20.1: Two fixes. --wait-open on /mintcalldata can now arm a drop that is not open yet: a reverting simulation no longer blocks arming, and the existing wait loop polls until the calldata stops reverting. --selector is removed: it was never read, so it was silently swallowed.
 
 """
 
@@ -1187,7 +1191,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.19.3"
+MINTBOT_USER_AGENT = "MintBot/2.20.1"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -4490,6 +4494,8 @@ async def arm_job(app, job, chat_id):
         return _dup_block_text(_dups, job.get("chain"))
     if job.get("mode") == "opensea":
         return await _arm_opensea_job(app, job, chat_id)
+    if job.get("mode") == "calldata":
+        return await _arm_calldata_job(app, job, chat_id)
     # (v2.17.17) Everything up to here makes blocking RPC / HTTPS
     # calls (get_w3, name(), preflight per wallet, funding, supply,
     # the OpenSea lookup). Run it in a thread so arming a job can
@@ -8835,6 +8841,401 @@ def _cancel_kb():
     )
 
 
+# ---------------------------------------------------------------- calldata mint (v2.20.0)
+# Mint any contract, not just SeaDrop, with calldata the owner
+# supplies himself. Reuses the existing fire path completely: a
+# calldata job is just a job whose per-wallet mint_to/mint_data/
+# price_wei are set directly from the user's input instead of being
+# worked out by preflight()'s mintOpen()/selector(qty) assumptions.
+# Nothing in run_job, the pre-sign gate (_direct_public_job /
+# _presign_eligible_job both already require mode "opensea" or
+# "seadrop", so mode "calldata" is never pre-signed -- it takes the
+# same live-send-prep path any other non-SeaDrop job already takes),
+# or the SeaDrop/OpenSea read paths needed to change: they already
+# only ever run for mode "seadrop" / "opensea".
+_CALLDATA_VALUE_FLAGS = ("--wallets", "--max-fee", "--max-total")
+_CALLDATA_BOOL_FLAGS = ("--wait-open", "--send")
+
+
+def _split_calldata_positional(args):
+    """Removes --wallets/--max-fee/--max-total (and their value
+    token) and --wait-open/--send from args, leaving the positional
+    ones in order: chain, contract, calldata, [value_eth], [start].
+    Flags can be interspersed; this is just so a flag cannot be
+    mistaken for the optional value/start. (v2.20.1) --selector is
+    no longer a recognised flag here: it was never read anywhere
+    after being stripped, so it was silently swallowed, and a value
+    typed after it could be misread as value_eth or start. Pure."""
+    consumed = set()
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a in _CALLDATA_VALUE_FLAGS:
+            consumed.add(i)
+            if i + 1 < n:
+                consumed.add(i + 1)
+            i += 2
+            continue
+        if a in _CALLDATA_BOOL_FLAGS:
+            consumed.add(i)
+        i += 1
+    return [a for idx, a in enumerate(args) if idx not in consumed]
+
+
+def _validate_calldata_hex(text):
+    """'0x1234abcd' -> ('0x1234abcd', None); refuses anything that
+    isn't 0x + an even number of hex characters, at least 4 bytes (a
+    function selector). Pure, never raises."""
+    cd = (text or "").strip()
+    if not cd.lower().startswith("0x"):
+        return None, "Calldata must start with 0x."
+    hex_part = cd[2:]
+    if not hex_part or not re.fullmatch(r"[0-9a-fA-F]+", hex_part):
+        return None, "Calldata must be 0x followed by hex characters only."
+    if len(hex_part) % 2 != 0:
+        return None, "Calldata's hex has an odd number of characters (not whole bytes)."
+    if len(hex_part) < 8:
+        return None, "Calldata must be at least 4 bytes (a function selector)."
+    return "0x" + hex_part.lower(), None
+
+
+def _validate_calldata_value(text):
+    """An ETH decimal string -> (wei, None), or (None, error). Pure,
+    never raises."""
+    text = (text if text not in (None, "") else "0")
+    try:
+        wei = int(Web3.to_wei(text, "ether"))
+    except Exception:
+        return None, f"Value '{text}' is not a number in ETH."
+    if wei < 0:
+        return None, "Value must not be negative."
+    return wei, None
+
+
+async def _arm_calldata_job(app, job, chat_id):
+    """Arm a calldata-mint job: the owner's own calldata and value,
+    for any contract. Same free-only guard, same fire path as every
+    other job. The one new safety step is simulating the exact
+    calldata per wallet before arming (eth_call, no gas); a wallet
+    whose simulation reverts right now is skipped, same as
+    preflight skips a wallet that already minted. sim is True or
+    None (RPC did not answer) both arm that wallet -- None never
+    means "would revert", same rule _simulate's docstring states for
+    every other mode."""
+    chain_key = job["chain"]
+    contract = job["contract"]
+    calldata = job["mint_data"]
+    value_wei = int(job["price_wei"])
+
+    def _arm_blocking():
+        try:
+            w3 = get_w3(chain_key)
+        except Exception as e:
+            return f"Could not reach {CHAINS[chain_key]['name']}: {_redact_urls_in_text(str(e))}"
+        try:
+            code = bytes(w3.eth.get_code(Web3.to_checksum_address(contract)))
+        except Exception:
+            code = None
+        if code is not None and len(code) == 0:
+            return (f"This contract has no code on {CHAINS[chain_key]['name']} - "
+                    f"did you pick the wrong chain? NOT armed.")
+        name = collection_name(w3, contract)
+        if name:
+            job["name"] = name
+        all_wallets = load_wallets()
+        picked = job.get("wallets")
+        if picked:
+            wanted = {a.lower() for a in picked}
+            wallets = [w for w in all_wallets if w["address"].lower() in wanted]
+        else:
+            wallets = all_wallets
+        if not wallets:
+            return "No mint wallets picked."
+        per_wallet = {}
+        skipped = []
+        # (v2.20.1) A --wait-open job is allowed to arm even when
+        # every wallet's calldata reverts right now: that is exactly
+        # the "not open yet" case the wait loop (unchanged, the same
+        # one every other mode's wait-open job already uses) is for.
+        # Refusing here would mean a --wait-open calldata job against
+        # a drop that has not opened could never be armed at all.
+        # Without --wait-open the job fires at a fixed time with no
+        # polling, so a wallet that would revert right now is still
+        # refused, same as before.
+        wait_open = bool(job.get("wait_open"))
+        for w in wallets:
+            short = f"{w['address'][:6]}...{w['address'][-4:]}"
+            sim = _simulate(w3, w["address"], contract, calldata, value_wei)
+            if sim is False and not wait_open:
+                skipped.append(f"{wallet_label(all_wallets, w)} ({short}): "
+                               f"this calldata reverts on-chain right now")
+                continue
+            per_wallet[w["address"]] = {
+                "price_wei": str(value_wei), "mode": "calldata",
+                "mint_to": contract, "mint_data": calldata,
+            }
+        if not per_wallet:
+            return ("Every wallet's simulation reverts on this exact calldata "
+                    "right now, NOT armed:\n- " + "\n- ".join(skipped))
+        job["wallets"] = list(per_wallet.keys())
+        job["per_wallet"] = per_wallet
+        wallet_names = ", ".join(
+            wallet_label(all_wallets, w) for w in wallets if w["address"] in per_wallet)
+        skipped_note = ("\n\nSkipped:\n" + "\n".join(skipped)) if skipped else ""
+        try:
+            cd_hash = Web3.keccak(hexstr=calldata).hex()
+        except Exception:
+            cd_hash = "?"
+        return (w3, wallet_names, skipped_note, cd_hash)
+
+    _prep = await asyncio.to_thread(_arm_blocking)
+    if isinstance(_prep, str):
+        return _prep
+    w3, wallet_names, skipped_note, cd_hash = _prep
+
+    jid = _next_id[0]
+    _next_id[0] += 1
+    job["id"] = jid
+    job["chat_id"] = chat_id
+    jobs[jid] = job
+    name_txt = f" ({job['name']})" if job.get("name") else ""
+    if job.get("wait_open"):
+        fire_line = (f"Watching from: {fmt_time(datetime.fromisoformat(job['start_utc']))}\n"
+                     f"Fires the moment the calldata stops reverting "
+                     f"(gives up 10 min past the watch start)")
+    else:
+        fire_line = f"Fires at: {fmt_time(datetime.fromisoformat(job['start_utc']))}"
+    detail = (f"Target: {contract}\n"
+             f"Chain: {CHAINS[chain_key]['name']}\n"
+             f"Value: {w3.from_wei(value_wei, 'ether')} ETH per wallet\n"
+             f"Calldata: {calldata[:10]}... (keccak {cd_hash[:18]}...)")
+
+    if value_wei > 0:
+        job["status"] = "needs-confirm"
+        save_jobs()
+        return (
+            f"Job #{jid} is PAID{name_txt}: calldata mint on {CHAINS[chain_key]['name']}\n\n"
+            f"{detail}\n{fire_line}\n"
+            f"Wallets: {wallet_names}{_fee_caps_line(job)}\n\n"
+            f"Simulation passed. Send /confirm {jid} to arm it at this exact "
+            f"value, or /cancel {jid} to drop it.{skipped_note}"
+        )
+
+    job["status"] = "scheduled"
+    job["task"] = asyncio.create_task(run_job_guarded(app, jid))
+    save_jobs()
+    send_note = "Auto-send: to your main wallet" if job.get("autosend") else "Auto-send: off"
+    return (
+        f"Job #{jid} armed{name_txt}: free calldata mint on {CHAINS[chain_key]['name']}\n\n"
+        f"{detail}\n{fire_line}\n"
+        f"Wallets: {wallet_names}\n"
+        f"{send_note}{_fee_caps_line(job)}\n\n"
+        f"Simulation passed. I will message you the result.{skipped_note}"
+    )
+
+
+# ---------------------------------------------------------------- /wlcheck (v2.20.0)
+# Per-wallet allowlist check for an OpenSea-hosted SeaDrop drop,
+# using OpenSea's own eligibility query (DropEligibilityQuery) --
+# NEVER the mint-build endpoint (opensea_build_mint /
+# opensea_check_eligibility), which is limited to 30 calls an hour
+# and is for firing a mint, not checking one. /wlcheck can be run
+# any time, as often as needed, without touching that budget.
+WLCHECK_ICONS = {"eligible": "✅", "ineligible": "❌",
+                 "not_live": "⏳", "underfunded": "💸",
+                 "unknown": "❓"}
+
+
+def _wlcheck_format(drop, stage, wallets, result):
+    """The /wlcheck reply text from a {address: [status, note]}
+    result (the same shape _internal_eligibility_for_job returns).
+    Pure, so it is testable with no network. Never raises (a
+    missing wallet in result is reported as "unknown")."""
+    name = drop.get("collection_name") or drop.get("collection_slug") or "this drop"
+    label = stage.get("label") or "this stage"
+    stype = (stage.get("stage_type") or "").replace("_", " ") or "stage"
+    lines = [f"Allowlist check: {name} - {label} ({stype})", ""]
+    for w in wallets:
+        status, note = result.get(w["address"]) or ["unknown", "not checked"]
+        icon = WLCHECK_ICONS.get(status, "❓")
+        line = f"{icon} {wallet_label(wallets, w)}: {status}"
+        if note:
+            line += f" ({note})"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+async def cmd_wlcheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/wlcheck <OpenSea link, slug or contract> [stage label or uuid]
+
+    Per wallet: eligible, ineligible, or unknown for that stage.
+    OpenSea-hosted SeaDrop drops only -- says so plainly when the
+    drop is not one (not in OpenSea's /drops listing). Uses the
+    eligibility query, never the mint-build endpoint. Does not arm
+    or change anything; read-only."""
+    if not await _owner_only(update):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: /wlcheck <OpenSea link, slug or contract> [stage]")
+        return
+    ref = context.args[0]
+    want_stage = context.args[1] if len(context.args) > 1 else None
+    await update.message.reply_text("Reading the drop from OpenSea...")
+    drop, err = await asyncio.to_thread(_resolve_opensea_drop, ref)
+    if err:
+        await update.message.reply_text(
+            f"{err} /wlcheck only works for OpenSea-hosted SeaDrop drops.")
+        return
+    chain_key = (drop.get("chain") or "").lower()
+    if chain_key not in CHAINS:
+        await update.message.reply_text(
+            f"This drop is on {drop.get('chain')}, which MintBot does not mint on.")
+        return
+    stage, err = _pick_opensea_stage(drop, want_stage)
+    if err:
+        await update.message.reply_text(err)
+        return
+    stage_type = stage.get("stage_type") or ""
+    if stage_type == "public_sale":
+        await update.message.reply_text(
+            f"{stage.get('label') or 'This stage'} is a public sale - no "
+            f"allowlist, every wallet can mint once it opens.")
+        return
+    wallets = load_wallets()
+    if not wallets:
+        await update.message.reply_text("No mint wallets.")
+        return
+    await update.message.reply_text(
+        "Checking the allowlist (OpenSea's eligibility query)...")
+    fake_job = {"mode": "opensea", "slug": drop.get("collection_slug"),
+                "stage_type": stage_type, "stage_uuid": stage.get("uuid"),
+                "wallets": [w["address"] for w in wallets], "chain": chain_key}
+    try:
+        result = await asyncio.wait_for(
+            _internal_eligibility_for_job(fake_job, wallets), timeout=20)
+    except asyncio.TimeoutError:
+        await update.message.reply_text("The eligibility check timed out. Try again shortly.")
+        return
+    except Exception as e:
+        await update.message.reply_text(
+            f"The eligibility check failed: {_redact_urls_in_text(str(e))[:150]}")
+        return
+    if not result:
+        await update.message.reply_text(
+            "OpenSea's eligibility query did not answer for any wallet "
+            "(sign-in failed, or the endpoint did not respond). Try again shortly.")
+        return
+    await _reply_long(update.message, _wlcheck_format(drop, stage, wallets, result))
+
+
+async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/mintcalldata <chain> <contract> <calldata hex> [value_eth]
+    [start] [--wallets 1,2] [--wait-open] [--send] [--max-fee <eth>]
+    [--max-total <eth>]
+
+    For any contract, not just SeaDrop: you supply the exact calldata
+    (and, optionally, an ETH value) yourself. value_eth defaults to 0
+    (free); start defaults to firing right away. Simulated per wallet
+    before arming: a wallet whose simulation reverts right now is
+    refused, UNLESS --wait-open is set (v2.20.1), in which case every
+    picked wallet is armed and the existing wait loop polls the
+    calldata until it stops reverting, same as every other wait-open
+    job. Reuses the normal fire path unchanged."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    usage = ("Usage: /mintcalldata <chain> <contract> <calldata hex> "
+             "[value_eth] [start] [--wallets 1,2] [--wait-open] [--send] "
+             "[--max-fee <eth>] [--max-total <eth>]\n"
+             "value_eth defaults to 0 (free); start defaults to firing right away.\n"
+             "Example: /mintcalldata robinhood 0xABC... 0xa0712d6800...0001")
+    positional = _split_calldata_positional(args)
+    if len(positional) < 3:
+        await update.message.reply_text(usage)
+        return
+    chain_key, contract, calldata_raw = positional[0].lower(), positional[1], positional[2]
+    value_s = positional[3] if len(positional) > 3 else "0"
+    start_s = positional[4] if len(positional) > 4 else None
+
+    if chain_key not in CHAINS:
+        await update.message.reply_text(
+            f"Unknown chain '{chain_key}'. Available: {', '.join(CHAINS.keys())}")
+        return
+    if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
+        await update.message.reply_text("Contract must be a 0x address (40 hex chars).")
+        return
+    calldata, err = _validate_calldata_hex(calldata_raw)
+    if err:
+        await update.message.reply_text(err)
+        return
+    value_wei, err = _validate_calldata_value(value_s)
+    if err:
+        await update.message.reply_text(err)
+        return
+    picked_wallets = None
+    if "--wallets" in args:
+        i = args.index("--wallets")
+        if i + 1 < len(args):
+            picked_wallets, err = parse_wallet_selection(args[i + 1], load_wallets())
+            if err:
+                await update.message.reply_text(err)
+                return
+    max_fee_wei, max_total_wei, cap_err = _parse_fee_cap_flags(args)
+    if cap_err:
+        await update.message.reply_text(cap_err)
+        return
+    autosend = "--send" in args
+    wait_open = "--wait-open" in args
+
+    if start_s is None:
+        start_utc = datetime.now(timezone.utc) + timedelta(seconds=2)
+    else:
+        start_utc = parse_start(start_s)
+        if start_utc is None:
+            await update.message.reply_text(
+                "Start time not understood. Use 2026-12-01T18:00 (WAT) or "
+                "in45m / in2h, or leave it out to fire right away.")
+            return
+        if start_utc <= datetime.now(timezone.utc) + timedelta(seconds=10):
+            await update.message.reply_text("Start time is in the past (or under 10s away).")
+            return
+
+    contract_cs = Web3.to_checksum_address(contract)
+    job = {
+        "chain": chain_key,
+        "contract": contract_cs,
+        "qty": 1,
+        "price_eth": float(Web3.from_wei(value_wei, "ether")),
+        "price_wei": str(value_wei),
+        "selector": DEFAULT_MINT_SELECTOR,
+        "mint_to": contract_cs,
+        "mint_data": calldata,
+        "start_utc": start_utc.isoformat(),
+        "wait_open": wait_open,
+        "wallets": picked_wallets,
+        "status": "scheduled",
+        "autosend": autosend,
+        "result": "",
+        "max_fee_wei": max_fee_wei,
+        "max_total_wei": max_total_wei,
+        "mode": "calldata",
+    }
+    # (v2.19.2) Hard block: refuse while a live job holds this
+    # contract, with a Replace button (the new job rides on a short
+    # server-side handle, never in the button data).
+    dups = find_duplicate_jobs(chain_key, job["contract"])
+    if dups:
+        await update.message.reply_text(
+            _dup_block_text(dups, chain_key),
+            reply_markup=_dup_ui_markup(dups, job))
+        return
+    await update.message.reply_text("Simulating this calldata before I arm it...")
+    text = await arm_job(context.application, job, update.effective_chat.id)
+    await update.message.reply_text(text)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return
@@ -8897,6 +9298,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/status  bot and wallet status\n"
         "/probe [chain]  RPC latency\n"
         "/feecheck [chain]  fee check\n"
+        "/mintcalldata <chain> <contract> <calldata> [value] [start]  "
+        "mint any contract with your own calldata\n"
+        "/wlcheck <OpenSea link> [stage]  check wallets against an allowlist\n"
         "/menu  button menu (or use the keyboard below)"
     )
 
@@ -11030,6 +11434,69 @@ async def _eligibility_for_draft(d):
     return "ok", results, note
 
 
+# ---------------------------------------------------------------- button feel (v2.20.0)
+# A short message-edit animation for a status line inside the GUIDED
+# /mint setup flow only, while the bot is doing setup work (an
+# OpenSea eligibility check, arm_job's own preflight). Telegram draws
+# its own tap-loading spinner, stopped by the callback being
+# answered (every handler already does that); this only adds visible
+# progress on the status message itself while the slower step runs.
+# NEVER called from arm_job's own body, run_job, or anything under
+# the fire path -- only from the three guided-flow call sites that
+# wrap it around an `await arm_job(...)` / `await
+# _eligibility_for_draft(...)` call. The spin task is always
+# explicitly cancelled the instant that call returns, before the
+# real result is sent, so by the time a job has an id in `jobs` the
+# animation for it has already stopped. A fixed, tiny frame count
+# keeps every edit far under Telegram's rate limit.
+_SPINNER_FRAMES = ("\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
+                   "\u2834", "\u2826", "\u2827", "\u2807", "\u280f")
+SETUP_SPIN_FRAMES = 3
+SETUP_SPIN_DELAY_SECS = 0.35
+
+
+async def _setup_status(message, text):
+    """Send text, then animate it with a few braille frames in the
+    background while the caller's setup work runs. Returns (msg,
+    task) for _setup_status_done, or None if the send itself
+    failed. Never raises."""
+    try:
+        msg = await message.reply_text(text)
+    except Exception:
+        return None
+
+    async def _spin():
+        try:
+            for i in range(SETUP_SPIN_FRAMES):
+                await asyncio.sleep(SETUP_SPIN_DELAY_SECS)
+                await msg.edit_text(f"{text} {_SPINNER_FRAMES[i % len(_SPINNER_FRAMES)]}")
+        except Exception:
+            pass
+
+    task = asyncio.create_task(_spin())
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return msg, task
+
+
+async def _setup_status_done(status):
+    """Stop a _setup_status animation (if any) before the real
+    result is sent. Never raises. asyncio.CancelledError is caught
+    explicitly (it is a BaseException, not an Exception, since
+    Python 3.8 -- a bare `except Exception` here would let it
+    escape and crash the guided-flow handler that called this)."""
+    if not status:
+        return
+    _msg, task = status
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+
+
 async def _confirm_arm(update, context, d):
     """The confirm step, after the duplicate check: run the arm-time
     allowlist check for OpenSea jobs, then arm (or refuse, or ask).
@@ -11038,8 +11505,9 @@ async def _confirm_arm(update, context, d):
     eligibility choice can still use it."""
     message = update.callback_query.message
     if d.get("mode") == "opensea":
-        await message.reply_text("Checking the allowlist before I arm this...")
+        _spin = await _setup_status(message, "Checking the allowlist before I arm this...")
         outcome, results, note = await _eligibility_for_draft(d)
+        await _setup_status_done(_spin)
         if outcome == "refuse":
             context.user_data.pop("draft", None)
             wallets = load_wallets()
@@ -11075,8 +11543,9 @@ async def _confirm_arm(update, context, d):
                                 "results": results, "note": note}
     job = _job_from_draft(d)
     context.user_data.pop("draft", None)
-    await message.reply_text("Checking the contract before I arm this...")
+    _spin = await _setup_status(message, "Checking the contract before I arm this...")
     text = await arm_job(context.application, job, message.chat_id)
+    await _setup_status_done(_spin)
     await message.reply_text(text)
     return ConversationHandler.END
 
@@ -11103,8 +11572,9 @@ async def elig_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d["wallets"] = [a for a in picked if a.lower() not in ineligible]
     job = _job_from_draft(d)
     context.user_data.pop("draft", None)
-    await query.message.reply_text("Checking the contract before I arm this...")
+    _spin = await _setup_status(query.message, "Checking the contract before I arm this...")
     text = await arm_job(context.application, job, query.message.chat_id)
+    await _setup_status_done(_spin)
     await query.message.reply_text(text)
     return ConversationHandler.END
 
@@ -11210,6 +11680,18 @@ async def rearm_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if job.get("status") != "failed":
         await query.message.reply_text(
             f"Job #{jid} is {job.get('status')}, nothing to re-arm."
+        )
+        return ConversationHandler.END
+    if job.get("mode") == "calldata":
+        # (v2.20.0) A calldata job has no preflight to replay through
+        # the guided flow (it is not SeaDrop or OpenSea); re-running
+        # /mintcalldata with the same chain, contract and calldata
+        # IS the re-arm, so say that instead of silently mis-arming
+        # it as a normal direct-contract job.
+        await query.message.reply_text(
+            f"Job #{jid} was a calldata mint, which doesn't go through the "
+            f"guided flow. Re-run /mintcalldata with the same chain, "
+            f"contract and calldata to arm it again."
         )
         return ConversationHandler.END
     context.user_data.pop("draft", None)
@@ -12830,6 +13312,9 @@ def _build_app():
     app.add_handler(CallbackQueryHandler(fund_button, pattern="^fund:"))
     app.add_handler(CommandHandler("lowcheck", cmd_lowcheck))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    # (v2.20.0)
+    app.add_handler(CommandHandler("mintcalldata", cmd_mintcalldata))
+    app.add_handler(CommandHandler("wlcheck", cmd_wlcheck))
 
     conv = ConversationHandler(
         entry_points=[

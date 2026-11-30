@@ -14,7 +14,7 @@ each one prints its own pass/fail count at the bottom. Run one
 from the repo root:
 
 ```
-python tests/test_v2193.py
+python tests/test_v2201.py
 ```
 
 A release is one commit, and the changelog below is the release
@@ -445,6 +445,8 @@ it arms anyway with a note, since the call cannot be verified yet.
 
 ## Changelog
 
+- **v2.20.1:** Two fixes. --wait-open on /mintcalldata can now arm a drop that is not open yet: a reverting simulation no longer blocks arming, and the existing wait loop polls until the calldata stops reverting. --selector is removed: it was never read, so it was silently swallowed.
+- **v2.20.0:** Calldata mint, /wlcheck, and a little button feel. /mintcalldata mints any contract with calldata you supply, simulated per wallet before arming; a wallet that reverts right now is skipped, and a paid value parks the job as needs-confirm. /wlcheck checks each wallet against an OpenSea allowlist using the eligibility query, never the mint-build endpoint. The guided flow's Checking messages animate with a short spinner during setup only. The fire path, pre-sign gate, SeaDrop path, free-only guard and owner gate are untouched.
 - **v2.19.3:** /start is a short greeting with a button hub; the full command list moved to /help. /addkey adds a wallet you already own from a private chat; the message is deleted as soon as it is read. The /mint opensea usage error uses a plain placeholder instead of a real-looking example link. The fire path, pre-signing, sequencer reads, and RPC logic are untouched.
 - **v2.19.2:** Arming a second live job for the same contract on the same chain is refused on every path; the refusal offers Replace, which cancels the old job and arms the new one in one tap. The Wallets screen has a New wallet button with Back up key now, Fund it, and Copy address. /fund refuses any plan that would leave wallet 1 with less than 2 pre-signed mints' worth of gas. The fire path is untouched.
 - **v2.19.1:** /fund records every funding tx in fund_pending.json right after signing and settles those records before funding again, so the same wallet cannot be topped up twice. A tx the node has never seen is only cleared after 3 minutes. Sending an NFT from NFTs held now refuses unless the ownership check positively confirms the wallet still holds it.
