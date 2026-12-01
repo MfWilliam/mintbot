@@ -23,7 +23,16 @@ class FakeWeb3:
     to_checksum_address = staticmethod(lambda a: a)
 
 
+class TransactionNotFound(Exception):
+    """Stand-in for web3.exceptions.TransactionNotFound (v2.21.0):
+    the normal, non-error shape of "no receipt for this hash yet"."""
+
+
 class FakeTime:
+    # monotonic must be bound before "time" below: once this class
+    # body binds its own "time" attribute, that name shadows the
+    # real time module for the rest of this class body.
+    monotonic = staticmethod(time.monotonic)
     sleep = staticmethod(lambda x: None)
     time = staticmethod(time.time)
 
@@ -31,7 +40,13 @@ class FakeTime:
 ns = {"Web3": FakeWeb3, "os": os, "json": json, "time": FakeTime,
       "threading": threading, "shutil": shutil, "datetime": datetime,
       "timezone": timezone, "print": lambda *a, **k: None,
+      "TransactionNotFound": TransactionNotFound,
       "REPLACEMENT_BUMP_NUM": 9, "REPLACEMENT_BUMP_DEN": 8,
+      # (v2.21.0) _retry_nonce_plan's poll window, shrunk for the
+      # test -- sleep is a no-op here but time.monotonic still runs
+      # in real time, so the real 4s default would make this file
+      # slow for no reason.
+      "_RETRY_NONCE_POLL_SECS": 0.05, "_RETRY_NONCE_POLL_INTERVAL": 0.01,
       "_FEE_KEYS": ("gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"),
       "CLOCK_BEHIND_MIN_SECS": 0.05, "CLOCK_AHEAD_MIN_SECS": 0.25,
       "CLOCK_MAX_TRUST_SECS": 5.0, "PRESIGN_RECEIPT_TIMEOUT_SECS": 10,
@@ -42,8 +57,8 @@ ns = {"Web3": FakeWeb3, "os": os, "json": json, "time": FakeTime,
       "_UNREADABLE_STATE_FILES": {}, "_STATE_WRITE_LOCK": threading.Lock()}
 exec("\n\n".join(ast.get_source_segment(SRC, FDEFS[n]) for n in (
     "_replacement_fees", "_hash0x", "_record_sent", "_late_receipt_check",
-    "_retry_nonce_plan", "_final_pending_check", "_presign_receipt_timeout",
-    "_clock_offset_from_samples", "_atomic_write_json",
+    "_poll_late_receipt", "_retry_nonce_plan", "_final_pending_check",
+    "_presign_receipt_timeout", "_clock_offset_from_samples", "_atomic_write_json",
     "_preserve_unreadable", "_refuse_if_unreadable", "_needs_retry")), ns)
 
 RESULTS = []
@@ -54,7 +69,7 @@ class Eth:
     def __init__(s, receipts, latest): s.receipts, s.latest = receipts, latest
     def get_transaction_receipt(s, h):
         if h in s.receipts: return s.receipts[h]
-        raise Exception("not found")
+        raise TransactionNotFound("not found")
     def get_transaction_count(s, a, blk): return s.latest
 class W3:
     def __init__(s, receipts, latest): s.eth = Eth(receipts, latest)

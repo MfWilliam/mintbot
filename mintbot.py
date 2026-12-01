@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.20.1 - a personal FCFS minting bot.
+MintBot v2.21.1 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -173,6 +173,12 @@ v2.20.0: Calldata mint, /wlcheck, and a little button feel. /mintcalldata mints 
 
 v2.20.1: Two fixes. --wait-open on /mintcalldata can now arm a drop that is not open yet: a reverting simulation no longer blocks arming, and the existing wait loop polls until the calldata stops reverting. --selector is removed: it was never read, so it was silently swallowed.
 
+v2.20.2: The guided /mint flow edits one message instead of sending a new one per step. Tapping a button edits the message it is attached to; pasting text edits the bot's own last prompt. The Cancel button stays on that one message the whole way through, and the v2.20.0 spinner animates the same message instead of adding its own. The final armed / failed / needs-confirm result still arrives as a separate message so it notifies. Nothing on the fire path changed; this is presentation only in the guided-flow handlers.
+
+v2.21.0: Stage 1 of the review-fix build: the double-mint sequence. The late-receipt check used to look up every hash a wallet had ever sent, so a still-pending later attempt's lookup could land on an earlier attempt's already-known revert and release the nonce pin while the later attempt was still live; a fresh nonce could then be signed and sent while the first one was still outstanding. Every hash is now tagged with the nonce it was sent at and the check only considers hashes at the current pinned nonce; a new send clears any stale receipt on the wallet's state; an RPC error during a receipt lookup no longer reads as "not found"; and the pin is only released after polling for a few seconds. The hash-to-nonce mapping and the pin survive a restart through saved fire records. The free-only guard, pre-signing and broadcasting are untouched.
+
+v2.21.1: Stage 2a of the review-fix build: persistent per-endpoint sender threads. One long-lived thread per warmed broadcast endpoint is started at T-5s alongside the connection warming, so at the open sending is a wake-up, not a thread creation, and a retry re-arms the same thread and the same warmed connection. Each sender fires early by half its own measured TCP+TLS connect time, so the bytes are timed to arrive at the open instead of leaving the process at it; an endpoint with no measured connect time never fires early. If a persistent sender is missing for any configured endpoint, the whole broadcast falls back to the old thread-pool path instead of firing to fewer endpoints. The rest of stage 2 (clock-based firing, faster polling near the open) and stages 3 and 4 are not in this release.
+
 """
 
 import asyncio
@@ -218,7 +224,7 @@ from telegram.ext import (
     filters,
 )
 from web3 import Web3
-from web3.exceptions import ContractLogicError
+from web3.exceptions import ContractLogicError, TransactionNotFound
 
 # (v2.17) httpx is a hard dependency of python-telegram-bot, so it is
 # present on the host, but the internal GraphQL route must never break
@@ -1191,7 +1197,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.20.1"
+MINTBOT_USER_AGENT = "MintBot/2.21.1"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -3625,6 +3631,241 @@ def _warm_broadcast(chain_key, timeout=WARM_DEADLINE_SECS, slots=None):
     return pools
 
 
+# ---------------------------------------------------------------- persistent fire senders (v2.21.1)
+# One long-lived thread per warmed broadcast endpoint, started here
+# at T-5s instead of a fresh ThreadPoolExecutor + fresh threads spun
+# up after the open. By the time the trigger happens the OS has
+# already scheduled these threads; all that is left on the hot path
+# is waking one and letting it send the bytes it was handed. Also
+# fixes, as a side effect, the warm-connection race an earlier review
+# flagged (background workers from an earlier fan-out
+# still running while a retry reuses the same http.client object):
+# with one persistent thread owning each connection and every arm
+# serialized through it, two sends can never touch the same
+# connection at once.
+_fire_senders = {}  # (chain_key, slot) -> {url: _EndpointSender}
+_NO_FAST_SENDERS = object()  # sentinel: no persistent senders for every configured URL
+
+
+class _EndpointSender:
+    """One persistent thread per warmed broadcast endpoint. Blocks
+    on an Event; arm() wakes it with the raw tx bytes, the context
+    dict, and the nominal fire instant (monotonic), then returns
+    immediately -- the actual send happens on this thread, not the
+    caller's.
+
+    lead_secs is half this endpoint's own warmed TCP+TLS connect
+    time (the spec's "fire early by one-way latency, using the
+    connect times already measured in _warm_broadcast"): the thread
+    wakes and sends that much before the nominal trigger, so the
+    bytes are timed to ARRIVE at the open instant instead of leaving
+    the process at it. No measured connect time (a fresh/unwarmed
+    connection) means 0.0 lead: never fire early on a guess.
+
+    Re-armed on every retry instead of replaced: attempt 1's send
+    reuses the same thread and the same warmed connection as attempt
+    0, with no new thread or executor in between. Daemon, so it
+    never blocks process exit; left running for the life of the
+    process once started, since re-arming it for the next job (or
+    retry) on the same chain/slot/url is strictly cheaper than
+    recreating it."""
+
+    def __init__(self, chain_key, slot, url, conn, connect_ms):
+        self.chain_key = chain_key
+        self.slot = slot
+        self.url = url
+        self.conn = conn
+        self.lead_secs = max(0.0, (connect_ms or 0.0) / 2000.0)
+        self._wake = threading.Event()
+        self._raw = None
+        self._context = None
+        self._trigger_mono = None
+        self.result = None       # (ok, err) once the current arm's send is done
+        self.fired_at_mono = None
+        self._stop = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"fire-sender-{chain_key}-{slot}-{_redact_rpc_url(url)}",
+            daemon=True)
+        self._thread.start()
+
+    def alive(self):
+        return self._thread.is_alive() and not self._stop
+
+    def arm(self, raw, trigger_mono, context):
+        """Prime this endpoint's next send and wake its thread. The
+        thread always sends the LATEST armed raw (read after it
+        wakes), so a re-arm issued while a previous send is still
+        in flight is safe -- there is never more than one send in
+        flight per endpoint, since the same thread does both."""
+        self.result = None
+        self.fired_at_mono = None
+        self._raw = raw
+        self._context = context
+        self._trigger_mono = trigger_mono
+        self._wake.set()
+
+    def _run(self):
+        while not self._stop:
+            self._wake.wait()
+            self._wake.clear()
+            if self._stop:
+                return
+            raw, context, trigger_mono = self._raw, self._context, self._trigger_mono
+            if raw is None:
+                continue
+            if trigger_mono is not None:
+                delay = (trigger_mono - self.lead_secs) - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            self.fired_at_mono = time.monotonic()
+            try:
+                ok, err = _send_one_rpc_observed(
+                    self.chain_key, self.url, raw, self.conn, context)
+            except Exception as exc:
+                ok, err = False, str(exc)
+            try:
+                _purge_closed_warm_conn(self.chain_key, self.slot, self.url, self.conn)
+            except Exception:
+                pass
+            self.result = (ok, err)
+
+    def stop(self):
+        self._stop = True
+        self._wake.set()
+
+
+def _start_fire_senders(chain_key, slot):
+    """Start (or top up) the persistent sender threads for every
+    endpoint _warm_broadcast just warmed for this chain/slot. Called
+    right after _warm_broadcast, at T-5s. Idempotent: an endpoint
+    whose warmed connection is unchanged and whose thread is still
+    alive is left alone; one whose connection changed (a fresh warm
+    after an earlier one closed) gets a fresh sender, and the old
+    one is stopped. An endpoint with no warmed connection this time
+    (the handshake failed within the warm deadline) has no sender,
+    and the fast broadcast path falls back to the slow path for the
+    whole chain/slot rather than quietly dropping that one
+    destination. Never raises."""
+    try:
+        pool = _warm_conns.get((chain_key, slot)) or {}
+        report = _warm_last_report.get(chain_key, [])
+        senders = _fire_senders.setdefault((chain_key, slot), {})
+        for url, conn in pool.items():
+            existing = senders.get(url)
+            if existing is not None and existing.conn is conn and existing.alive():
+                continue
+            if existing is not None:
+                existing.stop()
+            connect_ms = None
+            for r in report:
+                if r.get("slot") == slot and r.get("url") == _redact_rpc_url(url):
+                    connect_ms = r.get("urlopen_ms")
+                    break
+            senders[url] = _EndpointSender(chain_key, slot, url, conn, connect_ms)
+    except Exception:
+        pass
+
+
+def _warm_and_start_senders(chain_key, slots=None):
+    """_warm_broadcast, then _start_fire_senders on the result, as
+    one call for the three T-5s call sites. Never raises."""
+    _warm_broadcast(chain_key, slots=slots)
+    try:
+        slot_n = max(1, min(int(slots) if slots is not None else 2, WARM_SLOTS_MAX))
+    except Exception:
+        slot_n = 1
+    for slot in range(slot_n):
+        _start_fire_senders(chain_key, slot)
+
+
+def _record_broadcast_acceptance(context, url):
+    """Shared accept-time bookkeeping for both the fast persistent-
+    sender path and the fallback executor path (v2.21.1): stamps
+    accepted_at/accepted_rpc/open_to_ack_ms on the context and
+    prints the [fire-accepted] line, exactly as _broadcast_raw_tx
+    always has -- extracted so both paths share one definition
+    instead of drifting apart. Never raises."""
+    if context is None:
+        return
+    try:
+        accepted_at = datetime.now(timezone.utc)
+        context["accepted_at"] = accepted_at
+        context["accepted_rpc"] = _redact_rpc_url(url)
+        trigger_mono = context.get("trigger_mono")
+        open_to_ack_ms = (
+            max(0.0, (time.monotonic() - trigger_mono) * 1000)
+            if trigger_mono is not None else None)
+        context["open_to_ack_ms"] = open_to_ack_ms
+        print(
+            f"[fire-accepted] job #{context.get('job_id')} "
+            f"wallet {context.get('wallet')} "
+            f"via={_redact_rpc_url(url)} "
+            f"accepted={_ts_ms(accepted_at)} "
+            + (f"open_to_ack_ms={open_to_ack_ms:.1f}"
+               if open_to_ack_ms is not None else ""),
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
+def _broadcast_raw_tx_fast(chain_key, raw, slot, context):
+    """Fast path for _broadcast_raw_tx (v2.21.1): arm the already-
+    running persistent sender threads instead of creating a new
+    ThreadPoolExecutor and threads on the hot path. Arms every
+    endpoint back-to-back in the order _broadcast_rpcs returns
+    (send-only sequencer first, then ranked read RPCs) -- each
+    endpoint's own thread was started well before this call, so
+    arming is a wake-up, not a thread creation, and one endpoint's
+    (possibly blocking) send cannot delay another's since each runs
+    on its own thread.
+
+    Returns the same (tx_hash, rpc_url_or_error) shape
+    _broadcast_raw_tx has always returned, or the _NO_FAST_SENDERS
+    sentinel when a persistent sender is missing for at least one
+    URL _broadcast_rpcs currently wants -- the caller must fall back
+    to the slow path in that case, never silently fire to fewer
+    endpoints than configured."""
+    urls = _broadcast_rpcs(chain_key)
+    senders = _fire_senders.get((chain_key, slot)) or {}
+    if not urls or any(u not in senders or not senders[u].alive() for u in urls):
+        return _NO_FAST_SENDERS
+    tx_hash = Web3.to_hex(Web3.keccak(bytes(raw)))
+    trigger_mono = (context or {}).get("trigger_mono")
+    for url in urls:
+        senders[url].arm(raw, trigger_mono, context)
+    deadline = time.monotonic() + 5.0
+    while True:
+        pending = False
+        for url in urls:
+            r = senders[url].result
+            if r is None:
+                pending = True
+                continue
+            if r[0]:
+                _record_broadcast_acceptance(context, url)
+                return tx_hash, _redact_rpc_url(url)
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.005)
+    errors = []
+    timed_out = False
+    for url in urls:
+        r = senders[url].result
+        if r is None:
+            timed_out = True
+        elif not r[0]:
+            errors.append(f"{_redact_rpc_url(url)}: {_redact_urls_in_text(r[1])}")
+    if timed_out:
+        errors.append("timed out after 5s waiting for an RPC to accept the tx")
+    if context is not None:
+        print(f"[fire-rejected] job #{context.get('job_id')} "
+              f"wallet {context.get('wallet')} "
+              f"all RPC endpoints rejected or timed out", flush=True)
+    return None, "; ".join(errors) if errors else "no RPC accepted the tx"
+
+
 def _purge_closed_warm_conn(chain_key, slot, url, conn):
     """Drop one warmed connection from its pool when the send that
     used it closed it (v2.16.13). _send_one_rpc closes a warmed
@@ -3648,10 +3889,21 @@ def _purge_closed_warm_conn(chain_key, slot, url, conn):
 def _broadcast_raw_tx(chain_key, raw, slot=0):
     """Send one signed raw tx to every configured broadcast endpoint
     in parallel. Returns (tx_hash, rpc_url) as soon as the first node
-    accepts it; all remaining sends continue in their workers and log
-    their own latency/result. The same signed bytes (and therefore the
-    same hash) go to each endpoint. Send-only sequencers are additional
+    accepts it; all remaining sends continue (on their own persistent
+    thread, or a pool worker on the fallback path) and log their own
+    latency/result. The same signed bytes (and therefore the same
+    hash) go to each endpoint. Send-only sequencers are additional
     destinations, never read providers. Never raises.
+
+    (v2.21.1) Tries the persistent per-endpoint sender threads
+    first (_broadcast_raw_tx_fast): they were started at T-5s
+    alongside the warm, so this call is a wake-up, not a thread or
+    executor creation -- the old per-send ThreadPoolExecutor paid
+    that cost AFTER the trigger, on the hot path, every time. Falls
+    back to the old path below whenever a persistent sender is
+    missing for any configured URL (not warmed this round, or
+    warming never ran for this job), so a fire is never silently
+    narrowed to fewer endpoints than configured.
 
     The worker logs are intentionally emitted from the workers rather
     than only from this function's as_completed loop: returning on the
@@ -3676,10 +3928,13 @@ def _broadcast_raw_tx(chain_key, raw, slot=0):
     _fs = (context or {}).get("fire_stages")
     if _fs is not None:
         _fs["broadcast"] = time.monotonic()
+    if _fs is not None:
+        _fs["submit"] = time.monotonic()
+    fast = _broadcast_raw_tx_fast(chain_key, raw, slot, context)
+    if fast is not _NO_FAST_SENDERS:
+        return fast
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(urls))
     try:
-        if _fs is not None:
-            _fs["submit"] = time.monotonic()
         futs = {
             ex.submit(_send_one_rpc_observed, chain_key, url, raw,
                       conns.get(url), context): url
@@ -3692,24 +3947,7 @@ def _broadcast_raw_tx(chain_key, raw, slot=0):
                 _purge_closed_warm_conn(chain_key, slot, url,
                                         conns.get(url))
                 if ok:
-                    accepted_at = datetime.now(timezone.utc)
-                    if context is not None:
-                        context["accepted_at"] = accepted_at
-                        context["accepted_rpc"] = _redact_rpc_url(url)
-                        trigger_mono = context.get("trigger_mono")
-                        open_to_ack_ms = (
-                            max(0.0, (time.monotonic() - trigger_mono) * 1000)
-                            if trigger_mono is not None else None)
-                        context["open_to_ack_ms"] = open_to_ack_ms
-                        print(
-                            f"[fire-accepted] job #{context.get('job_id')} "
-                            f"wallet {context.get('wallet')} "
-                            f"via={_redact_rpc_url(url)} "
-                            f"accepted={_ts_ms(accepted_at)} "
-                            + (f"open_to_ack_ms={open_to_ack_ms:.1f}"
-                               if open_to_ack_ms is not None else ""),
-                            flush=True,
-                        )
+                    _record_broadcast_acceptance(context, url)
                     return tx_hash, _redact_rpc_url(url)
                 errors.append(f"{_redact_rpc_url(url)}: "
                               f"{_redact_urls_in_text(err)}")
@@ -6878,16 +7116,33 @@ def _hash0x(h):
 def _record_sent(st, tx_hash, nonce, fees):
     """Remember a tx this wallet signed and tried to send: its hash
     (for the late-receipt check, even when every RPC said no -- a
-    timed-out send can still have been accepted) and the nonce /
-    highest fees signed at that nonce (for the replacement)."""
+    timed-out send can still have been accepted), which nonce it was
+    sent at (v2.21.0: "hash_nonce", so a later check can tell one
+    attempt's hash from another's instead of treating every hash
+    this wallet ever sent as equally relevant), and the nonce /
+    highest fees signed at that nonce (for the replacement).
+
+    (v2.21.0) Every genuinely new hash clears any receipt already on
+    the state. Before this, a revert recorded for an earlier attempt
+    stayed on st["receipt"] through a later attempt's send: the wait
+    round for the NEW hash saw receipt already set and skipped
+    waiting entirely, reporting the earlier attempt's outcome for a
+    send it never actually checked. Only a real new hash clears it;
+    a totally failed send (no hash at all) leaves whatever was there
+    untouched, since nothing about the prior attempt's outcome
+    changed."""
     h = _hash0x(tx_hash)
     if h:
         hashes = st.setdefault("sent_hashes", [])
         if h not in hashes:
             hashes.append(h)
+        st["receipt"] = None
+        st["receipt_at"] = None
     if nonce is None:
         return
     nonce = int(nonce)
+    if h:
+        st.setdefault("hash_nonce", {})[h] = nonce
     if st.get("pin_nonce") != nonce:
         st["pin_nonce"] = nonce
         st["pin_fees"] = None
@@ -6916,19 +7171,72 @@ def _record_presigned_send(st, raw):
 
 
 def _late_receipt_check(w3, st):
-    """Look up every hash this wallet sent. A receipt found means
-    that tx (the only one that can land at its nonce) is the result:
-    minted, or reverted (then the nonce is spent and a fresh one is
-    fine). Returns True when a receipt was found. Sync. Never raises."""
+    """Look up a hash this wallet sent. A receipt found means that
+    tx is the result: minted, or reverted (then its nonce is spent
+    and a fresh one -- or a replacement at the next nonce -- is
+    fine).
+
+    Returns "found" when a receipt was found and processed, "error"
+    when at least one lookup hit a real RPC problem rather than a
+    clean "no receipt yet" (web3 raises TransactionNotFound for
+    that, not a generic exception, so it is told apart and never
+    counted as an error -- the two used to be conflated, which let
+    one down/lagging endpoint read as "definitely not found" and
+    release a pin it should have kept), otherwise "not_found". The
+    caller must never read "error" as "not found": clearing a pin
+    on an inconclusive answer is exactly how a fresh nonce can get
+    signed while an earlier send is still live.
+
+    (v2.21.0) Only hashes recorded (via _record_sent's hash_nonce
+    map) at the CURRENT pin_nonce are considered, when there is one.
+    Before this, every hash this wallet had ever sent was checked in
+    one list: a still-pinned nonce's lookup could walk past its own
+    (not-yet-indexed) hash and land on an OLDER attempt's
+    already-known revert, "finding" a receipt that has nothing to do
+    with the nonce actually being asked about and clearing the pin
+    while that newer send was still outstanding -- the double-mint
+    bug an earlier review found. With no pin (the final end-of-job
+    check) every hash is still considered, as before. A receipt
+    already found for a given hash is cached on the state so a
+    repeat poll never re-queries it; a hash with no receipt yet is
+    never cached, so it keeps getting re-checked as long as polling
+    continues. Sync. Never raises."""
     if st.get("minted"):
-        return True
-    for h in reversed(st.get("sent_hashes") or []):
-        try:
-            r = w3.eth.get_transaction_receipt(h)
-        except Exception:
-            r = None
+        return "found"
+    pin = st.get("pin_nonce")
+    hash_nonce = st.get("hash_nonce") or {}
+    # (v2.21.0) A hash with NO entry in hash_nonce defaults to
+    # matching the pin rather than being excluded: a fire record
+    # saved before this release never recorded hash_nonce at all, so
+    # every one of its hashes would otherwise silently drop out of
+    # every future check and a real receipt could never be found
+    # again after an upgrade. Only a hash we POSITIVELY know belongs
+    # to a different (earlier) nonce -- because _record_sent mapped
+    # it there itself -- is excluded; an unmapped hash is treated the
+    # same permissive way the pre-fix code always did.
+    relevant = [h for h in reversed(st.get("sent_hashes") or [])
+                if pin is None or hash_nonce.get(h, pin) == pin]
+    resolved = st.setdefault("resolved_receipts", {})
+    had_error = False
+    for h in relevant:
+        r = resolved.get(h)
         if r is None:
-            continue
+            try:
+                r = w3.eth.get_transaction_receipt(h)
+            except TransactionNotFound:
+                # (v2.21.0) The expected, non-error shape of "no
+                # receipt yet": web3 raises this for a tx that is
+                # not mined (or not yet indexed), not returns None.
+                # Treating it the same as a real RPC error is what
+                # let a single down/lagging endpoint release a nonce
+                # pin it should have kept.
+                continue
+            except Exception:
+                had_error = True
+                continue
+            if r is None:
+                continue
+            resolved[h] = r
         st["tx_hash"] = h
         st["receipt"] = r
         st["receipt_at"] = datetime.now(timezone.utc)
@@ -6944,18 +7252,59 @@ def _late_receipt_check(w3, st):
                   f"(status 1) after its receipt wait", flush=True)
         else:
             st["last_error"] = f"tx {h} reverted on-chain"
-        return True
-    return False
+        return "found"
+    return "error" if had_error else "not_found"
 
 
-def _retry_nonce_plan(w3, st):
+_RETRY_NONCE_POLL_SECS = 4.0
+_RETRY_NONCE_POLL_INTERVAL = 0.5
+
+
+def _poll_late_receipt(w3, st, chain_key, window_secs):
+    """Call _late_receipt_check repeatedly for up to window_secs
+    instead of once: a receipt that is not there yet can land within
+    the window, and giving up after a single miss is exactly how the
+    double-mint bug let a still-pending send's nonce get treated as
+    free. Switches to a second ranked read RPC partway through the
+    window, when chain_key is given and a different one is
+    reachable, in case the connection passed in is the one lagging
+    behind the chain head it already answered eth_getTransactionCount
+    from. Returns the same tri-state as _late_receipt_check. Sync.
+    Never raises."""
+    deadline = time.monotonic() + window_secs
+    switched = False
+    outcome = "not_found"
+    while True:
+        outcome = _late_receipt_check(w3, st)
+        if outcome == "found":
+            return "found"
+        if time.monotonic() >= deadline:
+            return outcome
+        time.sleep(_RETRY_NONCE_POLL_INTERVAL)
+        if not switched and chain_key and time.monotonic() >= deadline - window_secs / 2:
+            switched = True
+            try:
+                current = getattr(getattr(w3, "provider", None), "endpoint_uri", None)
+                for url in _ranked_read_rpcs(chain_key):
+                    if url != current:
+                        w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": 6}))
+                        break
+            except Exception:
+                pass
+
+
+def _retry_nonce_plan(w3, st, chain_key=None):
     """(nonce, prev_fees) for a retry. A pinned nonce that is still
     open means an earlier tx may be pending: replace it at the same
     nonce. A pinned nonce that is provably used (latest count past
-    it) with no receipt for any of our hashes was spent by some
-    other tx, so none of ours can land any more and a fresh nonce is
-    safe: (None, None). An unreadable count keeps the pin (a
-    replacement can never double-mint). Sync. Never raises."""
+    it) is checked against our own hashes for a few seconds, not
+    just once, before concluding it was spent by some other tx and
+    handing back a fresh nonce: (None, None). An inconclusive poll
+    (every lookup errored) keeps the pin rather than guessing it is
+    safe to let go -- a replacement at the same nonce can never
+    double-mint, moving to a fresh nonce while the old send might
+    still be live can. An unreadable count also keeps the pin, same
+    as before. Sync. Never raises."""
     nonce = st.get("pin_nonce")
     if nonce is None:
         return None, None
@@ -6965,12 +7314,16 @@ def _retry_nonce_plan(w3, st):
     except Exception:
         return nonce, st.get("pin_fees")
     if latest > nonce:
-        # Spent. Look once more for our own receipt (a load-balanced
-        # RPC can answer the count from a fresher backend than the
-        # receipt) before letting go of the pin.
-        time.sleep(1.0)
-        if _late_receipt_check(w3, st):
+        # Spent. Poll for our own receipt for a few seconds (a
+        # load-balanced RPC can answer the count from a fresher
+        # backend than it serves receipts from) before letting go
+        # of the pin, and never let an inconclusive poll pass for
+        # "not found".
+        outcome = _poll_late_receipt(w3, st, chain_key, _RETRY_NONCE_POLL_SECS)
+        if outcome == "found":
             return None, None
+        if outcome == "error":
+            return nonce, st.get("pin_fees")
         print(f"[nonce] wallet {st.get('wi')} nonce {nonce} was used by "
               f"a tx that is not one of ours; next try uses a fresh "
               f"nonce", flush=True)
@@ -6983,10 +7336,16 @@ def _retry_nonce_plan(w3, st):
 def _final_pending_check(w3, st):
     """After the last retry: catch a tx that landed at the very end,
     and say plainly when one may still be pending, so a FAILED line
-    never hides a mint that is about to land. Sync. Never raises."""
+    never hides a mint that is about to land. (v2.21.0) checks for
+    the "found" outcome specifically -- _late_receipt_check now
+    returns one of three non-empty strings, and "error"/"not_found"
+    are just as truthy as "found" in a plain `if`, so a bare
+    truthiness check here would have silently treated every outcome
+    as "done, nothing pending" the moment the tri-state landed. Sync.
+    Never raises."""
     if st.get("minted") or not st.get("sent_hashes"):
         return
-    if _late_receipt_check(w3, st):
+    if _late_receipt_check(w3, st) == "found":
         return
     nonce = st.get("pin_nonce")
     if nonce is None:
@@ -7237,7 +7596,7 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
     # saved fire record (a restart between the open and the first
     # save): the send must replace the saved tx, not add one.
     if attempt >= 1 or st.get("pin_nonce") is not None:
-        _pin_nonce, _pin_fees = _retry_nonce_plan(w3, st)
+        _pin_nonce, _pin_fees = _retry_nonce_plan(w3, st, job["chain"])
         if st.get("minted") or not _needs_retry(st):
             return
         if _pin_nonce is not None:
@@ -7585,13 +7944,18 @@ def _rearm_markup(jid):
 def _record_presigned_on_job(job, presigned):
     """Save each pre-signed tx's hash, nonce and fees on the job at
     T-5s, so a restart after the open knows what may be out. Never
-    raises."""
+    raises. (v2.21.0) Also seeds hash_nonce for that one hash, so a
+    restart before any retry ever ran still restores a usable
+    mapping for _late_receipt_check's pin-scoped filter."""
     rec = {}
     for addr, raw in (presigned or {}).items():
         try:
             held = _decode_signed_tx(raw) or {}
-            rec[addr] = {"hashes": [Web3.to_hex(Web3.keccak(bytes(raw)))],
-                         "nonce": held.get("nonce"),
+            h = Web3.to_hex(Web3.keccak(bytes(raw)))
+            nonce = held.get("nonce")
+            rec[addr] = {"hashes": [h],
+                         "hash_nonce": ({h: int(nonce)} if nonce is not None else {}),
+                         "nonce": nonce,
                          "fees": {k: int(held[k]) for k in _FEE_KEYS if k in held}}
         except Exception:
             pass
@@ -7602,7 +7966,16 @@ def _record_presigned_on_job(job, presigned):
 def _sync_fire_record(job, states):
     """Copy every wallet's sent hashes and pinned nonce/fees from the
     fire states onto the job (JSON-safe), merging with what is
-    already saved. Runs on the event loop after a send round."""
+    already saved. Runs on the event loop after a send round.
+
+    (v2.21.0) Also saves hash_nonce (which nonce each saved hash was
+    actually sent at), merged the same way as the hash list itself.
+    Without this, a restart loses the mapping _late_receipt_check
+    now needs to tell one attempt's hash from another's, and its
+    pin-scoped filter would then match nothing for a recovered job
+    (pin_nonce restored, hash_nonce empty) -- the late-receipt check
+    the whole recovery path depends on would always say "not found"
+    even when a receipt genuinely exists."""
     rec = {k: dict(v) for k, v in (job.get("fire_record") or {}).items()}
     for st in states:
         hashes = list(st.get("sent_hashes") or [])
@@ -7613,18 +7986,25 @@ def _sync_fire_record(job, states):
         for h in hashes:
             if h not in merged:
                 merged.append(h)
+        hash_nonce = dict(old.get("hash_nonce") or {})
+        hash_nonce.update(st.get("hash_nonce") or {})
         nonce = st.get("pin_nonce")
         rec[st["addr"]] = {
             "hashes": merged,
+            "hash_nonce": hash_nonce,
             "nonce": int(nonce) if nonce is not None else old.get("nonce"),
             "fees": dict(st.get("pin_fees") or old.get("fees") or {})}
     job["fire_record"] = rec
 
 
 def _seed_states_from_record(states, record):
-    """Re-run after a restart: give each wallet its saved hashes and
-    pinned nonce, so its send replaces the saved tx (same nonce) and
-    the late-receipt check covers it."""
+    """Re-run after a restart: give each wallet its saved hashes,
+    their saved hash->nonce mapping (v2.21.0 -- without this,
+    _late_receipt_check's pin-scoped filter has nothing to match a
+    recovered wallet's hashes against its restored pin_nonce, so it
+    would always read as "not found" even when a receipt exists),
+    and pinned nonce, so its send replaces the saved tx (same nonce)
+    and the late-receipt check covers it."""
     for st in states:
         r = (record or {}).get(st["addr"])
         if not r:
@@ -7632,6 +8012,9 @@ def _seed_states_from_record(states, record):
         for h in r.get("hashes") or []:
             if h not in st["sent_hashes"]:
                 st["sent_hashes"].append(h)
+        if r.get("hash_nonce"):
+            st.setdefault("hash_nonce", {}).update(
+                {h: int(n) for h, n in r["hash_nonce"].items() if n is not None})
         if r.get("nonce") is not None and st.get("pin_nonce") is None:
             st["pin_nonce"] = int(r["nonce"])
             st["pin_fees"] = dict(r.get("fees") or {}) or None
@@ -7666,6 +8049,11 @@ async def _recover_firing_job(app, jid):
         for i, (addr, r) in enumerate(rec.items(), start=1):
             states.append({
                 "addr": addr, "wi": i, "sent_hashes": list(r.get("hashes") or []),
+                # (v2.21.0) hash_nonce restored too, same reason as
+                # _seed_states_from_record: the pin-scoped filter in
+                # _late_receipt_check needs it to match these saved
+                # hashes against the restored pin_nonce at all.
+                "hash_nonce": dict(r.get("hash_nonce") or {}),
                 "pin_nonce": r.get("nonce"), "pin_fees": r.get("fees"),
                 "minted": False, "receipt": None, "tx_hash": None,
                 "token_id": None, "last_error": "", "pending_note": ""})
@@ -8120,7 +8508,7 @@ async def run_job(app, jid):
             # delaying the warm.
             try:
                 await asyncio.to_thread(
-                    _warm_broadcast, job["chain"],
+                    _warm_and_start_senders, job["chain"],
                     slots=len(job.get("wallets") or []) or 1)
                 job["warm_report"] = list(
                     _warm_last_report.get(job["chain"], []))
@@ -8208,7 +8596,7 @@ async def run_job(app, jid):
             _prep_t0 = time.monotonic()
             try:
                 await asyncio.to_thread(
-                    _warm_broadcast, job["chain"],
+                    _warm_and_start_senders, job["chain"],
                     slots=len(job.get("wallets") or []) or 1)
                 job["warm_report"] = list(
                     _warm_last_report.get(job["chain"], []))
@@ -8494,7 +8882,7 @@ async def run_job(app, jid):
                 and time.monotonic() - _warmed_mono < LIVE_PREP_MAX_AGE_SECS):
             try:
                 await asyncio.to_thread(
-                    _warm_broadcast, job["chain"],
+                    _warm_and_start_senders, job["chain"],
                     slots=len(job.get("wallets") or []) or 1)
                 job["warm_report"] = list(
                     _warm_last_report.get(job["chain"], []))
@@ -10767,6 +11155,59 @@ def _draft(context):
     return context.user_data.setdefault("draft", {})
 
 
+async def _flow_show(update, context, text, reply_markup=None):
+    """Show one step of the guided /mint flow (v2.20.2): edits the
+    flow's own single message in place instead of sending a new one,
+    so the whole flow stays one message block with one Cancel button
+    on it, rather than a new message (each with its own Cancel) at
+    every step.
+
+    A callback-button step edits the message the tapped button is
+    attached to directly. A step reached by the owner pasting text
+    (no button involved) edits the bot's own last prompt message
+    instead, tracked in the draft as "_flow_msg" = (chat_id,
+    message_id) -- not a job field, _job_from_draft never copies it,
+    so it can never leak into an armed job. A fresh draft has no
+    prompt to edit yet, so the very first step just sends one new
+    message and starts tracking it from there.
+
+    Any edit that fails (the tracked message was deleted, or
+    Telegram's "message is not modified" when the text and markup
+    are unchanged from last time) falls back to sending a new
+    message instead, so the flow can never get stuck silently if the
+    edit path breaks. Returns the Message shown, or None if even the
+    fallback send failed."""
+    draft = _draft(context)
+    query = update.callback_query
+    msg = None
+    if query is not None:
+        try:
+            msg = await query.edit_message_text(text, reply_markup=reply_markup)
+        except Exception:
+            try:
+                msg = await query.message.reply_text(text, reply_markup=reply_markup)
+            except Exception:
+                msg = None
+    else:
+        chat_id, msg_id = draft.get("_flow_msg") or (None, None)
+        if chat_id is not None and msg_id is not None:
+            try:
+                msg = await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id,
+                    text=text, reply_markup=reply_markup,
+                )
+            except Exception:
+                msg = None
+        if msg is None:
+            try:
+                msg = await update.message.reply_text(text, reply_markup=reply_markup)
+            except Exception:
+                msg = None
+    if msg is not None:
+        draft["_flow_msg"] = (msg.chat_id, msg.message_id)
+    return msg
+
+
 def _chain_kb():
     """Chain buttons for step 1, plus the auto-detect button (v2.16.1):
     tap it and the bot jumps to the contract step with no chain
@@ -10794,7 +11235,7 @@ async def mint_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if args and (args[0].lower() == "opensea" or len(args) >= 5):
         return await cmd_mint_oneline(update, context, args)
     context.user_data.pop("draft", None)
-    await update.message.reply_text(CHAIN_STEP_TEXT, reply_markup=_chain_kb())
+    await _flow_show(update, context, CHAIN_STEP_TEXT, reply_markup=_chain_kb())
     return CHAIN
 
 
@@ -10805,7 +11246,7 @@ async def mint_entry_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return ConversationHandler.END
     context.user_data.pop("draft", None)
-    await query.message.reply_text(CHAIN_STEP_TEXT, reply_markup=_chain_kb())
+    await _flow_show(update, context, CHAIN_STEP_TEXT, reply_markup=_chain_kb())
     return CHAIN
 
 
@@ -10820,7 +11261,8 @@ async def chain_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # runs auto-detect on the address he pastes and sets the
         # chain from the result.
         _draft(context).pop("chain", None)
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             "Paste the contract address and I'll work out which chain "
             "it's on.\n\n"
             "Paste the contract address, or an OpenSea mint link "
@@ -10829,10 +11271,11 @@ async def chain_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return CONTRACT
     if chain_key not in CHAINS:
-        await query.message.reply_text("Unknown chain, start again with /mint.")
+        await _flow_show(update, context, "Unknown chain, start again with /mint.")
         return ConversationHandler.END
     _draft(context)["chain"] = chain_key
-    await query.message.reply_text(
+    await _flow_show(
+        update, context,
         f"Chain: {CHAINS[chain_key]['name']}.\n\n"
         f"Paste the contract address, or an OpenSea mint link "
         f"(opensea.io/collection/...) for an allowlist / GTD mint:",
@@ -10868,17 +11311,19 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # OpenSea link or slug: read the drop, let him pick a stage.
         # The drop's chain wins over the chain picked in step 1.
         if not OPENSEA_API_KEY:
-            await update.message.reply_text(
+            await _flow_show(
+                update, context,
                 "OpenSea allowlist mints need an API key. Add "
                 "OPENSEA_API_KEY in the host Environment tab and restart, "
                 "then paste the link again.",
                 reply_markup=_cancel_kb(),
             )
             return CONTRACT
-        await update.message.reply_text(f"Reading the drop '{slug}' from OpenSea...")
+        await _flow_show(update, context, f"Reading the drop '{slug}' from OpenSea...")
         drop = await asyncio.to_thread(opensea_get_drop, slug)
         if not drop:
-            await update.message.reply_text(
+            await _flow_show(
+                update, context,
                 f"I couldn't read the drop '{slug}' from OpenSea. Check the "
                 f"link and try again, or paste a contract address instead:",
                 reply_markup=_cancel_kb(),
@@ -10886,14 +11331,16 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return CONTRACT
         chain_key = (drop.get("chain") or "").lower()
         if chain_key not in CHAINS:
-            await update.message.reply_text(
+            await _flow_show(
+                update, context,
                 f"This drop is on {drop.get('chain')}, which the bot does not "
                 f"support yet. It only mints on: {', '.join(CHAINS.keys())}.",
                 reply_markup=_cancel_kb(),
             )
             return CONTRACT
         if (drop.get("drop_type") or "").lower().endswith("erc1155"):
-            await update.message.reply_text(
+            await _flow_show(
+                update, context,
                 "This drop is an ERC-1155 edition. The bot only mints "
                 "ERC-721 drops for now.",
                 reply_markup=_cancel_kb(),
@@ -10901,7 +11348,8 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return CONTRACT
         stages = drop.get("stages") or []
         if not stages:
-            await update.message.reply_text(
+            await _flow_show(
+                update, context,
                 f"OpenSea lists no mint stages for '{slug}' yet.",
                 reply_markup=_cancel_kb(),
             )
@@ -10916,14 +11364,16 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    for s in stages], per_row=1)
             + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
         )
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             f"Drop: {drop.get('collection_name') or slug} "
             f"({CHAINS[chain_key]['name']}).\n\nWhich stage do you want to mint?",
             reply_markup=kb,
         )
         return STAGE
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", text):
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "That doesn't look like a contract address or an OpenSea link. "
             "It should be 0x plus 40 hex characters, or "
             "opensea.io/collection/<name>.\n\nPaste it again:",
@@ -10940,7 +11390,8 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _draft(context)["contract"] = Web3.to_checksum_address(text)
     if answered and not found:
         chains_txt = ", ".join(cfg["name"] for cfg in CHAINS.values())
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             f"This contract has no code on any chain I checked "
             f"({chains_txt}). Check the address and paste it again:",
             reply_markup=_cancel_kb(),
@@ -10950,7 +11401,8 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # v2.16.1: detection reached no chain at all, and no chain
         # was picked first (he came in via the detect button). Ask
         # him to pick one instead of arming a job with no chain.
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "I couldn't reach any chain to check that address. "
             "Which chain is the mint on?",
             reply_markup=_chain_kb(),
@@ -10962,7 +11414,8 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    for k in found])
             + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
         )
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "This contract exists on more than one chain. Which one is the mint on?",
             reply_markup=kb,
         )
@@ -10986,10 +11439,10 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             prefix = f"Found this contract on {CHAINS[found[0]]['name']}.\n\n"
-    return await _ask_qty(update.message, prefix)
+    return await _ask_qty(update, context, prefix)
 
 
-async def _ask_qty(message, prefix=""):
+async def _ask_qty(update, context, prefix=""):
     """How many to mint? Shared by the contract step and the
     chain-pick step (v2.16)."""
     kb = InlineKeyboardMarkup(
@@ -10999,8 +11452,8 @@ async def _ask_qty(message, prefix=""):
                InlineKeyboardButton("Custom", callback_data="qty:custom")])
         + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
     )
-    await message.reply_text(prefix + "How many do you want to mint?",
-                             reply_markup=kb)
+    await _flow_show(update, context, prefix + "How many do you want to mint?",
+                     reply_markup=kb)
     return QTY
 
 
@@ -11013,10 +11466,10 @@ async def chain_auto_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     chain_key = query.data.split(":", 1)[1]
     if chain_key not in CHAINS:
-        await query.message.reply_text("Unknown chain, start again with /mint.")
+        await _flow_show(update, context, "Unknown chain, start again with /mint.")
         return ConversationHandler.END
     _draft(context)["chain"] = chain_key
-    return await _ask_qty(query.message)
+    return await _ask_qty(update, context)
 
 
 async def stage_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11030,11 +11483,12 @@ async def stage_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     drop = d.get("opensea_drop") or {}
     stage = next((s for s in drop.get("stages") or [] if s.get("uuid") == uuid), None)
     if stage is None:
-        await query.message.reply_text("That stage is gone. Start again with /mint.")
+        await _flow_show(update, context, "That stage is gone. Start again with /mint.")
         return ConversationHandler.END
     price_wei = _stage_price_wei(stage.get("price"))
     if price_wei is None:
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             "OpenSea's price for this stage is unreadable. Pick another stage."
         )
         return STAGE
@@ -11063,7 +11517,8 @@ async def stage_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
                InlineKeyboardButton("Custom", callback_data="qty:custom")])
         + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
     )
-    await query.message.reply_text(
+    await _flow_show(
+        update, context,
         f"Stage: {d['stage_label']} ({d['stage_type']}, "
         f"{d['price_eth']} ETH).\n\nHow many do you want to mint?",
         reply_markup=kb,
@@ -11078,12 +11533,13 @@ async def qty_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     choice = query.data.split(":", 1)[1]
     if choice == "custom":
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             "Send the number you want to mint:", reply_markup=_cancel_kb()
         )
         return QTY_CUSTOM
     _draft(context)["qty"] = int(choice)
-    return await _ask_price(query.message)
+    return await _ask_price(update, context)
 
 
 async def qty_custom_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11094,22 +11550,23 @@ async def qty_custom_received(update: Update, context: ContextTypes.DEFAULT_TYPE
         if qty < 1:
             raise ValueError
     except ValueError:
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "Qty must be a whole number, 1 or more. Try again:",
             reply_markup=_cancel_kb(),
         )
         return QTY_CUSTOM
     _draft(context)["qty"] = qty
-    return await _ask_price(update.message)
+    return await _ask_price(update, context)
 
 
-async def _ask_price(message):
+async def _ask_price(update, context):
     kb = InlineKeyboardMarkup(
         _grid([InlineKeyboardButton("Free (0)", callback_data="price:free"),
                InlineKeyboardButton("Custom", callback_data="price:custom")])
         + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
     )
-    await message.reply_text("Price per mint?", reply_markup=kb)
+    await _flow_show(update, context, "Price per mint?", reply_markup=kb)
     return PRICE
 
 
@@ -11120,12 +11577,13 @@ async def price_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     choice = query.data.split(":", 1)[1]
     if choice == "custom":
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             "Send the price in ETH (e.g. 0.0005):", reply_markup=_cancel_kb()
         )
         return PRICE_CUSTOM
     _draft(context)["price_eth"] = 0.0
-    return await _ask_start(query.message, context)
+    return await _ask_start(update, context)
 
 
 async def price_custom_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11136,16 +11594,17 @@ async def price_custom_received(update: Update, context: ContextTypes.DEFAULT_TY
         if price < 0:
             raise ValueError
     except ValueError:
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "Price must be a number in ETH, 0 or more. Try again:",
             reply_markup=_cancel_kb(),
         )
         return PRICE_CUSTOM
     _draft(context)["price_eth"] = price
-    return await _ask_start(update.message, context)
+    return await _ask_start(update, context)
 
 
-async def _ask_start(message, context=None):
+async def _ask_start(update, context):
     """When does the mint open?
 
     For an OpenSea stage the bot already knows the stage's start time
@@ -11156,9 +11615,7 @@ async def _ask_start(message, context=None):
     v2.17.5) and offers it as the same button; when that read fails
     or the start is 0, the step looks exactly as before.
     """
-    draft = {}
-    if context is not None:
-        draft = context.user_data.get("draft") or {}
+    draft = context.user_data.get("draft") or {}
     # v2.17.5: direct-contract flow. There is no OpenSea stage, so
     # read the drop's on-chain start and offer it as the same button.
     # Skipped for OpenSea drafts (their stage time, if any, is already
@@ -11199,7 +11656,7 @@ async def _ask_start(message, context=None):
             f"\n\nThe {draft.get('stage_label') or 'chosen'} stage opens at "
             f"{fmt_time(stage_start)}."
         )
-    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    await _flow_show(update, context, text, reply_markup=InlineKeyboardMarkup(rows))
     return START
 
 
@@ -11210,7 +11667,8 @@ async def start_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     choice = query.data.split(":", 1)[1]
     if choice == "custom":
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             "Send the start time, WAT. Either a time like 2026-12-01T18:00 "
             "or a countdown like in45m:",
             reply_markup=_cancel_kb(),
@@ -11227,15 +11685,15 @@ async def start_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             start_utc = None
         if start_utc is None:
-            return await _ask_start(query.message, context)
+            return await _ask_start(update, context)
         if start_utc <= datetime.now(timezone.utc):
             start_utc = datetime.now(timezone.utc)
         _draft(context)["start_utc"] = start_utc.isoformat()
-        return await _after_start(query.message, context)
+        return await _after_start(update, context)
     minutes = {"5m": 5, "15m": 15, "30m": 30}[choice]
     start_utc = datetime.now(timezone.utc) + timedelta(minutes=minutes)
     _draft(context)["start_utc"] = start_utc.isoformat()
-    return await _after_start(query.message, context)
+    return await _after_start(update, context)
 
 
 async def start_custom_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11243,31 +11701,33 @@ async def start_custom_received(update: Update, context: ContextTypes.DEFAULT_TY
         return ConversationHandler.END
     start_utc = parse_start(update.message.text or "")
     if start_utc is None:
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "I didn't understand that time. Use 2026-12-01T18:00 (WAT) or in45m:",
             reply_markup=_cancel_kb(),
         )
         return START_CUSTOM
     if start_utc <= datetime.now(timezone.utc) + timedelta(seconds=10):
-        await update.message.reply_text(
+        await _flow_show(
+            update, context,
             "That time is in the past (or under 10s away). Send another:",
             reply_markup=_cancel_kb(),
         )
         return START_CUSTOM
     _draft(context)["start_utc"] = start_utc.isoformat()
-    return await _after_start(update.message, context)
+    return await _after_start(update, context)
 
 
-async def _after_start(message, context):
+async def _after_start(update, context):
     """After a start time is set: a re-arm draft (v2.16) goes straight
     to the confirm step, since its wait mode and wallets are already
     set from the original job. A normal draft asks wait mode next."""
     if _draft(context).get("rearm"):
-        return await _ask_confirm(message, context)
-    return await _ask_waitmode(message, context)
+        return await _ask_confirm(update, context)
+    return await _ask_waitmode(update, context)
 
 
-async def _ask_waitmode(message, context):
+async def _ask_waitmode(update, context):
     """Fire at the set time, or wait for the drop to open on-chain?
 
     Waiting means the bot checks the drop every 2 seconds from the
@@ -11280,7 +11740,8 @@ async def _ask_waitmode(message, context):
                InlineKeyboardButton("👀 Wait for open", callback_data="waitmode:wait")])
         + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
     )
-    await message.reply_text(
+    await _flow_show(
+        update, context,
         "Fire exactly at the time you set, or wait for the drop to "
         "actually open on-chain?\n\n"
         "Waiting checks the drop every 2 seconds from your start time "
@@ -11297,22 +11758,22 @@ async def waitmode_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return ConversationHandler.END
     _draft(context)["wait_open"] = query.data.split(":", 1)[1] == "wait"
-    return await _ask_wallets(query.message, context)
+    return await _ask_wallets(update, context)
 
 
-async def _ask_wallets(message, context):
+async def _ask_wallets(update, context):
     """Which wallets should this mint use? Skipped when there is only one."""
     wallets = load_wallets()
     if len(wallets) <= 1:
         _draft(context)["wallets"] = [w["address"] for w in wallets]
-        return await _ask_confirm(message, context)
+        return await _ask_confirm(update, context)
     lines = ["Which wallets should this mint use?", ""]
     for wi, w in enumerate(wallets, start=1):
         alias = f'"{w["alias"]}" ' if w.get("alias") else ""
         lines.append(f"{wi}. {alias}[{w['source']}] {w['address'][:6]}...{w['address'][-4:]}")
     lines.append("")
     lines.append("Send 'all' or numbers like 1,2.")
-    await message.reply_text("\n".join(lines), reply_markup=_cancel_kb())
+    await _flow_show(update, context, "\n".join(lines), reply_markup=_cancel_kb())
     return WALLETS
 
 
@@ -11321,13 +11782,13 @@ async def wallets_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     picked, err = parse_wallet_selection(update.message.text or "", load_wallets())
     if err:
-        await update.message.reply_text(err, reply_markup=_cancel_kb())
+        await _flow_show(update, context, err, reply_markup=_cancel_kb())
         return WALLETS
     _draft(context)["wallets"] = picked
-    return await _ask_confirm(update.message, context)
+    return await _ask_confirm(update, context)
 
 
-async def _ask_confirm(message, context):
+async def _ask_confirm(update, context):
     d = _draft(context)
     cfg = CHAINS[d["chain"]]
     rows = []
@@ -11347,7 +11808,8 @@ async def _ask_confirm(message, context):
         wallet_label(wallets, by_addr[a.lower()])
         for a in picked if a.lower() in by_addr
     ) or "all wallets"
-    await message.reply_text(
+    await _flow_show(
+        update, context,
         f"Check this before I arm it:\n\n"
         f"Chain: {cfg['name']}\n"
         f"Contract: {d['contract']}\n"
@@ -11455,14 +11917,15 @@ SETUP_SPIN_FRAMES = 3
 SETUP_SPIN_DELAY_SECS = 0.35
 
 
-async def _setup_status(message, text):
-    """Send text, then animate it with a few braille frames in the
-    background while the caller's setup work runs. Returns (msg,
-    task) for _setup_status_done, or None if the send itself
-    failed. Never raises."""
-    try:
-        msg = await message.reply_text(text)
-    except Exception:
+async def _setup_status(update, context, text):
+    """Edit the flow's single message to this status text (v2.20.2:
+    edits in place via _flow_show, no longer sends a separate
+    message of its own), then animate it with a few braille frames
+    in the background while the caller's setup work runs. Returns
+    (msg, task) for _setup_status_done, or None if the edit/fallback
+    send both failed. Never raises."""
+    msg = await _flow_show(update, context, text)
+    if msg is None:
         return None
 
     async def _spin():
@@ -11505,7 +11968,7 @@ async def _confirm_arm(update, context, d):
     eligibility choice can still use it."""
     message = update.callback_query.message
     if d.get("mode") == "opensea":
-        _spin = await _setup_status(message, "Checking the allowlist before I arm this...")
+        _spin = await _setup_status(update, context, "Checking the allowlist before I arm this...")
         outcome, results, note = await _eligibility_for_draft(d)
         await _setup_status_done(_spin)
         if outcome == "refuse":
@@ -11514,7 +11977,8 @@ async def _confirm_arm(update, context, d):
             picked = [w for w in wallets
                       if w["address"] in (d.get("wallets") or [])]
             label = d.get("stage_label") or "this stage"
-            await message.reply_text(
+            await _flow_show(
+                update, context,
                 eligibility_refusal_text(results, picked, wallets, label))
             return ConversationHandler.END
         if outcome == "partial":
@@ -11530,7 +11994,8 @@ async def _confirm_arm(update, context, d):
                       per_row=1)
                 + [[InlineKeyboardButton("❌ Cancel", callback_data="elig:cancel")]]
             )
-            await message.reply_text(
+            await _flow_show(
+                update, context,
                 f"⚠️ {drop_txt} {'are' if plural else 'is'} NOT on the allowlist "
                 f"for the {d.get('stage_label') or 'chosen'} stage, so "
                 f"{'they' if plural else 'it'} cannot mint. "
@@ -11543,7 +12008,7 @@ async def _confirm_arm(update, context, d):
                                 "results": results, "note": note}
     job = _job_from_draft(d)
     context.user_data.pop("draft", None)
-    _spin = await _setup_status(message, "Checking the contract before I arm this...")
+    _spin = await _setup_status(update, context, "Checking the contract before I arm this...")
     text = await arm_job(context.application, job, message.chat_id)
     await _setup_status_done(_spin)
     await message.reply_text(text)
@@ -11561,7 +12026,7 @@ async def elig_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = _draft(context)
     if choice == "cancel":
         context.user_data.pop("draft", None)
-        await query.message.reply_text("Cancelled. Nothing was scheduled.")
+        await _flow_show(update, context, "Cancelled. Nothing was scheduled.")
         return ConversationHandler.END
     # Proceed: drop the wallets the check found ineligible. The rest
     # (eligible, or could not be checked) stay, and fire time decides.
@@ -11572,7 +12037,7 @@ async def elig_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d["wallets"] = [a for a in picked if a.lower() not in ineligible]
     job = _job_from_draft(d)
     context.user_data.pop("draft", None)
-    _spin = await _setup_status(query.message, "Checking the contract before I arm this...")
+    _spin = await _setup_status(update, context, "Checking the contract before I arm this...")
     text = await arm_job(context.application, job, query.message.chat_id)
     await _setup_status_done(_spin)
     await query.message.reply_text(text)
@@ -11599,7 +12064,7 @@ async def confirm_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    [InlineKeyboardButton("🔁 Replace", callback_data="dup:replace")])
                   + [InlineKeyboardButton("❌ Keep the old job", callback_data="dup:cancel")])
         )
-        await query.message.reply_text(_dup_block_text(dups, d["chain"]), reply_markup=kb)
+        await _flow_show(update, context, _dup_block_text(dups, d["chain"]), reply_markup=kb)
         return DUPCHECK
     return await _confirm_arm(update, context, d)
 
@@ -11617,7 +12082,7 @@ async def dup_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = _draft(context)
     if choice == "cancel" or not d.get("contract"):
         context.user_data.pop("draft", None)
-        await query.message.reply_text("Kept the old job. Nothing new was scheduled.")
+        await _flow_show(update, context, "Kept the old job. Nothing new was scheduled.")
         return ConversationHandler.END
     dups = find_duplicate_jobs(d.get("chain"), d.get("contract"))
     if dups and choice != "replace":
@@ -11626,23 +12091,23 @@ async def dup_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    [InlineKeyboardButton("🔁 Replace", callback_data="dup:replace")])
                   + [InlineKeyboardButton("❌ Keep the old job", callback_data="dup:cancel")])
         )
-        await query.message.reply_text(_dup_block_text(dups, d.get("chain")), reply_markup=kb)
+        await _flow_show(update, context, _dup_block_text(dups, d.get("chain")), reply_markup=kb)
         return DUPCHECK
     if dups:
         if _dup_blocks_replace(dups):
             context.user_data.pop("draft", None)
-            await query.message.reply_text(_dup_block_text(dups, d.get("chain")))
+            await _flow_show(update, context, _dup_block_text(dups, d.get("chain")))
             return ConversationHandler.END
         notes = [_do_cancel(jid) for jid, _ in dups]
-        await query.message.reply_text("🔁 " + " ".join(notes) + " Arming the new one...")
+        await _flow_show(update, context, "🔁 " + " ".join(notes) + " Arming the new one...")
     if d.get("rearm"):
         # A re-arm has not been confirmed yet: continue it (confirm
         # step, or the start-time step when the old time is past).
-        return await _continue_rearm(query.message, context)
+        return await _continue_rearm(update, context)
     return await _confirm_arm(update, context, d)
 
 
-async def _continue_rearm(message, context):
+async def _continue_rearm(update, context):
     """Next step of a re-arm (v2.16): the confirm step when the old
     start time is still in the future, the start-time step when it is
     past. Returns the ConversationHandler state for it."""
@@ -11652,8 +12117,8 @@ async def _continue_rearm(message, context):
     except ValueError:
         start_utc = None
     if start_utc is not None and start_utc > datetime.now(timezone.utc):
-        return await _ask_confirm(message, context)
-    return await _ask_start(message, context)
+        return await _ask_confirm(update, context)
+    return await _ask_start(update, context)
 
 
 async def rearm_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11671,14 +12136,15 @@ async def rearm_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         jid = int(query.data.split(":", 1)[1])
     except (IndexError, ValueError):
-        await query.message.reply_text("That job is gone. Start again with /mint.")
+        await _flow_show(update, context, "That job is gone. Start again with /mint.")
         return ConversationHandler.END
     job = jobs.get(jid)
     if job is None:
-        await query.message.reply_text(f"No job #{jid}. Start again with /mint.")
+        await _flow_show(update, context, f"No job #{jid}. Start again with /mint.")
         return ConversationHandler.END
     if job.get("status") != "failed":
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             f"Job #{jid} is {job.get('status')}, nothing to re-arm."
         )
         return ConversationHandler.END
@@ -11688,7 +12154,8 @@ async def rearm_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # /mintcalldata with the same chain, contract and calldata
         # IS the re-arm, so say that instead of silently mis-arming
         # it as a normal direct-contract job.
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             f"Job #{jid} was a calldata mint, which doesn't go through the "
             f"guided flow. Re-run /mintcalldata with the same chain, "
             f"contract and calldata to arm it again."
@@ -11733,12 +12200,13 @@ async def rearm_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   + [InlineKeyboardButton("❌ Keep the old job", callback_data="dup:cancel")])
         )
         name_txt = f" ({job['name']})" if job.get("name") else ""
-        await query.message.reply_text(
+        await _flow_show(
+            update, context,
             f"Re-arming Job #{jid}{name_txt}:\n" + _dup_block_text(dups, job["chain"]),
             reply_markup=kb,
         )
         return DUPCHECK
-    return await _continue_rearm(query.message, context)
+    return await _continue_rearm(update, context)
 
 
 async def flow_cancelled(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -11746,7 +12214,7 @@ async def flow_cancelled(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     context.user_data.pop("draft", None)
-    await query.message.reply_text("Cancelled. Nothing was scheduled.")
+    await _flow_show(update, context, "Cancelled. Nothing was scheduled.")
     return ConversationHandler.END
 
 
@@ -11759,7 +12227,7 @@ async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         await cmd_cancel(update, context)
     else:
-        await update.message.reply_text("Cancelled. Nothing was scheduled.")
+        await _flow_show(update, context, "Cancelled. Nothing was scheduled.")
     return ConversationHandler.END
 
 
@@ -13214,7 +13682,7 @@ async def mint_menu_entry(update, context):
     if not await _owner_only(update):
         return ConversationHandler.END
     context.user_data.pop("draft", None)
-    await update.message.reply_text(CHAIN_STEP_TEXT, reply_markup=_chain_kb())
+    await _flow_show(update, context, CHAIN_STEP_TEXT, reply_markup=_chain_kb())
     return CHAIN
 
 

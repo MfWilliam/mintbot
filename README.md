@@ -18,7 +18,7 @@ each one prints its own pass/fail count at the bottom. Run one
 from the repo root:
 
 ```
-python tests/test_v2201.py
+python tests/test_v2211.py
 ```
 
 A release is one commit, and the changelog below is the release
@@ -371,6 +371,9 @@ it arms anyway with a note, since the call cannot be verified yet.
 
 ## Changelog
 
+- **v2.21.1:** Stage 2a of the review-fix build: persistent per-endpoint sender threads. One long-lived thread per warmed broadcast endpoint is started at T-5s alongside the connection warming, so at the open sending is a wake-up, not a thread creation, and a retry re-arms the same thread and the same warmed connection. Each sender fires early by half its own measured TCP+TLS connect time, so the bytes are timed to arrive at the open instead of leaving the process at it; an endpoint with no measured connect time never fires early. If a persistent sender is missing for any configured endpoint, the whole broadcast falls back to the old thread-pool path instead of firing to fewer endpoints. The rest of stage 2 (clock-based firing, faster polling near the open) and stages 3 and 4 are not in this release.
+- **v2.21.0:** Stage 1 of the review-fix build: the double-mint sequence. The late-receipt check used to look up every hash a wallet had ever sent, so a still-pending later attempt's lookup could land on an earlier attempt's already-known revert and release the nonce pin while the later attempt was still live; a fresh nonce could then be signed and sent while the first one was still outstanding. Every hash is now tagged with the nonce it was sent at and the check only considers hashes at the current pinned nonce; a new send clears any stale receipt on the wallet's state; an RPC error during a receipt lookup no longer reads as "not found"; and the pin is only released after polling for a few seconds. The hash-to-nonce mapping and the pin survive a restart through saved fire records. The free-only guard, pre-signing and broadcasting are untouched.
+- **v2.20.2:** The guided /mint flow edits one message instead of sending a new one per step. Tapping a button edits the message it is attached to; pasting text edits the bot's own last prompt. The Cancel button stays on that one message the whole way through, and the v2.20.0 spinner animates the same message instead of adding its own. The final armed / failed / needs-confirm result still arrives as a separate message so it notifies. Nothing on the fire path changed; this is presentation only in the guided-flow handlers.
 - **v2.20.1:** Two fixes. --wait-open on /mintcalldata can now arm a drop that is not open yet: a reverting simulation no longer blocks arming, and the existing wait loop polls until the calldata stops reverting. --selector is removed: it was never read, so it was silently swallowed.
 - **v2.20.0:** Calldata mint, /wlcheck, and a little button feel. /mintcalldata mints any contract with calldata you supply, simulated per wallet before arming; a wallet that reverts right now is skipped, and a paid value parks the job as needs-confirm. /wlcheck checks each wallet against an OpenSea allowlist using the eligibility query, never the mint-build endpoint. The guided flow's Checking messages animate with a short spinner during setup only. The fire path, pre-sign gate, SeaDrop path, free-only guard and owner gate are untouched.
 - **v2.19.3:** /start is a short greeting with a button hub; the full command list moved to /help. /addkey adds a wallet you already own from a private chat; the message is deleted as soon as it is read. The /mint opensea usage error uses a plain placeholder instead of a real-looking example link. The fire path, pre-signing, sequencer reads, and RPC logic are untouched.

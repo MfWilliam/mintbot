@@ -45,7 +45,7 @@ class Eth:
     def get_transaction_receipt(self, h):
         if h in self.receipts:
             return self.receipts[h]
-        raise Exception("not found")
+        raise TransactionNotFound("not found")
 
     def get_transaction_count(self, a, blk):
         return self.latest
@@ -96,8 +96,15 @@ def fake_mark_finished(job, status, result):
     finished[job.get("id")] = (status, result)
 
 
+class TransactionNotFound(Exception):
+    """Stand-in for web3.exceptions.TransactionNotFound (v2.21.0):
+    the normal, non-error shape of "no receipt for this hash yet",
+    which _late_receipt_check now tells apart from a real RPC error."""
+
+
 ns = {"Web3": FakeWeb3, "json": json, "time": FastTime, "asyncio": FastAsyncio,
       "threading": threading, "datetime": datetime, "timezone": timezone,
+      "TransactionNotFound": TransactionNotFound,
       "print": _noop, "_FEE_KEYS": ("gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"),
       "PRESIGN_RECEIPT_TIMEOUT_SECS": 10, "TELEGRAM_CHUNK_CHARS": 4000,
       "CHAINS": {"robinhood": {"name": "Robinhood Chain", "explorer": "https://x"}},

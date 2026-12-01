@@ -216,10 +216,20 @@ async def fake_confirm(update, context, d):
 async def fake_continue(message, context):
     flow.append(("REARM", None))
     return "NEXT"
+
+
+# (v2.20.2) dup_picked shows the duplicate-block prompt via
+# _flow_show now instead of query.message.reply_text directly; this
+# fake keeps appending to the same `flow` list the rest of the test
+# already asserts against, so the capture point moves but what it
+# captures doesn't.
+async def fake_flow_show(update, context, text, reply_markup=None):
+    flow.append((text, reply_markup))
 CH = type("CH", (), {"END": "END"})
 ns_d = dict(ns, jobs=jobs_fixture(), _owner_only=owner_ok, _confirm_arm=fake_confirm,
             _continue_rearm=fake_continue, ConversationHandler=CH, DUPCHECK="DUPCHECK",
-            _draft=lambda ctx: ctx.user_data.setdefault("draft", {}), _do_cancel=None)
+            _draft=lambda ctx: ctx.user_data.setdefault("draft", {}), _do_cancel=None,
+            _flow_show=fake_flow_show)
 ns_d["_do_cancel"] = lambda jid: (ns_d["jobs"][jid].__setitem__("status", "cancelled")
                                   or f"Job #{jid} cancelled.")
 ns_d["Update"] = ns_d["ContextTypes"] = type("X", (), {"DEFAULT_TYPE": None})

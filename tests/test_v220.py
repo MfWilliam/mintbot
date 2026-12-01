@@ -263,7 +263,7 @@ ns4 = {"asyncio": asyncio}
 class SetBag(set):
     pass
 ns4["_BACKGROUND_TASKS"] = SetBag()
-lift(ns4, "_setup_status", "_setup_status_done")
+lift(ns4, "_draft", "_flow_show", "_setup_status", "_setup_status_done")
 for a in TREE.body:
     if isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id in
                                          ("_SPINNER_FRAMES", "SETUP_SPIN_FRAMES", "SETUP_SPIN_DELAY_SECS")
@@ -272,21 +272,49 @@ for a in TREE.body:
 ns4["SETUP_SPIN_DELAY_SECS"] = 0.01  # keep the test fast
 
 
+# (v2.20.2) _setup_status now edits the flow's one message via
+# _flow_show instead of sending its own, so the fake here is a
+# callback-query update whose query.message is the thing animated,
+# matching how the real guided-flow handlers call it.
 class FakeMsg:
-    def __init__(self):
+    def __init__(self, chat_id=1, message_id=1):
         self.texts = []
+        self.chat_id = chat_id
+        self.message_id = message_id
 
-    async def reply_text(self, text, **kw):
+    async def reply_text(self, text, reply_markup=None):
         self.texts.append(text)
         return self
 
-    async def edit_text(self, text, **kw):
+    async def edit_text(self, text, reply_markup=None):
         self.texts.append(text)
+        return self
+
+
+class FakeQuery:
+    def __init__(self, msg):
+        self.message = msg
+
+    async def edit_message_text(self, text, reply_markup=None):
+        self.message.texts.append(text)
+        return self.message
+
+
+class FakeUpdate:
+    def __init__(self, msg):
+        self.callback_query = FakeQuery(msg)
+
+
+class FakeCtx:
+    def __init__(self):
+        self.user_data = {}
 
 
 async def spin_scenario():
     msg = FakeMsg()
-    status = await ns4["_setup_status"](msg, "Checking the contract before I arm this...")
+    upd = FakeUpdate(msg)
+    ctx = FakeCtx()
+    status = await ns4["_setup_status"](upd, ctx, "Checking the contract before I arm this...")
     await asyncio.sleep(0.03)
     frames_mid = len(msg.texts)
     await ns4["_setup_status_done"](status)
@@ -301,13 +329,25 @@ check("the status message is sent, then animated with at least one more frame",
 check("the animation stops once _setup_status_done is awaited (no frames added after)",
       after == mid)
 
-broken = FakeMsg()
+
+class DyingQuery:
+    def __init__(self):
+        self.message = self
+
+    async def edit_message_text(self, *a, **k):
+        raise RuntimeError("telegram down")
+
+    async def reply_text(self, *a, **k):
+        raise RuntimeError("telegram down")
 
 
-async def boom(*a, **k):
-    raise RuntimeError("telegram down")
-broken.reply_text = boom
-check("a failed send is handled, not raised", run(ns4["_setup_status"](broken, "x")) is None)
+class DyingUpdate:
+    def __init__(self):
+        self.callback_query = DyingQuery()
+
+
+check("a failed send is handled, not raised",
+      run(ns4["_setup_status"](DyingUpdate(), FakeCtx(), "x")) is None)
 check("_setup_status_done on None is a no-op", run(ns4["_setup_status_done"](None)) is None)
 
 for fname in ("run_job", "run_job_guarded", "_fire_send_round", "_fire_wait_round",
