@@ -1,10 +1,14 @@
-# MintBot - a first-come-first-served minting bot for Telegram
+# MintBot - my first-come-first-served minting bot for Telegram
 
-Tell it about a mint over Telegram and it prepares the transaction
-ahead of time, then submits it the moment the mint opens. No browser
+MintBot is my personal Telegram bot for FCFS minting. I tell it
+about a mint over Telegram and it prepares the transaction ahead of
+time, then submits it the moment the mint opens. No browser
 clicking, no waiting on a mint page. Whether the mint lands still
 depends on the chain's sequencer, network latency, transaction
 validity, and available supply.
+
+This repo is public so the code can be read. It is written for my
+own use, not as a guide for anyone else to set up their own copy.
 
 ## Code and tests
 
@@ -20,81 +24,25 @@ python tests/test_v2201.py
 A release is one commit, and the changelog below is the release
 history.
 
-## Setup (do once, ~15 minutes)
+## How it's run
 
-### 1. Make a mint wallet
-
-1. In MetaMask, create a **brand new wallet** just for minting.
-   Call it "MintBot" so you never mix it up with your main wallet.
-2. Add the Robinhood Chain network to MetaMask:
-   - Network name: `Robinhood Chain`
-   - RPC URL: `https://rpc.mainnet.chain.robinhood.com`
-   - Chain ID: `4663`
-   - Currency symbol: `ETH`
-   - Block explorer: `https://robinhoodchain.blockscout.com`
-   (Base, Arbitrum and HyperEVM work the same way, and the details are
-   in `chains.py` if you want to add them to MetaMask too.)
-3. Send a **small** amount of ETH to this new wallet on Robinhood
-   Chain, just enough for gas and any mint you plan (free mints only
-   need gas, which is tiny, about 0.02 gwei).
-4. In MetaMask, export this wallet's **private key** (Account details
-   → Show private key). You will need it in the next step. Never
-   share it with anyone, never paste it in a chat.
-
-### 2. Run it somewhere
-
-**On a host (recommended).** Any small Python host works. The bot
-is one process and fits in ~256 MB, so a free tier is enough.
-Upload the repo files, set these four values in the host's
-environment settings, and set the start file to `mintbot.py`:
+One Python process (Python 3.14; the web3 library's `ckzg` piece
+has no ready-made install for 3.15 yet). It runs on a small host,
+not on my laptop, so it is awake when a mint is due. Config comes
+from environment variables:
 
 ```
-BOT_TOKEN=your token from @BotFather
-PRIVATE_KEY=the mint wallet's private key from step 1
-OWNER_ID=your Telegram user id (message @userinfobot, it replies with "Id")
-MAIN_WALLET=your main wallet address
+BOT_TOKEN=the bot's token from @BotFather
+PRIVATE_KEY=the mint wallet's private key
+OWNER_ID=my Telegram user id
+MAIN_WALLET=my main wallet address
 ```
 
-Only your Telegram id can use the bot. Anyone else messaging it
-gets silence.
+Only my Telegram id can use it. Anyone else messaging it gets
+silence.
 
-**On your own machine.** Install **Python 3.14** (64-bit) from
-python.org. Do NOT use Python 3.15 yet. The web3 library's `ckzg`
-piece has no ready-made install for 3.15, and the install fails
-trying to build it. On the first install screen, tick
-**"Add python.exe to PATH"**. Check it with `py -3.14 --version`
-(Windows) or `python3.14 --version`. Copy the repo files somewhere
-simple, e.g. your Desktop, then install the libraries:
-
-```
-cd %USERPROFILE%\Desktop\mintbot
-py -3.14 -m pip install -r requirements.txt
-```
-
-(Use `py -3.14 -m pip`, not plain `pip`. Windows can have more than
-one Python, and this makes sure the libraries land in the 3.14 one
-that will run the bot. On macOS/Linux the same command is
-`python3.14 -m pip install -r requirements.txt`. If the folder is
-somewhere else, use that path instead. If pip complains about
-permissions, use a virtual environment instead: `py -3.14 -m venv
-venv`, then `venv\Scripts\activate`, then install again, and
-activate it every time before starting the bot.)
-
-Then copy `.env.example` to a new file called `.env` (same folder)
-and fill in the four lines above. The file must be called exactly
-`.env`, not `main.env` or `.env.txt`. If the bot says it cannot
-find `.env`, check the real name in the terminal.
-
-Start it with:
-
-```
-py -3.14 mintbot.py
-```
-
-### 3. Check it
-
-Open Telegram, find your bot, send `/start`. If it replies, you
-are live.
+The mint wallet is a separate wallet made just for minting, never
+the main wallet. It holds only gas money and what a mint needs.
 
 ## Multi-wallet (v2.7+)
 
@@ -269,9 +217,9 @@ bot on the host, that clears any stuck flow.
 - The bot is a normal Telegram bot. You message it, it messages you back.
 - It only mints with a **separate mint wallet** made just for minting.
   Never your main wallet.
-- It has to be running when a mint is due. Most people run it on a
-  small host; it also runs on your own machine, but then that machine
-  has to be on and awake, or the bot sleeps with it.
+- It has to be running when a mint is due. It runs on a small host
+  so it is awake when a mint is due; on a laptop it would sleep
+  with the machine.
 
 ## Using it - buttons (easiest)
 
@@ -395,46 +343,24 @@ If the call would revert (wrong function, mint not open yet, sold out),
 it tells you and does not arm. If the start time is still in the future
 it arms anyway with a note, since the call cannot be verified yet.
 
-## Test it before you trust it
-
-1. Schedule a mint far in the future (`in2h`) on a contract you know,
-   then `/cancel` it. This proves the whole chain works.
-2. First real use: pick a free mint you do not care much about, watch
-   what the bot reports, and check the result on the explorer.
-
 ## If something goes wrong
 
-- **Bot does not reply:** the script is not running, or the machine
-  it runs on is asleep. Restart it with `py -3.14 mintbot.py`.
-- **"NetworkError" / "httpx.ConnectError" in the terminal:** the machine
-  lost its connection to Telegram. The bot now restarts itself after
-  10 seconds and keeps your jobs. If it keeps happening, the internet
-  is the problem, not the bot.
-- **Running on a host:** you do not need a .env file there. Set
-  BOT_TOKEN, PRIVATE_KEY, OWNER_ID and MAIN_WALLET as environment
-  variables in the host's panel and the bot reads them. Set the start
-  file to mintbot.py if the host asks for one. The entry file a host
-  starts by default varies, so check what yours starts and change it
-  to mintbot.py if it is not already. The bot polls Telegram, so it
-  needs no web address. If the host installs from a zip, upload the
-  flat zip (files at the top level, not inside a folder), because the
-  panel looks for requirements.txt at the root. Scheduled jobs are
-  saved in jobs.json next to the script, so they survive a restart.
-  Generated wallets live in wallets.json on the host, so they survive
-  restarts too, but not a deleted deployment, so back them up with
-  `/showkey`. To add a wallet you already own, add `EXTRA_PRIVATE_KEYS`
-  in the Environment tab the same way. Once the hosted bot is up,
-  STOP the bot on your own machine. Two copies polling the same token
-  fight each other (`terminated by other getUpdates request`).
-- **"Preflight found problems":** read the list it gives you. Common
+- **Bot does not reply:** the process is not running, or the host
+  is down. Restart it.
+- **"NetworkError" / "httpx.ConnectError":** the connection to
+  Telegram dropped. The bot restarts itself after 10 seconds and
+  keeps its jobs.
+- **"Preflight found problems":** read the list it gives. Common
   ones: mint not open yet (wrong start time), sold out, wallet already
   minted, not enough balance. With several wallets, a wallet that
   already minted is just skipped and the others still fire, the armed
   message says which ones were skipped.
 - **Job failed after 3 tries:** the mint probably sold out, or the
   contract rejected the call. Check the transaction on the explorer.
-- **Machine restarts:** start the script again. Jobs that were scheduled
-  for a future time are saved and re-arm automatically.
+- **Restarts:** scheduled jobs are saved in jobs.json and re-arm
+  automatically. Generated wallets live in wallets.json on the host,
+  so they survive restarts too, but not a deleted deployment, so back
+  them up with `/showkey`.
 
 ## Safety rules (do not skip these)
 
