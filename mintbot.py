@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.21.6 - a personal FCFS minting bot.
+MintBot v2.22.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -189,9 +189,12 @@ v2.21.5: Stages 3-4 of the review-fix build: logging order and a handful of boun
 
 v2.21.6: A batch of smaller confirmed bugs from the original review, the clear-cut low-risk subset. Base's duplicate PublicNode RPC removed (base-rpc.publicnode.com dropped, one provider was taking 2 of 3 read-fallback slots). block_time_secs added for Arbitrum, HyperEVM, Robinhood and Ink, which were silently falling back to the 1.0s default; the values are estimates where not independently verified live, flagged inline in chains.py. A dedicated FeeCapExceeded exception replaces matching the substring "fee cap" in error text to decide whether to stop retrying, so a retryable on-chain rejection whose wording happens to contain it can no longer be mistaken for the job's own deliberate cap refusal. Error text is now redacted before being truncated, and the node's reported baseFee is parsed from the full message before the cut and stored attempt-tagged, so a retry's fee calculation no longer bleeds an older attempt's baseFee into a newer one. The warmed-connection send path now sets the same User-Agent the cold path always had, and a warm-send failure logs its reason instead of silently falling through.
 
+v2.22.0: The winrate tracker. A new /winrate command shows wins vs attempts overall, per chain and per wallet (wallet number, not address). A win is a job that minted; an attempt is a job that fired at least one send; cancelled jobs never count. Counts survive a server wipe through an optional sync to a GitHub repo via the Contents API and a Personal Access Token (GITHUB_TOKEN, GITHUB_REPO, with GITHUB_STATS_PATH and GITHUB_BRANCH defaulted); without a token the bot keeps a local stats.json and /winrate still works, it just cannot survive a wipe. The synced file holds only win/attempt counts and counted job ids, no addresses or keys. On startup the bot loads the local file (or the durable copy when the local file is missing, e.g. a fresh server) and backfills from whatever finished jobs are in jobs.json, idempotent via the counted-jobs list so a restart never double-counts. The whole feature hooks through exactly one chokepoint, _mark_finished, which already runs for every job that reaches done/failed/cancelled; stats recording never raises, so a stats failure can never stop a job from being marked finished.
+
 """
 
 import asyncio
+import base64
 import concurrent.futures
 import contextvars
 import secrets
@@ -682,6 +685,27 @@ if _missing:
 # (Same folder rule as jobs.json: /data on a host, script dir on a laptop.)
 _JOBS_DIR = "/data" if os.path.isdir("/data") else os.path.dirname(os.path.abspath(__file__))
 WALLETS_FILE = os.path.join(_JOBS_DIR, "wallets.json")
+
+# ---------------------------------------------------------------- winrate (v2.22.0)
+# The winrate count must survive a server being wiped (the US East
+# server's deletion on 2026-11-29 took jobs.json, and the history
+# in it, with it). The local copy below still lives next to jobs.json
+# (gone on a wipe, same as jobs.json); the durable part is an
+# optional sync to the GitHub repo that already holds this code,
+# via the Contents API and a Personal Access Token -- no git
+# binary, no OAuth flow, just one HTTPS call per sync, matching how
+# every other HTTP call in this file already works (urllib, no new
+# dependency). Unset (no GITHUB_TOKEN) means local-only: the bot
+# still runs and /winrate still works, it just cannot survive a
+# server wipe until the token is set.
+STATS_FILE = os.path.join(_JOBS_DIR, "stats.json")
+GITHUB_TOKEN = ENV.get("GITHUB_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")
+GITHUB_REPO = (ENV.get("GITHUB_REPO", "") or os.environ.get("GITHUB_REPO", "")).strip()
+GITHUB_STATS_PATH = (ENV.get("GITHUB_STATS_PATH", "")
+                     or os.environ.get("GITHUB_STATS_PATH", "")
+                     or "mintbot_stats/winrate.json").strip()
+GITHUB_BRANCH = (ENV.get("GITHUB_BRANCH", "") or os.environ.get("GITHUB_BRANCH", "")
+                or "main").strip()
 
 
 _ADDR_CACHE = {}
@@ -1225,7 +1249,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.21.6"
+MINTBOT_USER_AGENT = "MintBot/2.22.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -4459,11 +4483,22 @@ def _mark_finished(job, status, result):
     carry a raw web3 exception (a keyed RPC URL embeds the key in
     the first 200 chars), and jobs.json is read back into Telegram.
     Redacting here is the chokepoint, so no single call site can
-    leak again. A result with no URL passes through unchanged."""
+    leak again. A result with no URL passes through unchanged.
+
+    (v2.22.0) The single chokepoint every job's final status passes
+    through -- done/failed/cancelled, live fire or restart recovery
+    alike -- so it is also the one place to update the winrate
+    stats, instead of hunting down every call site that can finish a
+    job. A cancelled job is explicitly excluded (never counts as an
+    attempt, per the /winrate spec); _record_winrate_for_job itself
+    never raises, so a stats failure here can never stop the job
+    from actually being marked finished."""
     job["status"] = status
     job["result"] = _redact_urls_in_text(result)
     job["finished_utc"] = datetime.now(timezone.utc).isoformat()
     save_jobs()
+    if status in ("done", "failed"):
+        _record_winrate_for_job(job)
 
 
 def load_jobs():
@@ -4499,6 +4534,321 @@ def load_jobs():
         # the next save made it permanent. Now the file is copied
         # aside and the owner is told at startup (see _rearm).
         _preserve_unreadable(_path, e)
+
+
+# ---------------------------------------------------------------- winrate (v2.22.0)
+# A win is a job that minted (status "done" -- run_job only sets that
+# when any_minted is True). An attempt is a job that fired at least
+# one send; cancelled jobs are never attempts (a cancel only ever
+# succeeds before a job reaches "firing", so a cancelled job never
+# sent anything). A job that fired but never minted is an attempt,
+# not a win -- both counts increment, the win count alone does not.
+_winrate_stats = {"overall": {"wins": 0, "attempts": 0},
+                  "by_chain": {}, "by_wallet": {}, "counted_jobs": []}
+_WINRATE_LOCK = threading.Lock()
+
+
+def _winrate_default():
+    return {"overall": {"wins": 0, "attempts": 0},
+            "by_chain": {}, "by_wallet": {}, "counted_jobs": []}
+
+
+def _job_wallet_summary(job):
+    """Each wallet's outcome for this job, as a list of {"wi",
+    "minted", "sent"} dicts -- the minimum _record_winrate_for_job
+    needs, read from whichever source the job's version actually
+    saved.
+
+    job["_wallet_summary"] (v2.21.2+) is the precise source: it
+    already marks skip_reason separately from a real send. Jobs
+    shipped before that release never saved it, so for those this
+    falls back to job["fire_metrics"] (v2.18.0+, one entry per
+    wallet that actually broadcast -- a wallet that never reached
+    the fire phase has no entry, which is exactly "did not send")
+    combined with job["minted_tokens"] (v2.19.0+, one entry per
+    wallet that minted) to work out which wallets sent and which of
+    those minted. A job old enough to have neither returns [] --
+    its win/attempt status still comes through at the job level via
+    job["status"], just without a per-wallet breakdown. Never
+    raises."""
+    try:
+        summary = job.get("_wallet_summary")
+        if summary:
+            return [{"wi": w.get("wi"), "minted": bool(w.get("minted")),
+                     "sent": bool(w.get("tx_hash")) or bool(w.get("minted"))}
+                    for w in summary if not w.get("skip_reason")]
+        metrics = job.get("fire_metrics") or []
+        if metrics:
+            minted_wi = {m.get("wallet") for m in (job.get("minted_tokens") or [])
+                        if m.get("wallet") is not None}
+            return [{"wi": m.get("wallet"), "minted": m.get("wallet") in minted_wi,
+                     "sent": True} for m in metrics if m.get("wallet") is not None]
+        return []
+    except Exception:
+        return []
+
+
+def _job_is_attempt(job):
+    """True if this job fired at least one send. Checked from
+    whichever source _job_wallet_summary could build; a job with no
+    per-wallet data at all (older than fire_metrics, v2.18.0) falls
+    back to rpc_result_lines (any broadcast attempt left a line)
+    as the last resort. Never raises."""
+    try:
+        wallets = _job_wallet_summary(job)
+        if wallets:
+            return any(w.get("sent") for w in wallets)
+        return bool(job.get("rpc_result_lines"))
+    except Exception:
+        return False
+
+
+def load_winrate_stats():
+    """Load the local stats file, or the durable store's copy when
+    the local file is missing (a fresh server after a wipe). Never
+    raises, never crashes the bot: an unreachable durable store
+    just means starting from the empty default and backfilling from
+    jobs.json below, same as today's behaviour pre-v2.22.0."""
+    global _winrate_stats
+    if os.path.exists(STATS_FILE):
+        try:
+            with open(STATS_FILE) as f:
+                loaded = json.load(f)
+            for k in ("overall", "by_chain", "by_wallet", "counted_jobs"):
+                loaded.setdefault(k, _winrate_default()[k])
+            _winrate_stats = loaded
+            return
+        except Exception as e:
+            print(f"[winrate] local stats.json unreadable, trying the "
+                  f"durable store: {e}", flush=True)
+    remote = _github_get_stats()
+    if remote is not None:
+        _sha, data = remote
+        if isinstance(data, dict):
+            for k in ("overall", "by_chain", "by_wallet", "counted_jobs"):
+                data.setdefault(k, _winrate_default()[k])
+            _winrate_stats = data
+            try:
+                save_winrate_stats_local()
+            except Exception:
+                pass
+            print("[winrate] loaded from the durable store (no local "
+                  "stats.json -- fresh server)", flush=True)
+            return
+    print("[winrate] starting from zero (no local file, durable store "
+          "unreachable or not configured); backfilling from jobs.json",
+          flush=True)
+
+
+def save_winrate_stats_local():
+    """Atomic local write. Never raises on its own -- the caller
+    (_record_winrate_for_job) already wraps everything in a
+    try/except, so a disk error here is swallowed the same way the
+    rest of this module treats stats as never allowed to break a
+    mint."""
+    _atomic_write_json(STATS_FILE, _winrate_stats)
+
+
+def _github_configured():
+    return bool(GITHUB_TOKEN and GITHUB_REPO)
+
+
+def _github_api_request(method, path_suffix, body=None, timeout=15):
+    """One GitHub REST API call (Contents API). Returns
+    (status, parsed_json_or_None). Never raises. Uses the Contents
+    API specifically because it needs no git binary and no OAuth
+    flow on a server that has neither -- one HTTPS call with a
+    Personal Access Token in the Authorization header, same shape
+    as every other HTTP call already in this file."""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path_suffix}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {GITHUB_TOKEN}")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("User-Agent", MINTBOT_USER_AGENT)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+            return e.code, (json.loads(raw) if raw else None)
+        except Exception:
+            return e.code, None
+    except Exception as e:
+        print(f"[winrate] GitHub API request failed: "
+              f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+        return 0, None
+
+
+def _github_get_stats():
+    """(sha, parsed_dict) of the durable stats file, or None when
+    not configured, unreachable, or the file does not exist yet
+    (a brand-new repo path). Never raises."""
+    if not _github_configured():
+        return None
+    status, data = _github_api_request(
+        "GET", f"{GITHUB_STATS_PATH}?ref={GITHUB_BRANCH}")
+    if status != 200 or not isinstance(data, dict) or "content" not in data:
+        return None
+    try:
+        content = base64.b64decode(data["content"]).decode("utf-8")
+        return data.get("sha"), json.loads(content)
+    except Exception as e:
+        print(f"[winrate] could not decode the durable store's content: "
+              f"{e}", flush=True)
+        return None
+
+
+def _github_put_stats(stats_obj):
+    """Write stats_obj to the durable store, creating the file if it
+    does not exist yet. Reads the current sha first (the Contents
+    API requires it to update an existing file; omitting it when
+    the file already exists fails the write). Never raises; logs
+    the outcome either way so a sync failure is diagnosable, not
+    silent."""
+    if not _github_configured():
+        return False
+    existing = _github_get_stats()
+    sha = existing[0] if existing else None
+    body = {
+        "message": "mintbot: update winrate stats",
+        "content": base64.b64encode(
+            json.dumps(stats_obj, indent=2).encode()).decode(),
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    status, _resp = _github_api_request(
+        "PUT", GITHUB_STATS_PATH, body=body)
+    if status in (200, 201):
+        print("[winrate] synced to the durable store", flush=True)
+        return True
+    print(f"[winrate] durable sync failed (status {status}); the local "
+          f"copy still has the current numbers and the next job's sync "
+          f"will try again", flush=True)
+    return False
+
+
+def _sync_winrate_durable_background():
+    """Fire-and-forget durable sync, off the event loop. Never
+    raises, never blocks the caller: a plain daemon thread, not an
+    asyncio task, because _record_winrate_for_job (the only caller)
+    is a sync function that can run from contexts without a
+    reliably-running event loop. A no-op (not even a thread) when
+    the durable store is not configured, so a sync-less setup pays
+    nothing for this."""
+    if not _github_configured():
+        return
+    with _WINRATE_LOCK:
+        snapshot = json.loads(json.dumps(_winrate_stats))
+    threading.Thread(target=_github_put_stats, args=(snapshot,),
+                     daemon=True).start()
+
+
+def _record_winrate_for_job(job):
+    """Update the in-memory + local stats for one finished job, then
+    kick off a background durable sync. Idempotent: a job id already
+    in counted_jobs is skipped, so calling this twice for the same
+    job (the live call from _mark_finished, plus a later backfill
+    pass that has not yet learned this job was already counted)
+    never double-counts. Cancelled jobs are never passed in by
+    _mark_finished's call site below; this function does not
+    special-case status itself, it only knows win/attempt. Never
+    raises -- stats must never break a mint or a /cancel."""
+    try:
+        jid = job.get("id")
+        if jid is None:
+            return
+        with _WINRATE_LOCK:
+            if jid in _winrate_stats["counted_jobs"]:
+                return
+            if not _job_is_attempt(job):
+                _winrate_stats["counted_jobs"].append(jid)
+                save_winrate_stats_local()
+                return
+            win = job.get("status") == "done"
+            chain = job.get("chain") or "unknown"
+            overall = _winrate_stats["overall"]
+            overall["attempts"] += 1
+            if win:
+                overall["wins"] += 1
+            by_chain = _winrate_stats["by_chain"].setdefault(
+                chain, {"wins": 0, "attempts": 0})
+            by_chain["attempts"] += 1
+            if win:
+                by_chain["wins"] += 1
+            for w in _job_wallet_summary(job):
+                if not w.get("sent") or w.get("wi") is None:
+                    continue
+                wi = str(w["wi"])
+                by_wallet = _winrate_stats["by_wallet"].setdefault(
+                    wi, {"wins": 0, "attempts": 0})
+                by_wallet["attempts"] += 1
+                if w.get("minted"):
+                    by_wallet["wins"] += 1
+            _winrate_stats["counted_jobs"].append(jid)
+            save_winrate_stats_local()
+        _sync_winrate_durable_background()
+    except Exception as e:
+        print(f"[winrate] could not record job #{job.get('id')}: {e}",
+              flush=True)
+
+
+def _backfill_winrate_from_jobs():
+    """Once at startup, after load_jobs() and load_winrate_stats():
+    count every finished, non-cancelled job currently in jobs.json
+    that is not already in counted_jobs. Seeds the winrate from
+    whatever history survived (the France server's current
+    jobs.json, per the spec), without double-counting a job a
+    previous run (or a previous server, if the durable store already
+    had this job's id) already counted. Never raises."""
+    try:
+        for jid, job in sorted(jobs.items()):
+            if job.get("status") in ("done", "failed"):
+                job.setdefault("id", jid)
+                _record_winrate_for_job(job)
+    except Exception as e:
+        print(f"[winrate] backfill failed: {e}", flush=True)
+
+
+def _winrate_pct(wins, attempts):
+    return f"{(100 * wins / attempts):.0f}%" if attempts else "-"
+
+
+def _winrate_text():
+    """The /winrate reply: overall, then per chain, then per wallet
+    (skipped if empty -- older jobs with no per-wallet data leave
+    by_wallet unpopulated, and that is not an error to report)."""
+    o = _winrate_stats["overall"]
+    lines = [f"Overall: {o['wins']}/{o['attempts']} "
+             f"({_winrate_pct(o['wins'], o['attempts'])})"]
+    for chain, c in sorted(_winrate_stats["by_chain"].items(),
+                           key=lambda kv: -kv[1]["attempts"]):
+        name = CHAINS.get(chain, {}).get("name", chain)
+        lines.append(f"{name}: {c['wins']}/{c['attempts']} "
+                     f"({_winrate_pct(c['wins'], c['attempts'])})")
+    if _winrate_stats["by_wallet"]:
+        lines.append("")
+        lines.append("By wallet:")
+        for wi, w in sorted(_winrate_stats["by_wallet"].items(), key=lambda kv: int(kv[0])):
+            lines.append(f"  wallet {wi}: {w['wins']}/{w['attempts']} "
+                         f"({_winrate_pct(w['wins'], w['attempts'])})")
+    lines.append("")
+    lines.append("Synced to a durable store outside this server."
+                 if _github_configured() else
+                 "Local only -- set GITHUB_TOKEN/GITHUB_REPO to survive "
+                 "a server wipe (see README).")
+    return "\n".join(lines)
+
+
+async def cmd_winrate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    await update.message.reply_text(_winrate_text())
 
 
 def find_duplicate_jobs(chain, contract, exclude_id=None):
@@ -10058,6 +10408,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/fund <eth> [chain] [wallets]  top wallets up from wallet 1\n"
         "/lowcheck [chain]  wallets too low to pre-sign\n"
         "/stats [n]  speed of your last mints\n"
+        "/winrate  wins vs attempts, overall and per chain\n"
         "/rename <n> <name>  nickname a wallet\n"
         "/status  bot and wallet status\n"
         "/probe [chain]  RPC latency\n"
@@ -12876,6 +13227,17 @@ async def cmd_mint_oneline(update: Update, context: ContextTypes.DEFAULT_TYPE, a
 
 def main():
     load_jobs()
+    # (v2.22.0) Load the winrate stats (local file, or the durable
+    # store when the local file is missing -- a fresh server), then
+    # backfill from whatever history is in jobs.json right now.
+    # Both before the network loop starts, so neither runs on every
+    # reconnect attempt, only once per process start.
+    try:
+        load_winrate_stats()
+        _backfill_winrate_from_jobs()
+    except Exception as e:
+        print(f"[winrate] startup load/backfill failed, continuing "
+              f"with whatever stats are in memory: {e}", flush=True)
     # Rebuild the app on every attempt: a fresh Application is the only
     # safe thing to re-run after a network crash. A lost connection to
     # Telegram (httpx.ConnectError / NetworkError) must not kill the bot
@@ -14272,6 +14634,7 @@ def _build_app():
     app.add_handler(CallbackQueryHandler(details_button, pattern="^details:"))
     app.add_handler(CommandHandler("lowcheck", cmd_lowcheck))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("winrate", cmd_winrate))
     # (v2.20.0)
     app.add_handler(CommandHandler("mintcalldata", cmd_mintcalldata))
     app.add_handler(CommandHandler("wlcheck", cmd_wlcheck))
