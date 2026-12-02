@@ -35,6 +35,25 @@
 #              : pre-signed receipt wait (3x, floor 10s) and the
 #              : block-age allowance in the clock-offset bounds.
 #              : Missing key means 1.0 for the clock, 10s receipt wait.
+#   cheap_revert_ok : (v2.21.4) when True, the wait-for-open loop's
+#              : very first attempt fires at the on-chain start time
+#              : WITHOUT waiting for a passing simulation first --
+#              : trading a possible wasted-gas revert (the drop
+#              : turns out to not actually be open yet) for never
+#              : missing the open by being up to one block late
+#              : (eth_call simulates against the latest already-
+#              : mined block, so it can lag the true chain head).
+#              : Only every wallet's FIRST send on a job takes this
+#              : risk; every retry after it still re-simulates first
+#              : (_resim_wallet, unchanged), so a genuinely-not-open
+#              : drop costs at most one attempt's gas per wallet, not
+#              : a burned retry budget. Missing key (or False) means
+#              : the old behaviour: always wait for a passing sim
+#              : before firing, same as every release through
+#              : v2.21.3. Deliberately False (unset) for every chain
+#              : below -- whether a chain's gas is cheap enough to
+#              : accept that tradeoff is the operator's call, not a
+#              : judgment this bot makes on its own.
 
 CHAINS = {
     "robinhood": {

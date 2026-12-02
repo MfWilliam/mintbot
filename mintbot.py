@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.21.1 - a personal FCFS minting bot.
+MintBot v2.21.4 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -179,6 +179,12 @@ v2.21.0: Stage 1 of the review-fix build: the double-mint sequence. The late-rec
 
 v2.21.1: Stage 2a of the review-fix build: persistent per-endpoint sender threads. One long-lived thread per warmed broadcast endpoint is started at T-5s alongside the connection warming, so at the open sending is a wake-up, not a thread creation, and a retry re-arms the same thread and the same warmed connection. Each sender fires early by half its own measured TCP+TLS connect time, so the bytes are timed to arrive at the open instead of leaving the process at it; an endpoint with no measured connect time never fires early. If a persistent sender is missing for any configured endpoint, the whole broadcast falls back to the old thread-pool path instead of firing to fewer endpoints. The rest of stage 2 (clock-based firing, faster polling near the open) and stages 3 and 4 are not in this release.
 
+v2.21.2: The mint result message is quiet by default: job number, project name, wallet, token id, tx hash and explorer link, plus one short failure reason per failed wallet instead of the raw error text. The [fire-stages] / [rpc-result] log and the timing-facts line moved behind a Show details button that edits the same message in place; the button re-renders from a small JSON-safe snapshot saved on the job record, so it works after the fact and never arms, cancels or sends anything. The job record and server log still hold the full detail. Nothing on the fire path changed.
+
+v2.21.3: Stage 2b of the review-fix build: two timing fixes in the wait loop. Within 5 seconds of the start, on a chain with no sequencer feed, it polls every 250ms instead of 1s; a feed chain is untouched since it already wakes on the real block. The pre-open block-number liveness read is skipped inside that final window (the sim a moment later is itself a liveness check), and when it does run further out, the remaining time is recomputed after the read instead of sleeping off a stale value. What the loop waits for is unchanged: it still only returns the moment the exact mint call simulates successfully.
+
+v2.21.4: Stage 2c, closing out stage 2: within 5 seconds of a known start on a feed-less chain, the sim is overlapped across up to 3 ranked read RPCs instead of only the primary connection, so one lagging RPC can no longer delay detecting the open. Also a per-chain opt-in (cheap_revert_ok in chains.py): the very first attempt can fire on the clock without waiting for a passing sim, trading a possible wasted-gas revert for never missing the open by being one block late in the sim. Unset for every chain as shipped, so behaviour is identical to v2.21.3 until someone enables it per chain; retries still re-simulate first.
+
 """
 
 import asyncio
@@ -284,17 +290,35 @@ WAIT_OPEN_TIMEOUT_SECS = 600
 # stays a non-issue.
 NEAR_OPEN_WINDOW_SECS = 60
 NEAR_OPEN_POLL_SECS = 1
+# (v2.21.3) The last few seconds before/after the open, on a chain
+# with no sequencer feed to wake the wait loop the instant a block
+# lands: poll every 250ms instead of 1s, so a drop that opens
+# between two old-style 1s polls is caught up to 750ms sooner. A
+# feed chain already wakes on the actual block, not a timer, so
+# this window only matters without one.
+VERY_NEAR_OPEN_WINDOW_SECS = 5
+VERY_NEAR_OPEN_POLL_SECS = 0.25
 
 
-def _poll_interval_secs(secs_to_start):
+def _poll_interval_secs(secs_to_start, has_feed=False):
     """Poll interval from seconds until the job's start time.
 
     1s when within 60s either side of the start (secs_to_start is
     negative once the start has passed), else WAIT_OPEN_POLL_SECS.
     None (start unknown) means the normal interval.
-    """
+
+    (v2.21.3) Within VERY_NEAR_OPEN_WINDOW_SECS of the start, polls
+    every VERY_NEAR_OPEN_POLL_SECS (250ms) instead of 1s -- but only
+    when has_feed is False. A chain with a sequencer feed already
+    wakes the wait loop the moment a real block arrives
+    (_sleep_or_wake / _feed_wake), so a tighter timer there would
+    only add RPC load for no benefit; it is the feed-less chains
+    where a drop that opens between two old 1s polls previously cost
+    up to a second of delay that this is for."""
     if secs_to_start is None:
         return WAIT_OPEN_POLL_SECS
+    if not has_feed and abs(secs_to_start) <= VERY_NEAR_OPEN_WINDOW_SECS:
+        return VERY_NEAR_OPEN_POLL_SECS
     if abs(secs_to_start) <= NEAR_OPEN_WINDOW_SECS:
         return NEAR_OPEN_POLL_SECS
     return WAIT_OPEN_POLL_SECS
@@ -1197,7 +1221,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.21.1"
+MINTBOT_USER_AGENT = "MintBot/2.21.4"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -2652,6 +2676,63 @@ def _mint_sim_ok(w3, wallet, pw, job):
     return _simulate(w3, wallet, mint_to, mint_data, price_wei)
 
 
+OVERLAP_SIM_MAX_RPCS = 3
+
+
+def _mint_sim_ok_multi(w3, chain_key, wallet, pw, job, max_rpcs=OVERLAP_SIM_MAX_RPCS):
+    """_mint_sim_ok, run concurrently against up to max_rpcs ranked
+    read RPCs instead of only the primary connection (v2.21.4).
+
+    A single RPC near the open can lag a block behind the chain's
+    true head -- its sim would still say "reverts" for up to a block
+    time after the drop genuinely opened. Checking several read
+    RPCs at once (one of w3's own connection, reused free of a fresh
+    handshake, plus fresh connections to the next-ranked URLs) means
+    the open is detected the moment ANY of them agrees, not only
+    when the specific one this wait loop happens to be using catches
+    up.
+
+    Tri-state, same contract as _mint_sim_ok: True the instant any
+    RPC's sim succeeds. False once at least one RPC answered (True
+    or False) and none said True -- a real "not open yet" from a
+    live RPC, not silence. None only when every RPC was unreachable
+    (so the caller's existing dead-RPC counting still applies
+    unchanged). Synchronous -- the caller runs it in a thread, same
+    as the single-RPC sim it replaces. Never raises."""
+    urls = _ranked_read_rpcs(chain_key)[:max_rpcs] if chain_key else []
+    if not urls:
+        return _mint_sim_ok(w3, wallet, pw, job)
+    primary_url = None
+    try:
+        primary_url = getattr(getattr(w3, "provider", None), "endpoint_uri", None)
+    except Exception:
+        pass
+    results = {}
+    lock = threading.Lock()
+
+    def one(url):
+        try:
+            conn = w3 if url == primary_url else Web3(
+                Web3.HTTPProvider(url, request_kwargs={"timeout": 5}))
+            r = _mint_sim_ok(conn, wallet, pw, job)
+        except Exception:
+            r = None
+        with lock:
+            results[url] = r
+
+    threads = [threading.Thread(target=one, args=(u,)) for u in urls]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=6)
+    vals = list(results.values())
+    if any(v is True for v in vals):
+        return True
+    if any(v is False for v in vals):
+        return False
+    return None
+
+
 def _refresh_rpc(chain_key):
     """Drop the cached RPC for a chain and connect to the next
     fallback. Returns the new Web3, or None if no RPC answers. The
@@ -2846,6 +2927,17 @@ async def _wait_for_open(w3, job, wallet, pw, deadline_utc, chain_key=None,
     offset in seconds from _chain_clock_offset: all time comparisons
     in this loop run in chain time, so a host clock ~1s ahead no
     longer fires the sim before the drop is open.
+
+    (v2.21.4) Within VERY_NEAR_OPEN_WINDOW_SECS of a known start, on
+    a chain with no sequencer feed, the sim is overlapped across
+    several ranked read RPCs (_mint_sim_ok_multi) instead of running
+    only against the primary connection, so one RPC's propagation
+    lag can no longer by itself delay detecting the open. Also
+    (v2.21.4, opt-in per chain via cheap_revert_ok in chains.py):
+    the very first attempt at the known start can fire on the clock
+    without waiting for a passing sim at all, trading a possible
+    wasted-gas revert for never missing the open by being one block
+    late in the sim -- unset for every chain as of this release.
     """
     dead_rpc = 0
     dead_sim = 0
@@ -2862,31 +2954,76 @@ async def _wait_for_open(w3, job, wallet, pw, deadline_utc, chain_key=None,
     # Whether the start-time attempt has run. True from the start
     # when no start is known, so those jobs just poll as before.
     start_attempted = target_start is None
+    # (v2.21.3) Whether this chain has a sequencer feed waking the
+    # loop on a real new block (_sleep_or_wake / _feed_wake): only
+    # feed-less chains get the tighter 250ms window near the open,
+    # since a feed chain already wakes on the block itself, not a
+    # timer. Read once: the chain never changes mid-wait.
+    has_feed = bool(chain_key) and chain_key in FEED_URLS
+    # (v2.21.4) Opt-in per chain (see chains.py's cheap_revert_ok):
+    # when set, the very first attempt fires on the clock rather
+    # than waiting for a passing sim, since the sim is one block
+    # late by design. Read once; unset (every chain, as of this
+    # release) means the behaviour below never triggers.
+    cheap_revert_ok = bool(
+        chain_key and CHAINS.get(chain_key, {}).get("cheap_revert_ok"))
     while datetime.now(timezone.utc) - timedelta(seconds=clock_offset) < deadline_utc:
         now = datetime.now(timezone.utc) - timedelta(seconds=clock_offset)
+        if (target_start is not None and not start_attempted
+                and cheap_revert_ok and now >= target_start):
+            # (v2.21.4) Fire on the clock, not the sim: this chain
+            # has opted into trading a possible wasted-gas revert
+            # (if the drop is not actually open at this exact
+            # instant) for never missing the open by being one block
+            # late in the sim. Only this ONE attempt -- the very
+            # first, right at the known start -- skips the check;
+            # start_attempted is set True immediately after so no
+            # later poll in this same wait ever takes this branch
+            # again, and every retry after the first send still
+            # re-simulates first (_resim_wallet, unchanged).
+            return True
         if target_start is not None and not start_attempted and now < target_start:
             # Not open yet and the open time is known: sleep until
             # the start, in poll-sized steps, so the loop still
             # probes RPC liveness and re-checks the deadline.
-            # Steps are 1s within 60s of the start (v2.16.7).
+            # Steps are 1s within 60s of the start (v2.16.7), 250ms
+            # within VERY_NEAR_OPEN_WINDOW_SECS on a feed-less chain
+            # (v2.21.3).
             remaining = (target_start - now).total_seconds()
-            try:
-                # (v2.16.13) In a thread: a blocking read on the event
-                # loop froze it for 0.4-0.9s, so a feed message
-                # arriving mid-read could not wake anything until the
-                # read returned. The wake only ever shortened the
-                # sleep between reads.
-                await asyncio.to_thread(lambda: w3.eth.block_number)
-                dead_rpc = 0
-            except Exception:
-                dead_rpc += 1
-                if dead_rpc >= 5:
-                    w3 = await asyncio.to_thread(_refresh_rpc, chain_key)
-                    if w3 is None:
-                        return False
+            # (v2.21.3) The block_number liveness read costs 0.4-0.9s
+            # of its own -- right when every millisecond matters,
+            # inside the last VERY_NEAR_OPEN_WINDOW_SECS, that read
+            # alone could eat the whole poll-sized step this loop is
+            # trying to take. Skip it in that final window (the
+            # upcoming sim call a moment later is itself a liveness
+            # check: a dead RPC fails there too, counted by
+            # dead_sim), and when it does run further out, recompute
+            # `remaining` from the time actually spent on it instead
+            # of sleeping off a value that is already stale by the
+            # read's own duration.
+            if remaining > VERY_NEAR_OPEN_WINDOW_SECS:
+                try:
+                    # (v2.16.13) In a thread: a blocking read on the
+                    # event loop froze it for 0.4-0.9s, so a feed
+                    # message arriving mid-read could not wake
+                    # anything until the read returned. The wake
+                    # only ever shortened the sleep between reads.
+                    await asyncio.to_thread(lambda: w3.eth.block_number)
                     dead_rpc = 0
-            await _sleep_or_wake(min(remaining,
-                                     _poll_interval_secs(remaining)))
+                except Exception:
+                    dead_rpc += 1
+                    if dead_rpc >= 5:
+                        w3 = await asyncio.to_thread(_refresh_rpc, chain_key)
+                        if w3 is None:
+                            return False
+                        dead_rpc = 0
+                # (v2.21.3) Recomputed after the read: `now` and
+                # `remaining` above are both stale by however long
+                # the read just took.
+                now = datetime.now(timezone.utc) - timedelta(seconds=clock_offset)
+                remaining = (target_start - now).total_seconds()
+            await _sleep_or_wake(min(max(0.0, remaining),
+                                     _poll_interval_secs(remaining, has_feed)))
             ticks += 1
             if job.get("mode") == "seadrop" and ticks % 15 == 0:
                 realigned = await asyncio.to_thread(
@@ -2903,7 +3040,23 @@ async def _wait_for_open(w3, job, wallet, pw, deadline_utc, chain_key=None,
         # The one sim call for both paths. The start-time attempt is
         # simply the first sim once the start has been reached, and
         # every later poll is the same call. Nothing can fire twice.
-        sim = await asyncio.to_thread(_mint_sim_ok, w3, wallet, pw, job)
+        # (v2.21.4) Within VERY_NEAR_OPEN_WINDOW_SECS of a known
+        # start, on a feed-less chain, overlap the sim across
+        # several ranked RPCs instead of only the primary
+        # connection -- the same reasoning as the 250ms poll
+        # interval from v2.21.3: this is exactly the window where a
+        # single lagging RPC costs the most. Farther out, or with no
+        # known start, or on a chain with a feed (which already
+        # wakes on the real block, not a timer), the single-RPC sim
+        # is unchanged.
+        _near_open = (target_start is not None and not has_feed
+                     and abs((target_start - now).total_seconds())
+                     <= VERY_NEAR_OPEN_WINDOW_SECS)
+        if _near_open:
+            sim = await asyncio.to_thread(
+                _mint_sim_ok_multi, w3, chain_key, wallet, pw, job)
+        else:
+            sim = await asyncio.to_thread(_mint_sim_ok, w3, wallet, pw, job)
         if sim is True:
             return True
         if sim is None:
@@ -2926,7 +3079,7 @@ async def _wait_for_open(w3, job, wallet, pw, deadline_utc, chain_key=None,
             deadline_utc, target_start, start_attempted = realigned
         await _sleep_or_wake(_poll_interval_secs(
             (target_start - now).total_seconds()
-            if target_start is not None else None))
+            if target_start is not None else None, has_feed))
     return False
 
 
@@ -9003,9 +9156,30 @@ async def run_job(app, jid):
 
         results = []
         any_minted = False
+        # (v2.21.2) A small, JSON-safe snapshot of each wallet's
+        # outcome, saved on the job record right alongside `results`
+        # below. `states` itself cannot be saved (it holds live
+        # objects -- w3 handles, asyncio tasks) and does not survive
+        # past this function returning, but the Show/Hide details
+        # button on the result message needs to re-render after the
+        # fact, possibly much later and from a cold job lookup. This
+        # is exactly the subset of each wallet's state the renderer
+        # (_fire_result_html) actually reads.
+        _wallet_summary = []
         for st in states:
             label = st["label"]
             short = st["short"]
+            _wallet_summary.append({
+                "wi": st["wi"], "label": label,
+                "skip_reason": st.get("skip_reason"),
+                "minted": bool(st.get("minted")),
+                "token_ids": ([str(t) for t in st["token_ids"]] if st.get("token_ids")
+                             else ([str(st["token_id"])] if st.get("token_id") is not None else [])),
+                "tx_hash": st.get("tx_hash"),
+                "autosend_note": st.get("autosend_note"),
+                "last_error": st.get("last_error"),
+                "pending_note": st.get("pending_note"),
+            })
             if st["skip_reason"]:
                 results.append(f"{label} ({short}): {st['skip_reason']}")
                 continue
@@ -9026,6 +9200,7 @@ async def run_job(app, jid):
                 f"{label} ({short}): FAILED after 3 tries. Last error: {st['last_error']}"
                 + (st.get("pending_note") or "")
             )
+        job["_wallet_summary"] = _wallet_summary
 
         # Fire-path timing logs (v2.16.9): one line per wallet that
         # sent a tx, so host-to-RPC latency is measured from the host
@@ -9151,17 +9326,34 @@ async def run_job(app, jid):
         _mark_finished(job, "done" if any_minted else "failed",
                        " | ".join(results))
         headline = "MINTED" if any_minted else "FAILED"
+        # (v2.21.2) The plain-text fallback (only used when the HTML
+        # send below fails) is quiet by default now too: job number,
+        # project name, wallet, token id, tx hash, explorer link, and
+        # one short failure reason per failed wallet -- the full
+        # [fire-stages]/[rpc-result] log stays out of it. The job
+        # record (job["result"] via _mark_finished above, using
+        # `results` unchanged) and the server log both still hold
+        # the full detail; only this Telegram text is quieted.
+        _quiet_lines = []
+        for st in states:
+            label = st["label"]
+            short = st["short"]
+            if st.get("skip_reason"):
+                _quiet_lines.append(f"{label} ({short}): {st['skip_reason']}")
+            elif st.get("minted"):
+                _ids_txt = (", ".join(f"#{t}" for t in st["token_ids"])
+                           if st.get("token_ids") else
+                           (f"#{st['token_id']}" if st.get("token_id") is not None else "minted"))
+                _quiet_lines.append(
+                    f"{label} ({short}): MINTED {_ids_txt} "
+                    f"tx {st['tx_hash']} ({cfg['explorer']}/tx/{st['tx_hash']})")
+            else:
+                _reason = _short_failure_reason(st.get("last_error"))
+                if st.get("pending_note"):
+                    _reason += " (may still be pending, check the explorer)"
+                _quiet_lines.append(f"{label} ({short}): FAILED, {_reason}")
         _msg = (f"Job #{jid}{name_txt} {headline}:\n\n"
-                + "\n".join(results))
-        if _stage_lines:
-            _msg += "\n\n" + "\n".join(_stage_lines)
-        if _rpc_lines:
-            _shown = _rpc_lines[:_RPC_RESULT_TELEGRAM_MAX]
-            _msg += "\n\n" + "\n".join(_shown)
-            if len(_rpc_lines) > len(_shown):
-                _msg += (f"\n[rpc-result] ... "
-                         f"({len(_rpc_lines) - len(_shown)} more lines "
-                         f"in the job record)")
+                + "\n".join(_quiet_lines))
         # (v2.19.0) Formatted result (still a NEW message, so the
         # phone buzzes). Any HTML problem falls back to the plain
         # message above, so a result can never be lost.
@@ -13697,11 +13889,60 @@ async def cmd_menu(update, context):
 
 # ---- fire result ---------------------------------------------------------------
 
-def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines):
-    """The fire result as HTML: bold headline, one line per wallet,
-    a key-facts line, explorer buttons, and the [fire-stages] /
-    [rpc-result] record in a collapsed quote. Returns (html, rows).
-    Pure over its inputs."""
+_SHORT_REASON_PATTERNS = (
+    # (checked in order, first match wins; a match is ANY one of a
+    # reason's listed substrings appearing in the lowercased text --
+    # these are alternative phrasings of the SAME underlying cause
+    # across different error sources (the job's own fee-cap guard,
+    # a node's raw rejection message, etc.), not a checklist that
+    # all must appear together.)
+    (("fee cap", "max fee per gas", "less than block base fee", "base fee"),
+     "fee too low"),
+    (("insufficient funds",), "insufficient funds"),
+    (("already known", "already in mempool", "known transaction"), "already sent"),
+    (("timed out",), "timed out waiting for an RPC"),
+    (("no rpc accepted", "no rpc configured"), "every RPC rejected the send"),
+    (("revert",), "reverted on-chain"),
+    (("no code", "no contract"), "wrong chain or bad contract address"),
+    (("could not reach", "connection"), "could not reach the chain"),
+)
+
+
+def _short_failure_reason(text):
+    """A short (few words), plain reason for a failed wallet,
+    in place of the raw error text (v2.21.2): "max fee per gas less
+    than block base fee: address 0x..., maxFeePerGas: 20110000
+    baseFee: 20230000" becomes "fee too low". Checked against a
+    small ordered table of substrings pulled from the error text
+    this project's own errors actually use; the first pattern whose
+    substrings all appear in the (lowercased) text wins. No match
+    falls back to the first ~60 characters of the original text --
+    still far short of the full message, but never invents a reason
+    the error didn't say. None/empty input returns "failed" rather
+    than an empty string, so a wallet line is never blank. Pure."""
+    if not text:
+        return "failed"
+    low = str(text).lower()
+    for needles, reason in _SHORT_REASON_PATTERNS:
+        if any(n in low for n in needles):
+            return reason
+    short = str(text).strip()
+    return short[:60] + ("…" if len(short) > 60 else "")
+
+
+def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_details=False):
+    """The fire result as HTML: bold headline, one line per wallet
+    (job number, project name, wallet, token id, tx hash, explorer
+    link -- the requested list of what the quiet summary should show),
+    explorer buttons, and a Show/Hide details toggle for everything
+    else (v2.21.2): the [fire-stages] / [rpc-result] log and the
+    timing-facts line both move behind show_details, default False,
+    instead of appending automatically whenever there is anything to
+    show. A failed wallet gets one short reason via
+    _short_failure_reason instead of the raw error text; the raw
+    text (and every other diagnostic) is still in the job record and
+    the server log unchanged, and still reachable by tapping Show
+    details. Returns (html, rows). Pure over its inputs."""
     name = job.get("name")
     head = "✅" if any_minted else "❌"
     title = f"{head} <b>Job #{jid}{(' · ' + H(str(name))) if name else ''} · " \
@@ -13729,31 +13970,96 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines):
                     f"🔎 tx {st.get('wi')}" if len(minted) > 1 else "🔎 View tx",
                     url=f"{cfg['explorer']}/tx/{tx}"))
             continue
-        err = str(st.get("last_error") or "unknown")[:200] + (st.get("pending_note") or "")
-        lines.append(f"❌ {label}: {H(_shorten_addrs(err))}")
-    metrics = job.get("fire_metrics") or []
-    x = next((m for m in metrics if m.get("minted")), metrics[0] if metrics else None)
-    if x:
-        facts = []
-        if x.get("open_to_send_ms") is not None:
-            facts.append(f"send +{x['open_to_send_ms']:.1f}ms")
-        if x.get("open_to_accept_ms") is not None:
-            via = (x.get("accepted_via") or "").replace("https://", "").split(".")[0]
-            facts.append(f"accepted {x['open_to_accept_ms']:.0f}ms" + (f" ({via})" if via else ""))
-        d = next((b for b in job.get("block_ts_minus_start") or []
-                  if b.get("wallet") == x.get("wallet")), None)
-        if d is not None:
-            facts.append(f"landed +{d.get('delta_seconds')}s")
-        if x.get("pos") is not None:
-            facts.append(f"pos {x['pos']}")
-        if facts:
-            lines += ["", "⏱ " + H(" · ".join(facts))]
-    if debug_lines:
-        lines.append("<blockquote expandable>" + H("\n".join(debug_lines)) + "</blockquote>")
+        reason = _short_failure_reason(st.get("last_error"))
+        if st.get("pending_note"):
+            reason += " (may still be pending, check the explorer)"
+        lines.append(f"❌ {label}: {H(reason)}")
+    if show_details:
+        metrics = job.get("fire_metrics") or []
+        x = next((m for m in metrics if m.get("minted")), metrics[0] if metrics else None)
+        if x:
+            facts = []
+            if x.get("open_to_send_ms") is not None:
+                facts.append(f"send +{x['open_to_send_ms']:.1f}ms")
+            if x.get("open_to_accept_ms") is not None:
+                via = (x.get("accepted_via") or "").replace("https://", "").split(".")[0]
+                facts.append(f"accepted {x['open_to_accept_ms']:.0f}ms" + (f" ({via})" if via else ""))
+            d = next((b for b in job.get("block_ts_minus_start") or []
+                      if b.get("wallet") == x.get("wallet")), None)
+            if d is not None:
+                facts.append(f"landed +{d.get('delta_seconds')}s")
+            if x.get("pos") is not None:
+                facts.append(f"pos {x['pos']}")
+            if facts:
+                lines += ["", "⏱ " + H(" · ".join(facts))]
+        if debug_lines:
+            lines.append("<blockquote expandable>" + H("\n".join(debug_lines)) + "</blockquote>")
     rows = _grid(url_btns[:4], per_row=2)
+    if debug_lines or job.get("fire_metrics") or job.get("block_ts_minus_start"):
+        rows.append([InlineKeyboardButton(
+            "🔼 Hide details" if show_details else "📋 Show details",
+            callback_data=f"details:{jid}:{'hide' if show_details else 'show'}")])
     if not any_minted:
         rows.append([InlineKeyboardButton("🔁 Re-arm this job", callback_data=f"rearm:{jid}")])
     return "\n".join(lines), rows
+
+
+def _fire_result_html_from_job(job, jid, show_details):
+    """Re-render a job's fire result, from the job RECORD alone, for
+    the Show/Hide details button (v2.21.2): every input
+    _fire_result_html needs -- job["_wallet_summary"] (the
+    JSON-safe snapshot saved alongside the result text), the chain
+    config, the [fire-stages]/[rpc-result] lines, the metrics and
+    block-timestamp facts -- is already persisted on the job, so
+    this never needs the live `states` from the fire itself, which
+    do not survive past run_job returning. Returns (html, rows), or
+    (None, None) when the job has no saved wallet summary (an old
+    job from before this release, or one that never reached the
+    fire-result step at all) so the caller can leave the message
+    alone instead of replacing it with something misleading."""
+    wallet_summary = job.get("_wallet_summary")
+    if not wallet_summary:
+        return None, None
+    cfg = CHAINS.get(job.get("chain"), {})
+    any_minted = any(w.get("minted") for w in wallet_summary)
+    debug_lines = (list(job.get("fire_stages_lines") or [])
+                  + list(job.get("rpc_result_lines") or [])[:_RPC_RESULT_TELEGRAM_MAX])
+    return _fire_result_html(job, jid, wallet_summary, cfg, any_minted,
+                             debug_lines, show_details=show_details)
+
+
+async def details_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show details / Hide details on a mint result message
+    (v2.21.2): toggles between the quiet summary (job number,
+    project, wallet, token id, tx hash, explorer link, one short
+    failure reason) and the full [fire-stages]/[rpc-result] log plus
+    timing facts, by editing the message in place. Never arms,
+    cancels, or sends anything new -- purely a display toggle on an
+    already-finished job's result."""
+    query = update.callback_query
+    await query.answer()
+    if not await _owner_only(update):
+        return
+    try:
+        _, jid_s, action = query.data.split(":", 2)
+        jid = int(jid_s)
+    except (ValueError, IndexError):
+        return
+    job = jobs.get(jid)
+    if job is None:
+        return
+    html, rows = _fire_result_html_from_job(job, jid, show_details=(action == "show"))
+    if html is None:
+        return
+    html = _ui_clean(html)
+    try:
+        await query.edit_message_text(
+            html, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+            **_NO_PREVIEW)
+    except Exception as e:
+        print(f"[details] job #{jid}: could not toggle: "
+              f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
 
 
 def _build_app():
@@ -13778,6 +14084,8 @@ def _build_app():
     # (v2.18.0)
     app.add_handler(CommandHandler("fund", cmd_fund))
     app.add_handler(CallbackQueryHandler(fund_button, pattern="^fund:"))
+    # (v2.21.2) Show/Hide details toggle on a mint result message.
+    app.add_handler(CallbackQueryHandler(details_button, pattern="^details:"))
     app.add_handler(CommandHandler("lowcheck", cmd_lowcheck))
     app.add_handler(CommandHandler("stats", cmd_stats))
     # (v2.20.0)

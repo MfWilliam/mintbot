@@ -19,6 +19,14 @@ FDEFS = {}
 for n in ast.walk(TREE):
     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
         FDEFS.setdefault(n.name, n)
+
+
+def _seg_assign(name):
+    for node in TREE.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            return ast.get_source_segment(SRC, node)
+    return None
 RESULTS = []
 
 
@@ -108,6 +116,10 @@ NAMES = ["_grid", "_norm_label", "_short_addr", "_shorten_addrs", "_ui_clean", "
          "_parse_blockscout_nfts", "_owner_of", "_holdings", "_tid_short", "_scr_hold", "_scr_hsend",
          "_hold_send", "_scr_status", "_env_set", "_scr_settings", "_ui_edit", "_is_private",
          "ui_router", "_ui_dispatch", "_fire_result_html", "_job_metrics", "_median"]
+# (v2.21.2) _fire_result_html now calls _short_failure_reason for a
+# failed wallet's compact line.
+NAMES.append("_short_failure_reason")
+ns["_SHORT_REASON_PATTERNS"] = eval(_seg_assign("_SHORT_REASON_PATTERNS").split("=", 1)[1])
 exec("\n\n".join(ast.get_source_segment(SRC, FDEFS[n]) for n in NAMES), ns)
 WANT = {"MENU_MINT", "MENU_JOBS", "MENU_WALLETS", "MENU_STATUS", "MENU_SETTINGS", "MENU_LABELS",
         "_MENU_NORM", "UI_CB_MAX", "UI_HANDLE_TTL_SECS", "UI_HANDLE_MAX", "UI_HOLDINGS_SHOWN",
@@ -222,19 +234,30 @@ check("NFT send refused while that wallet's job fires soon", not ok and "job #7"
 # ---- fire result
 states = [{"wi": 1, "label": "wallet 1", "minted": True, "token_ids": [113], "tx_hash": tx,
            "autosend_note": "", "skip_reason": None},
-          {"wi": 2, "label": '"spare"', "minted": False, "last_error": "reverted <oops>",
+          {"wi": 2, "label": '"spare"', "minted": False,
+           # (v2.21.2) an error with no known short-reason keyword, so
+           # _fire_result_html's new default (a short reason, not the
+           # raw text) falls back to its own truncate-and-escape path
+           # instead of silently matching a pattern like "revert" --
+           # this is still the right text to prove HTML-escaping with.
+           "last_error": "weird failure <oops>",
            "pending_note": "", "skip_reason": None}]
 job = dict(JOBS[3], fire_metrics=[{"wallet": 1, "open_to_send_ms": 0.9, "open_to_accept_ms": 106.8,
                                    "accepted_via": "https://sequencer.mainnet.chain.robinhood.com",
                                    "pos": 1, "minted": True}],
            block_ts_minus_start=[{"wallet": 1, "delta_seconds": 0}])
+# (v2.21.2) show_details=True: the facts line and the debug
+# blockquote are now opt-in (the Show details button), not always
+# appended, so these checks ask for them explicitly.
 fh, frows = ns["_fire_result_html"](job, 3, states, ns["CHAINS"]["robinhood"], True,
-                                    ["[fire-stages] total=0.9ms", "[rpc-result] <x>"])
+                                    ["[fire-stages] total=0.9ms", "[rpc-result] <x>"],
+                                    show_details=True)
 check("fire result: bold headline with escaped name", fh.startswith("✅ <b>Job #3 · sample &lt;b&gt;&amp; · MINTED</b>"))
 check("fire result: facts line", "send +0.9ms · accepted 107ms (sequencer) · landed +0s · pos 1" in fh)
 check("fire result: debug lines in a collapsed quote, escaped",
       "<blockquote expandable>[fire-stages] total=0.9ms\n[rpc-result] &lt;x&gt;</blockquote>" in fh)
-check("fire result: error text escaped", "reverted &lt;oops&gt;" in fh)
+check("fire result: error text escaped (now via the short-reason fallback, same escaping)",
+      "weird failure &lt;oops&gt;" in fh)
 check("fire result: explorer button, no re-arm when minted",
       any((b.url or "").endswith(tx) for b in all_buttons(frows))
       and not any((b.callback_data or "").startswith("rearm") for b in all_buttons(frows)))
