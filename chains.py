@@ -86,14 +86,28 @@ CHAINS = {
         "send_only_enabled": True,
         "symbol": "ETH",
         "explorer": "https://robinhoodchain.blockscout.com",
+        # (v2.21.6) Was missing, so this fell back to the 1.0s
+        # default. Robinhood Chain is an Arbitrum Orbit chain (see
+        # the ordering comment on Base's priority_fee note
+        # elsewhere) and typically runs sub-second blocks; 0.25s
+        # matches the same estimate used for Arbitrum One above but
+        # is likewise NOT independently verified live against this
+        # specific chain -- flag for a live check.
+        "block_time_secs": 0.25,
     },
     "base": {
         "name": "Base",
         "chain_id": 8453,
+        # (v2.21.6) base.publicnode.com and base-rpc.publicnode.com
+        # are the same provider (PublicNode) under two hostnames --
+        # keeping both used 2 of 3 fallback slots on one provider's
+        # health, so a PublicNode-wide outage took out 2/3 of the
+        # read fallback instead of 1/3. Down to one PublicNode entry
+        # plus the official RPC: 2 distinct providers instead of 1
+        # distinct + 1 duplicate.
         "rpcs": [
             "https://mainnet.base.org",
             "https://base.publicnode.com",
-            "https://base-rpc.publicnode.com",
         ],
         # Sequencer endpoint, blast-only (see Robinhood above).
         # Defined but DISABLED and unverified: it closed the
@@ -117,6 +131,14 @@ CHAINS = {
         ],
         "symbol": "ETH",
         "explorer": "https://arbiscan.io",
+        # (v2.21.6) Was missing, so this fell back to the 1.0s
+        # default (4 blocks of slop on a chain this fast). Arbitrum
+        # One's block time is commonly cited around 0.25-0.3s, but
+        # this value is NOT independently verified live against this
+        # chain the way Robinhood/Base/Ethereum's figures were --
+        # flag for a live check before fully trusting the receipt-
+        # wait timing it drives.
+        "block_time_secs": 0.25,
     },
     "hyperevm": {
         "name": "HyperEVM",
@@ -127,6 +149,13 @@ CHAINS = {
         ],
         "symbol": "HYPE",
         "explorer": "https://hyperevmscan.io",
+        # (v2.21.6) Was missing, so this fell back to the 1.0s
+        # default. 1.0s is a placeholder, not a verified figure for
+        # HyperEVM specifically -- flag for a live check; using the
+        # same fallback the code already used when the key was
+        # absent is deliberately a no-worse-than-before change, not
+        # a claim this number is correct.
+        "block_time_secs": 1,
     },
     "ethereum": {
         "name": "Ethereum",
@@ -149,6 +178,12 @@ CHAINS = {
         ],
         "symbol": "ETH",
         "explorer": "https://explorer.inkonchain.com",
+        # (v2.21.6) Was missing, so this fell back to the 1.0s
+        # default. Ink is an OP Stack chain and commonly runs a ~1s
+        # block time, closer to a real figure than HyperEVM's entry
+        # above, but still not independently verified live against
+        # this chain -- flag for a live check.
+        "block_time_secs": 1,
     },
     # --- add more chains here later, same shape. Examples: ---
     # "bsc": {

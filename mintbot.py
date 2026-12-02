@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.21.4 - a personal FCFS minting bot.
+MintBot v2.21.6 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -184,6 +184,10 @@ v2.21.2: The mint result message is quiet by default: job number, project name, 
 v2.21.3: Stage 2b of the review-fix build: two timing fixes in the wait loop. Within 5 seconds of the start, on a chain with no sequencer feed, it polls every 250ms instead of 1s; a feed chain is untouched since it already wakes on the real block. The pre-open block-number liveness read is skipped inside that final window (the sim a moment later is itself a liveness check), and when it does run further out, the remaining time is recomputed after the read instead of sleeping off a stale value. What the loop waits for is unchanged: it still only returns the moment the exact mint call simulates successfully.
 
 v2.21.4: Stage 2c, closing out stage 2: within 5 seconds of a known start on a feed-less chain, the sim is overlapped across up to 3 ranked read RPCs instead of only the primary connection, so one lagging RPC can no longer delay detecting the open. Also a per-chain opt-in (cheap_revert_ok in chains.py): the very first attempt can fire on the clock without waiting for a passing sim, trading a possible wasted-gas revert for never missing the open by being one block late in the sim. Unset for every chain as shipped, so behaviour is identical to v2.21.3 until someone enables it per chain; retries still re-simulate first.
+
+v2.21.5: Stages 3-4 of the review-fix build: logging order and a handful of bounded send-path fixes. No log print sits between stamping a send's start time and the actual network call anymore, in both the fan-out send and the primary-connection fallback, so a slow stdout can no longer add latency ahead of the send itself. A slower fan-out endpoint's [rpc-result] line is no longer silently lost: a new _finalize_rpc_lines step, run once the whole fire sequence is done, catches up on whatever those workers wrote after the early return, mark-based so nothing duplicates. The primary-connection fallback no longer blocks the whole send round waiting for a receipt inline; it returns the hash immediately and the existing wait round picks it up. An "already known" rejection from that fallback is no longer reported as a flat failure with no hash: the hash is computed locally from the signed bytes and returned, so a live tx is never misreported as failed. After a fee re-sign that reached its own broadcast and was rejected there too, the bot skips resending the original lower-fee raw. The deeper stage 4 item (a fully decoupled per-wallet retry loop) is not in this release; it needs its own build.
+
+v2.21.6: A batch of smaller confirmed bugs from the original review, the clear-cut low-risk subset. Base's duplicate PublicNode RPC removed (base-rpc.publicnode.com dropped, one provider was taking 2 of 3 read-fallback slots). block_time_secs added for Arbitrum, HyperEVM, Robinhood and Ink, which were silently falling back to the 1.0s default; the values are estimates where not independently verified live, flagged inline in chains.py. A dedicated FeeCapExceeded exception replaces matching the substring "fee cap" in error text to decide whether to stop retrying, so a retryable on-chain rejection whose wording happens to contain it can no longer be mistaken for the job's own deliberate cap refusal. Error text is now redacted before being truncated, and the node's reported baseFee is parsed from the full message before the cut and stored attempt-tagged, so a retry's fee calculation no longer bleeds an older attempt's baseFee into a newer one. The warmed-connection send path now sets the same User-Agent the cold path always had, and a warm-send failure logs its reason instead of silently falling through.
 
 """
 
@@ -1221,7 +1225,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.21.4"
+MINTBOT_USER_AGENT = "MintBot/2.21.6"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -1420,15 +1424,46 @@ def _fees_from_node_base_fee(base_fee_wei, chain_key, attempt):
         return {"gasPrice": Web3.to_wei(0.15, "gwei")}
 
 
-def _node_base_fee_from_state(st):
+def _node_base_fee_from_state(st, attempt=None):
     """The freshest node-reported baseFee (wei, int) from a
-    wallet state's last attempt, or None. Searches the
-    [rpc-result] lines newest-first (per-endpoint, kept to 300
-    chars each, so the baseFee survives), then last_error (the
-    joined broadcast error, truncated to 200 chars, so it is the
-    less reliable source). Never raises."""
+    wallet state's last attempt, or None.
+
+    (v2.21.6) When attempt is given, only considers lines tagged
+    "try {attempt-1}" -- the attempt immediately before this one --
+    since st["rpc_result_lines"] ACCUMULATES across every attempt
+    (each extends the list, never resets it; see
+    _send_wallet_attempt). Before this, a retry's lookup searched
+    every attempt's lines newest-first, which usually finds the
+    right one, but a line order that does not match attempt order
+    (parallel endpoints finishing out of order; a slower endpoint's
+    line landing late via _finalize_rpc_lines, v2.21.5) could pick
+    up an OLDER attempt's rejection baseFee for a NEWER attempt's
+    retry -- anchoring the new fee cap on a number from the wrong
+    moment. attempt=None (the st-only override check below, and
+    the old call shape) searches every line, same as before.
+
+    Falls back to _node_base_fee_override (v2.21.6, see the
+    build_and_send except block) when no attempt-tagged line
+    matches: that override is parsed from the FULL error text
+    before it is truncated to 200 chars for display, so it survives
+    even when the truncated last_error itself cannot.
+
+    Never raises."""
     try:
+        _override = st.get("_node_base_fee_override")
+        if _override is not None and attempt is not None \
+                and _override.get("attempt") == attempt - 1:
+            return _override.get("base")
         lines = st.get("rpc_result_lines") or []
+        if attempt is not None:
+            tag = f"try {attempt - 1}"
+            tagged = [l for l in lines if tag in l]
+            if tagged:
+                for line in reversed(tagged):
+                    base = _parse_base_fee_from_error(line)
+                    if base is not None:
+                        return base
+                return None
         for line in reversed(lines):
             base = _parse_base_fee_from_error(line)
             if base is not None:
@@ -3517,13 +3552,20 @@ def _send_one_rpc_observed(chain_key, url, raw, conn=None, context=None):
     # (v2.17.11) Warm/cold is known before the send: a warmed
     # connection was passed in, or the send pays a fresh handshake.
     warm_flag = f" warm={1 if conn is not None else 0}"
-    print(f"[rpc-send] {prefix} endpoint={endpoint} "
-          f"started={_ts_ms(started_at)}{suffix}{warm_flag}", flush=True)
-
+    # (v2.21.5) No print(flush=True) before the actual network
+    # call: a disk-backed or slow stdout can add real latency to
+    # every send on the hot path, for a line whose only job is
+    # logging. Stamp (already done above, started_at/started_mono
+    # cost nothing) then send; the [rpc-send] line is now printed
+    # right after this call returns, still carrying the pre-send
+    # timestamp, so no information is lost -- only the ordering of
+    # when the print happens relative to the send changes.
     try:
         ok, err = _send_one_rpc(url, raw, conn)
     except Exception as exc:
         ok, err = False, _redact_urls_in_text(str(exc))[:200]
+    print(f"[rpc-send] {prefix} endpoint={endpoint} "
+          f"started={_ts_ms(started_at)}{suffix}{warm_flag}", flush=True)
     elapsed_ms = (time.monotonic() - started_mono) * 1000
     _record_send_outcome(chain_key, url, ok, elapsed_ms)
     outcome = "accepted" if ok else "rejected"
@@ -3594,13 +3636,20 @@ def _send_one_rpc(url, raw, conn=None):
             path = parts.path or "/"
             if parts.query:
                 path += "?" + parts.query
+            # (v2.21.6) Same User-Agent as the cold/fresh urllib
+            # path below -- it was missing here, so a node that
+            # treats requests differently by User-Agent (rate
+            # limiting, blocking a default/empty one) behaved
+            # differently on the warm path than the cold one for no
+            # reason tied to warm vs cold itself.
             conn.request("POST", path, body=payload,
-                         headers={"Content-Type": "application/json"})
+                         headers={"Content-Type": "application/json",
+                                  "User-Agent": MINTBOT_USER_AGENT})
             resp = conn.getresponse()
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             _set_send_info(True, None)
             return _send_one_result(data)
-        except Exception:
+        except Exception as _warm_exc:
             try:
                 conn.close()
             except Exception:
@@ -3613,6 +3662,15 @@ def _send_one_rpc(url, raw, conn=None):
                 conn._mintbot_closed = True
             except Exception:
                 pass
+            # (v2.21.6) Log why the warm connection failed, so a
+            # warm-path failure is diagnosable instead of silently
+            # falling through to a fresh connection with no trace.
+            # Redacted: this exception can carry the same kind of
+            # URL/key material any other network error can.
+            print(f"[warm-send] {_redact_rpc_url(url)}: warmed send "
+                  f"failed, falling back to a fresh connection: "
+                  f"{_redact_urls_in_text(str(_warm_exc))[:150]}",
+                  flush=True)
             # Fall through to a fresh connection below.
     req = urllib.request.Request(
         url, data=payload, headers={"Content-Type": "application/json",
@@ -4129,6 +4187,20 @@ def _wait_receipt(w3, tx_hash, timeout=45):
         return None
 
 
+class FeeCapExceeded(ValueError):
+    """Raised by build_and_send when the JOB'S OWN fee cap
+    (max_fee_wei / max_total_wei) refuses a tx -- a deliberate stop,
+    never a retry. (v2.21.6) Replaces matching the substring "fee
+    cap" against the exception's text: an on-chain rejection from
+    the node (wrapped as a plain ConnectionError, e.g. "max fee per
+    gas less than block base fee") could contain that same substring
+    depending on the node's exact phrasing, and the caller was
+    stopping retries on that retryable condition -- exactly the case
+    the retry-fee logic (_fees_from_node_base_fee) exists to handle.
+    isinstance(e, FeeCapExceeded) can never be confused with a
+    different exception type's wording."""
+
+
 def build_and_send(w3, chain_key, contract, qty, price_wei, mint_selector,
                    attempt=0, mint_to=None, mint_data=None, private_key=None,
                    wait_receipt=True, max_fee_wei=None, max_total_wei=None,
@@ -4176,7 +4248,7 @@ def build_and_send(w3, chain_key, contract, qty, price_wei, mint_selector,
         {"max_fee_wei": max_fee_wei, "max_total_wei": max_total_wei},
         tx.get("gas", 0), fee_per_gas, price_wei)
     if not ok:
-        raise ValueError(f"fee cap exceeded: {reason}")
+        raise FeeCapExceeded(f"fee cap exceeded: {reason}")
 
     signed = acct.sign_transaction(tx)
     if sent is not None:
@@ -6856,43 +6928,74 @@ def _presign_public_wallets(w3, job):
     return out
 
 
+_ALREADY_KNOWN_PHRASES = ("already known", "already in mempool", "known transaction",
+                          "already exists")
+
+
 def _send_raw_presigned(w3, raw):
     """Last-resort send through the primary Web3 connection.
 
     The normal fan-out is preferred, but if every raw JSON-RPC
     destination rejects or times out, retain the original primary
-    Web3 fallback. Log the actual send start and acknowledgement
-    before waiting for a receipt, so this recovery path cannot hide
-    the launch-time send behind a receipt wait. Never raises.
+    Web3 fallback. Never raises.
+
+    (v2.21.5) Stamp, send, THEN log -- the print of the attempt
+    used to happen before the network call, so a slow stdout/log
+    pipe could add real latency ahead of the send itself; it now
+    happens right after send_raw_transaction returns, still showing
+    the pre-send timestamp. Also no longer waits for a receipt
+    inline: the caller's normal wait round (run after every wallet
+    has sent) already picks up any tx_hash this returns with
+    receipt=None, so this fallback cannot block the whole send
+    round for PRESIGN_RECEIPT_TIMEOUT_SECS on top of the other
+    wallets' sends.
+
+    An exception that reads as "already known" (another endpoint,
+    possibly from the earlier fan-out, already accepted this exact
+    signed tx) is no longer reported as a flat rejection with no
+    hash: the hash is fully determined by the raw bytes
+    (keccak(raw)), known locally without needing the RPC to echo it
+    back, so it is set and returned with receipt=None for the wait
+    round to resolve -- a tx that is actually live is never
+    silently reported as failed just because this one fallback
+    attempt saw a duplicate-submission error instead of a tx hash.
     """
     ctx = getattr(_broadcast_log_context, "value", None) or {}
     started_at = datetime.now(timezone.utc)
     started_mono = time.monotonic()
     trigger_mono = ctx.get("trigger_mono")
-    open_to_send_ms = (
-        max(0.0, (started_mono - trigger_mono) * 1000)
-        if trigger_mono is not None else None)
     prefix = (f"job #{ctx.get('job_id')} wallet {ctx.get('wallet')} "
               f"try {ctx.get('attempt')}" if ctx.get("job_id") is not None
               else "primary fallback")
-    print(f"[rpc-send] {prefix} endpoint=primary-w3-fallback "
-          f"started={_ts_ms(started_at)}"
-          + (f" open_to_send_ms={open_to_send_ms:.1f}"
-             if open_to_send_ms is not None else ""), flush=True)
+
+    def _log(outcome, elapsed_ms, err=None):
+        suffix = f" error={err}" if err else ""
+        _rpc_line = (f"[rpc-result] {prefix} endpoint=primary-w3-fallback "
+                     f"result={outcome} latency_ms={elapsed_ms:.1f}{suffix}")
+        print(f"[rpc-send] {prefix} endpoint=primary-w3-fallback "
+              f"started={_ts_ms(started_at)}", flush=True)
+        print(_rpc_line, flush=True)
+        if ctx:
+            ctx.setdefault("rpc_result_lines", []).append(_rpc_line)
+
     try:
         tx_hash = w3.eth.send_raw_transaction(raw)
     except Exception as exc:
         elapsed_ms = (time.monotonic() - started_mono) * 1000
         safe_err = _redact_urls_in_text(str(exc)).replace("\n", " ")[:300]
-        _rpc_line = (f"[rpc-result] {prefix} endpoint=primary-w3-fallback "
-                     f"result=rejected latency_ms={elapsed_ms:.1f} "
-                     f"error={safe_err}")
-        print(_rpc_line, flush=True)
-        # (v2.17.9) Keep the line for Telegram / the job record.
-        # ctx is {} (falsy) outside the fire path, so this is a
-        # no-op there; on the fire path it is the attempt context.
-        if ctx:
-            ctx.setdefault("rpc_result_lines", []).append(_rpc_line)
+        low = safe_err.lower()
+        if any(p in low for p in _ALREADY_KNOWN_PHRASES):
+            # (v2.21.5) The tx hash is fully determined by the raw
+            # bytes; this endpoint saying "already known" means
+            # SOME endpoint already has it, so there is a live tx
+            # to track even though this particular call raised.
+            known_hash = Web3.to_hex(Web3.keccak(bytes(raw)))
+            _log("accepted", elapsed_ms, err=f"(already known) {safe_err}")
+            if ctx:
+                ctx["accepted_at"] = datetime.now(timezone.utc)
+                ctx["accepted_rpc"] = "primary-w3-fallback"
+            return known_hash, None
+        _log("rejected", elapsed_ms, err=safe_err)
         return None, None
 
     accepted_at = datetime.now(timezone.utc)
@@ -6904,23 +7007,12 @@ def _send_raw_presigned(w3, raw):
         ctx["accepted_at"] = accepted_at
         ctx["accepted_rpc"] = "primary-w3-fallback"
         ctx["open_to_ack_ms"] = open_to_ack_ms
-    _rpc_line = (f"[rpc-result] {prefix} endpoint=primary-w3-fallback "
-                 f"result=accepted latency_ms={elapsed_ms:.1f}")
-    print(_rpc_line, flush=True)
-    # (v2.17.9) Keep the line for Telegram / the job record.
-    if ctx:
-        ctx.setdefault("rpc_result_lines", []).append(_rpc_line)
+    _log("accepted", elapsed_ms)
     print(f"[fire-accepted] {prefix} via=primary-w3-fallback "
           f"accepted={_ts_ms(accepted_at)}"
           + (f" open_to_ack_ms={open_to_ack_ms:.1f}"
              if open_to_ack_ms is not None else ""), flush=True)
-    tx_hash = Web3.to_hex(tx_hash)
-    try:
-        receipt = w3.eth.wait_for_transaction_receipt(
-            tx_hash, timeout=PRESIGN_RECEIPT_TIMEOUT_SECS)
-    except Exception:
-        receipt = None
-    return tx_hash, receipt
+    return Web3.to_hex(tx_hash), None
 
 
 # ---------------------------------------------------------------- concurrent fire (v2.16.9)
@@ -7081,7 +7173,49 @@ def _send_wallet_attempt(w3, job, st, attempt):
         _rpc_lines = context.get("rpc_result_lines")
         if _rpc_lines:
             st.setdefault("rpc_result_lines", []).extend(_rpc_lines)
+        # (v2.21.5) This function returns the instant the FIRST
+        # endpoint accepts (that is the whole point of the parallel
+        # fan-out); the other endpoints' worker threads keep running
+        # and keep appending to this same context dict afterwards.
+        # Snapshotting rpc_result_lines only here, right now, is
+        # exactly how a slow endpoint's own [rpc-result] line got
+        # silently dropped before: the mark recorded here is this
+        # context's length at this instant, so _finalize_rpc_lines
+        # (called later, once the fire rounds and the wait round
+        # have actually given those workers time to finish) can
+        # append whatever showed up after this point without
+        # duplicating what was already copied above.
+        # (v2.21.5) A mutable [context, mark] pair, not a tuple: the
+        # mark is advanced in place by _finalize_rpc_lines each time
+        # it runs, so calling it more than once (run_job calls it
+        # once per wallet, but nothing stops a future caller from
+        # calling it again) can never re-append the same lines twice.
+        st.setdefault("_rpc_line_marks", []).append(
+            [context, len(_rpc_lines or [])])
         _broadcast_log_context.value = previous
+
+
+def _finalize_rpc_lines(st):
+    """Catch up on [rpc-result] lines a slower endpoint appended to
+    a fan-out's context AFTER _send_wallet_attempt already took its
+    early snapshot (v2.21.5). Called once per wallet, after the
+    fire + wait + retry rounds are done and before the result is
+    reported: by then every fan-out worker (old thread-pool path or
+    the persistent sender threads) has had the whole fire sequence's
+    real wall-clock time to finish, not just the instant the first
+    endpoint accepted. For each (context, mark) pair recorded at
+    send time, appends only the lines added after that mark, so a
+    line already copied eagerly is never duplicated. Mutates
+    st["rpc_result_lines"] in place. Never raises."""
+    try:
+        for pair in st.get("_rpc_line_marks") or []:
+            context, mark = pair
+            lines = context.get("rpc_result_lines") or []
+            if len(lines) > mark:
+                st.setdefault("rpc_result_lines", []).extend(lines[mark:])
+                pair[1] = len(lines)
+    except Exception:
+        pass
 
 
 def _decode_signed_tx(raw):
@@ -7690,9 +7824,23 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
                 f"via={_redact_rpc_url(st.get('rpc'))}"
                 + (" fee_resigned=1" if resigned else ""), flush=True)
             return
-        # Broadcast failed on every RPC; one last try on the primary
-        # connection (a different endpoint than the broadcast's
-        # fresh ones). Its receipt wait is the old pre-signed path.
+        # (v2.21.5) If a re-sign attempt reached its own broadcast
+        # and was rejected there too (st["_resign_info"] is only
+        # set right before that broadcast call), resending the
+        # ORIGINAL raw below is pointless: the re-sign already paid
+        # a higher fee and still got rejected, so the original
+        # (lower-fee) raw would fail the exact same way. Skip
+        # straight to reporting the failure instead of burning
+        # another RPC round trip on a send that cannot succeed.
+        if st.get("_resign_info") and tx_hash is None:
+            st["last_error"] = ("pre-signed send was rejected by the RPC "
+                               "even after a fee re-sign")
+            st["raw"] = None
+            return
+        # Broadcast failed on every RPC (and no re-sign was ever
+        # attempted, or none was needed); one last try on the
+        # primary connection (a different endpoint than the
+        # broadcast's fresh ones).
         tx_hash, receipt = _send_raw_presigned(w3, raw)
         if tx_hash is None:
             st["last_error"] = "pre-signed send was rejected by the RPC"
@@ -7733,7 +7881,7 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
     # inside build_and_send.
     _retry_fee_fields = None
     if attempt >= 1:
-        _node_base = _node_base_fee_from_state(st)
+        _node_base = _node_base_fee_from_state(st, attempt)
         if _node_base is not None:
             _retry_fee_fields = _fees_from_node_base_fee(
                 _node_base, job["chain"], attempt)
@@ -7782,11 +7930,40 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
     except Exception as e:
         _record_sent(st, _sent.get("hash"), _sent.get("nonce"),
                      _sent.get("fees"))
-        msg = str(e)[:200]
-        st["last_error"] = msg
-        if "fee cap" in msg.lower():
+        # (v2.21.6) Redact BEFORE truncating, not after: the old
+        # code did str(e)[:200] with no redaction at all, so a
+        # keyed RPC URL embedded in the exception text (this can
+        # happen on paths other than the broadcast fan-out, which
+        # already redacts its own errors -- a signing error, an
+        # account/key error) could reach Telegram and jobs.json
+        # unredacted. Also parse the node's reported baseFee from
+        # the FULL message before truncating: the untruncated
+        # ConnectionError text can run well past 200 characters
+        # when several RPCs each report a rejection, so the old
+        # str(e)[:200] could cut the baseFee number itself off
+        # mid-digit. Stored on the state (_node_base_fee_override)
+        # so _node_base_fee_from_state's next lookup uses this exact
+        # value instead of re-parsing a truncated last_error.
+        full_msg = _redact_urls_in_text(str(e))
+        base = _parse_base_fee_from_error(full_msg)
+        if base is not None:
+            # (v2.21.6) Tagged with the attempt it came from, not a
+            # bare value: a later attempt that broadcasts fine (no
+            # exception here) but still needs a retry later (its
+            # on-chain mint reverts at receipt time) must not see
+            # THIS older attempt's override and mistake it for its
+            # own immediately-preceding attempt's rejection.
+            # _node_base_fee_from_state only trusts this value when
+            # its attempt is exactly one less than the one asking.
+            st["_node_base_fee_override"] = {"attempt": attempt, "base": base}
+        st["last_error"] = full_msg[:200]
+        if isinstance(e, FeeCapExceeded):
             # A retry would fail the same way: stop, do not burn
-            # attempts on a cap the job itself set.
+            # attempts on a cap the job itself set. (v2.21.6) This
+            # is now an isinstance check, not a substring match, so
+            # an on-chain fee-too-low rejection (which build_and_send
+            # never raises FeeCapExceeded for) can no longer be
+            # mistaken for the job's own deliberate cap refusal.
             st["stopped"] = True
         return
     _record_sent(st, tx_hash, _sent.get("nonce"), _sent.get("fees"))
@@ -9303,6 +9480,13 @@ async def run_job(app, jid):
         # line. One [fire-stages] line per wallet, attempt 0 only
         # (that is when it is printed); a job with no real
         # broadcast sends no line.
+        # (v2.21.5) Pick up any [rpc-result] line a slower endpoint
+        # appended after its wallet's early snapshot -- the whole
+        # fire+wait+retry sequence has run by now, giving every
+        # fan-out worker real time to finish, not just the instant
+        # the first endpoint accepted.
+        for st in states:
+            _finalize_rpc_lines(st)
         _stage_lines = [st["fire_stages_line"] for st in states
                         if st.get("fire_stages_line")]
         _rpc_lines = []
