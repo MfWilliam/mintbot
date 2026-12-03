@@ -202,11 +202,25 @@ check("a genuine rejection (not 'already known') still returns tx_hash=None as b
 
 # ---------------------------------------------------------------- Stage 4: skip resending original raw after a failed re-sign
 impl_src = seg("_send_wallet_attempt_impl")
-check("after a re-sign that reached its own broadcast and was rejected there, the ORIGINAL raw "
-      "is never resent (checked via _resign_info before the _send_raw_presigned fallback)",
-      'if st.get("_resign_info") and tx_hash is None:' in impl_src
-      and impl_src.index('if st.get("_resign_info") and tx_hash is None:')
-      < impl_src.index("_send_raw_presigned(w3, raw)"))
+# (v2.22.1) This check originally matched a specific line of source
+# text ('if st.get("_resign_info") and tx_hash is None:'), which is
+# exactly the dead check caught in the v2.22.0 review: it read the
+# marker AFTER _record_presigned_send had already popped it, so the
+# skip could never fire no matter what happened. v2.22.1 fixed this
+# by capturing the marker into a local (_resign_failed) BEFORE the
+# pop runs; the real end-to-end behavioural proof now lives in
+# tests/test_v2221.py, which exercises the whole function with
+# fakes rather than matching source text. This check is kept,
+# updated to the new variable name, as a cheap source-level sanity
+# check that the capture-before-pop ordering is still present.
+check("the resign-failed marker is captured before _record_presigned_send can pop it, "
+      "and used (not re-read from the popped state) to skip the pointless resend "
+      "-- see test_v2221.py for the full behavioural proof this actually works",
+      "_resign_failed = st.get(\"_resign_info\")" in impl_src
+      and impl_src.index("_resign_failed = st.get(\"_resign_info\")")
+      < impl_src.index("_record_presigned_send(st, raw)")
+      and "if _resign_failed:" in impl_src
+      and impl_src.index("if _resign_failed:") < impl_src.index("_send_raw_presigned(w3, raw)"))
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

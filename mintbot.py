@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.22.0 - a personal FCFS minting bot.
+MintBot v2.22.1 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -190,6 +190,7 @@ v2.21.5: Stages 3-4 of the review-fix build: logging order and a handful of boun
 v2.21.6: A batch of smaller confirmed bugs from the original review, the clear-cut low-risk subset. Base's duplicate PublicNode RPC removed (base-rpc.publicnode.com dropped, one provider was taking 2 of 3 read-fallback slots). block_time_secs added for Arbitrum, HyperEVM, Robinhood and Ink, which were silently falling back to the 1.0s default; the values are estimates where not independently verified live, flagged inline in chains.py. A dedicated FeeCapExceeded exception replaces matching the substring "fee cap" in error text to decide whether to stop retrying, so a retryable on-chain rejection whose wording happens to contain it can no longer be mistaken for the job's own deliberate cap refusal. Error text is now redacted before being truncated, and the node's reported baseFee is parsed from the full message before the cut and stored attempt-tagged, so a retry's fee calculation no longer bleeds an older attempt's baseFee into a newer one. The warmed-connection send path now sets the same User-Agent the cold path always had, and a warm-send failure logs its reason instead of silently falling through.
 
 v2.22.0: The winrate tracker. A new /winrate command shows wins vs attempts overall, per chain and per wallet (wallet number, not address). A win is a job that minted; an attempt is a job that fired at least one send; cancelled jobs never count. Counts survive a server wipe through an optional sync to a GitHub repo via the Contents API and a Personal Access Token (GITHUB_TOKEN, GITHUB_REPO, with GITHUB_STATS_PATH and GITHUB_BRANCH defaulted); without a token the bot keeps a local stats.json and /winrate still works, it just cannot survive a wipe. The synced file holds only win/attempt counts and counted job ids, no addresses or keys. On startup the bot loads the local file (or the durable copy when the local file is missing, e.g. a fresh server) and backfills from whatever finished jobs are in jobs.json, idempotent via the counted-jobs list so a restart never double-counts. The whole feature hooks through exactly one chokepoint, _mark_finished, which already runs for every job that reaches done/failed/cancelled; stats recording never raises, so a stats failure can never stop a job from being marked finished.
+v2.22.1: The v2.21.5 skip never actually fired: its check read st["_resign_info"] after _record_presigned_send had already popped it, so the condition could never be true and the original (already fee-rejected) raw was always resent anyway. The fix captures the marker into a local (_resign_failed) before the pop runs, and the skip check reads that local. A new behavioural test (tests/test_v2221.py) drives the real function end to end and fails on the old code, passes on the fix; the old source-order check in tests/test_v2215.py is updated to the new variable name and kept as a cheap sanity check.
 
 """
 
@@ -1249,7 +1250,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.22.0"
+MINTBOT_USER_AGENT = "MintBot/2.22.1"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -8149,6 +8150,16 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
         # re-signed one, if any), accepted or not: a send that timed
         # out can still have been accepted. Recorded after the
         # broadcast, so the open second pays nothing for it.
+        # (v2.22.1) Capture whether a re-sign was ATTEMPTED (reached
+        # its own broadcast call) and still failed, BEFORE
+        # _record_presigned_send runs: that call pops
+        # st["_resign_info"] as part of recording the nonce pin, so
+        # reading it any time after this point always reads None.
+        # That is why the v2.21.5 skip below never actually fired:
+        # the marker was already gone by the time the check read it.
+        # A behavioural test (tests/test_v2221.py) now exercises
+        # this end to end instead of only matching source order.
+        _resign_failed = st.get("_resign_info") is not None and tx_hash is None
         _record_presigned_send(st, raw)
         if tx_hash is not None:
             st["tx_hash"] = tx_hash
@@ -8174,15 +8185,17 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
                 f"via={_redact_rpc_url(st.get('rpc'))}"
                 + (" fee_resigned=1" if resigned else ""), flush=True)
             return
-        # (v2.21.5) If a re-sign attempt reached its own broadcast
-        # and was rejected there too (st["_resign_info"] is only
-        # set right before that broadcast call), resending the
+        # (v2.21.5, fixed v2.22.1) If a re-sign attempt reached its
+        # own broadcast and was rejected there too, resending the
         # ORIGINAL raw below is pointless: the re-sign already paid
         # a higher fee and still got rejected, so the original
         # (lower-fee) raw would fail the exact same way. Skip
         # straight to reporting the failure instead of burning
         # another RPC round trip on a send that cannot succeed.
-        if st.get("_resign_info") and tx_hash is None:
+        # Uses _resign_failed (captured above, before
+        # _record_presigned_send popped the marker this check
+        # originally -- and incorrectly -- relied on reading here).
+        if _resign_failed:
             st["last_error"] = ("pre-signed send was rejected by the RPC "
                                "even after a fee re-sign")
             st["raw"] = None
