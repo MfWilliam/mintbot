@@ -350,7 +350,10 @@ check("a failed send is handled, not raised",
       run(ns4["_setup_status"](DyingUpdate(), FakeCtx(), "x")) is None)
 check("_setup_status_done on None is a no-op", run(ns4["_setup_status_done"](None)) is None)
 
-for fname in ("run_job", "run_job_guarded", "_fire_send_round", "_fire_wait_round",
+# (v2.23.0) _fire_send_round/_fire_wait_round were superseded by
+# _fire_wallet_cycle -- same check, updated name, assertion itself
+# unchanged.
+for fname in ("run_job", "run_job_guarded", "_fire_wallet_cycle",
               "_send_wallet_attempt_impl", "build_and_send", "_presign_public_wallets"):
     fsrc = seg(fname)
     check(f"{fname} never calls the setup-flow spinner",

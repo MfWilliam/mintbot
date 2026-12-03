@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.22.1 - a personal FCFS minting bot.
+MintBot v2.23.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -191,6 +191,8 @@ v2.21.6: A batch of smaller confirmed bugs from the original review, the clear-c
 
 v2.22.0: The winrate tracker. A new /winrate command shows wins vs attempts overall, per chain and per wallet (wallet number, not address). A win is a job that minted; an attempt is a job that fired at least one send; cancelled jobs never count. Counts survive a server wipe through an optional sync to a GitHub repo via the Contents API and a Personal Access Token (GITHUB_TOKEN, GITHUB_REPO, with GITHUB_STATS_PATH and GITHUB_BRANCH defaulted); without a token the bot keeps a local stats.json and /winrate still works, it just cannot survive a wipe. The synced file holds only win/attempt counts and counted job ids, no addresses or keys. On startup the bot loads the local file (or the durable copy when the local file is missing, e.g. a fresh server) and backfills from whatever finished jobs are in jobs.json, idempotent via the counted-jobs list so a restart never double-counts. The whole feature hooks through exactly one chokepoint, _mark_finished, which already runs for every job that reaches done/failed/cancelled; stats recording never raises, so a stats failure can never stop a job from being marked finished.
 v2.22.1: The v2.21.5 skip never actually fired: its check read st["_resign_info"] after _record_presigned_send had already popped it, so the condition could never be true and the original (already fee-rejected) raw was always resent anyway. The fix captures the marker into a local (_resign_failed) before the pop runs, and the skip check reads that local. A new behavioural test (tests/test_v2221.py) drives the real function end to end and fails on the old code, passes on the fix; the old source-order check in tests/test_v2215.py is updated to the new variable name and kept as a cheap sanity check.
+v2.22.2: One confirmed fix from the review's unreviewed list: a node that rejects a broadcast with a plain-text "already known"-style message on an HTTP error status (not wrapped in a JSON-RPC body) used to fall straight to a flat "HTTP 400" rejection, because the phrase check only ran inside _send_one_result, which that branch never reached when the body wasn't valid JSON. The raw body text is now checked directly for the same phrases and returns success, exactly like the JSON path. A new behavioural test (tests/test_v2222.py) fails on the old code and passes on the fix, including a guard check that a genuine plain-text rejection still fails. The other two items from that list were checked in code and left alone: nonce-too-low needs no special handling, and _mint_tx_dict's attempt-2 nonce is correct.
+v2.23.0: The fully decoupled per-wallet retry rewrite, the structural item flagged since v2.21.5. Before this, every wallet's send happened in a synchronized round: attempt 0 for every wallet, then the whole job waited for EVERY wallet's receipt together (the slowest wallet gated every other wallet's retry), then a flat 2-second sleep, then the next round. Each wallet now runs its own send/wait/retry loop (_fire_wallet_cycle) via asyncio.gather, so a fast revert retries immediately with no dependency on any sibling wallet's timing and no fixed sleep. Still exactly 3 attempts per wallet. Two supporting pieces: _fast_wait_receipt polls for a wallet's own receipt at an explicit 0.1s cadence instead of the library's internal wait, and _fast_retry_nonce_plan advances straight to pin+1 when a receipt already in hand confirms a revert (the receipt IS the chain's answer that the nonce is spent), falling back to the slow chain-polling _retry_nonce_plan in every other case. The nonce-pin double-mint guard itself is untouched, _retry_nonce_plan is unchanged, and the fire record is now saved after every wallet's own send. A new test file (tests/test_v2230.py, 14 checks) includes a real timing check proving a fast wallet's retry no longer waits on a slow sibling; the old round-function names in tests/test_v220.py's check list are updated to _fire_wallet_cycle.
 
 """
 
@@ -1250,7 +1252,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.22.1"
+MINTBOT_USER_AGENT = "MintBot/2.23.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -3709,8 +3711,25 @@ def _send_one_rpc(url, raw, conn=None):
     except urllib.error.HTTPError as e:
         _set_send_info(False, (time.monotonic() - _fresh_t0) * 1000)
         try:
-            data = json.loads(e.read().decode("utf-8", errors="replace"))
+            body = e.read().decode("utf-8", errors="replace")
         except Exception:
+            body = ""
+        try:
+            data = json.loads(body)
+        except Exception:
+            # (v2.22.2) A node that returns an "already known"-style
+            # rejection as plain text on an HTTP error status (not a
+            # JSON-RPC body) used to fall straight to a flat
+            # rejection here without ever being checked for that
+            # phrasing -- the only place that check ran was inside
+            # _send_one_result, which this branch never reached when
+            # the body wasn't valid JSON. Checked directly against
+            # the raw body text now, same phrases as everywhere else
+            # in this file.
+            low = body.lower()
+            if ("already known" in low or "already in mempool" in low
+                    or "known transaction" in low or "already exists" in low):
+                return True, ""
             return False, f"HTTP {e.code}"
         return _send_one_result(data)
     except Exception as e:
@@ -3723,6 +3742,12 @@ def _send_one_rpc(url, raw, conn=None):
         # keyed URL down to scheme+host before truncating.
         msg = msg.replace(url, _redact_rpc_url(url))
         low = msg.lower()
+        # (v2.22.2) This branch catches transport-level failures
+        # (connection refused, timeout, DNS) rather than a node's
+        # JSON-RPC application response, so this phrase match is
+        # defensive, not expected to ever actually fire here -- kept
+        # rather than removed in case some urllib-wrapped error ever
+        # does carry the node's text verbatim.
         if ("already known" in low or "already in mempool" in low
                 or "known transaction" in low or "already exists" in low):
             return True, ""
@@ -4203,13 +4228,43 @@ def _broadcast_raw_tx(chain_key, raw, slot=0):
 
 def _wait_receipt(w3, tx_hash, timeout=45):
     """Wait for a tx receipt, or None on timeout/error. Thin
-    wrapper so the fire loop can await receipts in threads
+    wrapper so /fund and send_nft can await receipts in threads
     (asyncio.to_thread) without blocking the event loop. Never
-    raises."""
+    raises. (v2.23.0) The fire path itself no longer uses this --
+    see _fast_wait_receipt below -- but a plain token transfer or a
+    wallet top-up has no synchronized-round latency to protect
+    against, so it keeps using the library's own wait as before."""
     try:
         return w3.eth.wait_for_transaction_receipt(tx_hash, timeout=timeout)
     except Exception:
         return None
+
+
+def _fast_wait_receipt(w3, tx_hash, timeout=45,
+                        poll_interval=RECEIPT_POLL_INTERVAL_SECS):
+    """(v2.23.0) Wait for a tx receipt with an explicit, known-fast
+    poll cadence, instead of w3.eth.wait_for_transaction_receipt's
+    own internal one. Used only by the fire path's per-wallet cycle
+    (_fire_wallet_cycle): decoupling each wallet's retry from every
+    other wallet's is only worth as much as how quickly THIS
+    wallet's own revert is actually noticed, so the cadence here is
+    explicit and bounded rather than whatever the library happens to
+    default to. Returns the receipt the moment one appears (success
+    or revert -- both are a receipt), or None after timeout with no
+    receipt at all. Never raises."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            receipt = w3.eth.get_transaction_receipt(tx_hash)
+            if receipt is not None:
+                return receipt
+        except TransactionNotFound:
+            pass
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(poll_interval)
 
 
 class FeeCapExceeded(ValueError):
@@ -7896,6 +7951,15 @@ def _late_receipt_check(w3, st):
 
 _RETRY_NONCE_POLL_SECS = 4.0
 _RETRY_NONCE_POLL_INTERVAL = 0.5
+# (v2.23.0) How often the fire path polls for a wallet's own
+# receipt. w3.eth.wait_for_transaction_receipt (the old
+# _wait_receipt helper, still used for non-fire-path waits like
+# /fund and the plain send_nft path) has its own internal poll
+# cadence that this file does not control; the fire path wants
+# an explicit, known-fast cadence so a revert is noticed within
+# a bounded, short delay rather than whatever that library
+# default happens to be.
+RECEIPT_POLL_INTERVAL_SECS = 0.1
 
 
 def _poll_late_receipt(w3, st, chain_key, window_secs):
@@ -7929,6 +7993,39 @@ def _poll_late_receipt(w3, st, chain_key, window_secs):
                         break
             except Exception:
                 pass
+
+
+def _fast_retry_nonce_plan(st):
+    """(v2.23.0) When this wallet's own most recent send already
+    landed a receipt confirming a revert, the chain itself is
+    already the authoritative answer that the pinned nonce is
+    spent -- _retry_nonce_plan's RPC round trip (a fresh
+    get_transaction_count read, then a few seconds polling for our
+    own receipt before trusting a nonce is really free) exists only
+    to work out what a MISSING receipt might mean. A receipt
+    already in hand needs none of that: it IS the chain's answer,
+    with no polling required to get it. Returns (pin_nonce + 1,
+    None) when this applies -- no outbidding/replace_fees needed,
+    since the old nonce is provably gone and the new one is not
+    racing anything live. Returns None when it does not apply (no
+    receipt yet, or the receipt shows a mint that actually
+    succeeded -- should not be retrying at all): the caller falls
+    back to the slower, chain-polling _retry_nonce_plan in that
+    case, unchanged. Sync. Never raises.
+
+    Safe to trust st["receipt"] here for exactly the pinned nonce:
+    _record_sent already clears it on every genuinely new hash this
+    wallet sends, so a receipt seen at this point can only be the
+    immediately preceding send's own receipt -- never a stale one
+    left over from an older attempt this wallet has since moved
+    past."""
+    receipt = st.get("receipt")
+    pin = st.get("pin_nonce")
+    if receipt is None or pin is None:
+        return None
+    if receipt.get("status") == 1:
+        return None
+    return pin + 1, None
 
 
 def _retry_nonce_plan(w3, st, chain_key=None):
@@ -8260,12 +8357,23 @@ def _send_wallet_attempt_impl(w3, job, st, attempt):
     # saved fire record (a restart between the open and the first
     # save): the send must replace the saved tx, not add one.
     if attempt >= 1 or st.get("pin_nonce") is not None:
-        _pin_nonce, _pin_fees = _retry_nonce_plan(w3, st, job["chain"])
-        if st.get("minted") or not _needs_retry(st):
-            return
-        if _pin_nonce is not None:
+        # (v2.23.0) Try the fast, no-poll path first: a receipt
+        # already in hand showing a revert is the chain's own
+        # confirmed answer, so there is nothing left to poll for.
+        _fast = _fast_retry_nonce_plan(st)
+        if _fast is not None:
+            _pin_nonce, _pin_fees = _fast
             print(f"[nonce] job #{job.get('id')} wallet {st['wi']} try "
-                  f"{attempt} replaces nonce {_pin_nonce}", flush=True)
+                  f"{attempt} advances past nonce {st.get('pin_nonce')} "
+                  f"to {_pin_nonce} (confirmed reverted on-chain, no "
+                  f"poll needed)", flush=True)
+        else:
+            _pin_nonce, _pin_fees = _retry_nonce_plan(w3, st, job["chain"])
+            if st.get("minted") or not _needs_retry(st):
+                return
+            if _pin_nonce is not None:
+                print(f"[nonce] job #{job.get('id')} wallet {st['wi']} try "
+                      f"{attempt} replaces nonce {_pin_nonce}", flush=True)
     # (v2.17.18) First send of a wallet prepared at T-5s: its nonce,
     # fees and gas are already known, so this is sign + broadcast.
     _pf = _usable_prefetch(job, st, attempt)
@@ -8360,7 +8468,9 @@ def _wait_wallet_receipt(w3, st):
     if st.get("skip_reason") or st.get("minted") or st.get("tx_hash") is None:
         return
     if st.get("receipt") is None:
-        receipt = _wait_receipt(w3, st["tx_hash"], st.get("receipt_timeout", 45))
+        # (v2.23.0) The explicit-poll waiter, not the library's own
+        # cadence -- see _fast_wait_receipt's docstring.
+        receipt = _fast_wait_receipt(w3, st["tx_hash"], st.get("receipt_timeout", 45))
         st["receipt_at"] = datetime.now(timezone.utc)
         if receipt is None:
             st["last_error"] = (
@@ -8493,32 +8603,51 @@ async def _fire_prepare_all(w3, job, states):
           for st in states if not st.get("minted")))
 
 
-async def _fire_send_round(w3, job, states, attempt):
-    """Phase 1: send one attempt for every wallet that still needs
-    one, concurrently. All sends happen before any receipt is
-    awaited (the wait round runs after this returns)."""
-    await asyncio.gather(
-        *(asyncio.to_thread(_send_wallet_attempt, w3, job, st, attempt)
-          for st in states if _needs_retry(st)))
+async def _fire_wallet_cycle(w3, job, st, states, max_attempts=3):
+    """(v2.23.0) One wallet's whole fire lifecycle -- send, poll for
+    a receipt, and on a confirmed revert resim and retry -- fully
+    decoupled from every other wallet's own timing. Supersedes the
+    old _fire_send_round / _fire_wait_round / _fire_resim_round
+    trio, which fired every wallet's attempt N, then made EVERY
+    wallet's retry wait for the SLOWEST wallet's own receipt (all
+    gathered together) before any of them could resim or send
+    attempt N+1 -- plus a flat 2s sleep on top of that, for every
+    wallet, every round, even one whose revert had already landed
+    a full round earlier. run_job's job-level gather below is simply
+    one of these per wallet: a wallet whose revert confirms in under
+    a second now retries in under a second, regardless of how long
+    any sibling wallet's own wait takes.
 
-
-async def _fire_wait_round(w3, states):
-    """Phase 2: wait for all pending receipts concurrently. A
-    wallet's wait never delays another wallet's send: all sends
-    happened in the round before this one."""
-    await asyncio.gather(
-        *(asyncio.to_thread(_wait_wallet_receipt, w3, st)
-          for st in states
-          if st.get("tx_hash") is not None and st.get("receipt") is None))
-
-
-async def _fire_resim_round(w3, job, states):
-    """Re-sim every wallet that still needs a retry, concurrently.
-    A wallet whose mint no longer simulates is stopped, not
-    retried into."""
-    await asyncio.gather(
-        *(asyncio.to_thread(_resim_wallet, w3, job, st)
-          for st in states if _needs_retry(st)))
+    Exactly 3 attempts total per wallet (0, 1, 2), the same budget
+    the old round structure used. Needs the full `states` list (not
+    just its own `st`) only to pass along to _sync_fire_record,
+    which always serializes every wallet's current state, not just
+    the one that just changed. Never raises: every helper called
+    here already catches its own errors onto the state."""
+    jid = job.get("id")
+    for attempt in range(max_attempts):
+        if not _needs_retry(st):
+            return
+        if attempt > 0:
+            await asyncio.to_thread(_resim_wallet, w3, job, st)
+            if not _needs_retry(st):
+                return
+        await asyncio.to_thread(_send_wallet_attempt, w3, job, st, attempt)
+        # (v2.23.0) Saved right after THIS wallet's own send, not at
+        # a shared round boundary -- a crash mid-fire now loses at
+        # most one wallet's one unsent attempt, never a whole
+        # round's worth of siblings that had already sent and were
+        # just waiting on this one.
+        try:
+            _sync_fire_record(job, states)
+            await _save_jobs_async()
+        except Exception as e:
+            print(f"[fire-record] job #{jid}: could not save the fire "
+                  f"record: {e}", flush=True)
+        if st.get("minted") or not _needs_retry(st):
+            return
+        if st.get("tx_hash") is not None and st.get("receipt") is None:
+            await asyncio.to_thread(_wait_wallet_receipt, w3, st)
 
 
 async def _fire_autosend(w3, job, states):
@@ -9662,27 +9791,18 @@ async def run_job(app, jid):
             except Exception as e:
                 print(f"[fire-record] job #{jid}: could not save the firing "
                       f"status: {e}", flush=True)
-        await _fire_send_round(w3, job, states, 0)
+        # (v2.23.0) Each wallet runs its own send/wait/retry
+        # lifecycle fully decoupled from every other wallet's --
+        # see _fire_wallet_cycle's docstring for what this replaces
+        # and why. Still exactly 3 attempts per wallet.
+        await asyncio.gather(
+            *(_fire_wallet_cycle(w3, job, st, states) for st in states))
         try:
             _sync_fire_record(job, states)
             await _save_jobs_async()
         except Exception as e:
             print(f"[fire-record] job #{jid}: could not save the fire "
                   f"record: {e}", flush=True)
-        await _fire_wait_round(w3, states)
-        for attempt in (1, 2):
-            if not any(_needs_retry(st) for st in states):
-                break
-            await asyncio.sleep(2)
-            await _fire_resim_round(w3, job, states)
-            await _fire_send_round(w3, job, states, attempt)
-            try:
-                _sync_fire_record(job, states)
-                await _save_jobs_async()
-            except Exception as e:
-                print(f"[fire-record] job #{jid}: could not save the fire "
-                      f"record: {e}", flush=True)
-            await _fire_wait_round(w3, states)
         # (v2.17.16) Last look for a late landing before auto-send
         # and the result message, so a mint that lands at the end is
         # reported (and auto-sent) as MINTED, and a tx still pending
