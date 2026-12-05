@@ -1,4 +1,4 @@
-"""v2.21.5 Stage 3-4 checks (from an earlier review):
+"""v2.21.5 Stage 3-4 checks (from Malfoid's original review):
 - Stage 3: no print(flush=True) before the actual network send in
   _send_one_rpc_observed / _send_raw_presigned (stamp, send, then
   log); slower fan-out endpoints' [rpc-result] lines are no longer
@@ -201,18 +201,18 @@ check("a genuine rejection (not 'already known') still returns tx_hash=None as b
       tx_hash3 is None and receipt3 is None)
 
 # ---------------------------------------------------------------- Stage 4: skip resending original raw after a failed re-sign
-impl_src = seg("_send_wallet_attempt_impl")
 # (v2.22.1) This check originally matched a specific line of source
 # text ('if st.get("_resign_info") and tx_hash is None:'), which is
-# exactly the dead check caught in the v2.22.0 review: it read the
-# marker AFTER _record_presigned_send had already popped it, so the
-# skip could never fire no matter what happened. v2.22.1 fixed this
-# by capturing the marker into a local (_resign_failed) BEFORE the
-# pop runs; the real end-to-end behavioural proof now lives in
-# tests/test_v2221.py, which exercises the whole function with
-# fakes rather than matching source text. This check is kept,
+# exactly the dead check Malfoid caught in the v2.22.0 review: it
+# read the marker AFTER _record_presigned_send had already popped
+# it, so the skip could never fire no matter what happened. v2.22.1
+# fixed this by capturing the marker into a local (_resign_failed)
+# BEFORE the pop runs; the real end-to-end behavioural proof now
+# lives in tests/test_v2221.py, which exercises the whole function
+# with fakes rather than matching source text. This check is kept,
 # updated to the new variable name, as a cheap source-level sanity
 # check that the capture-before-pop ordering is still present.
+impl_src = seg("_send_wallet_attempt_impl")
 check("the resign-failed marker is captured before _record_presigned_send can pop it, "
       "and used (not re-read from the popped state) to skip the pointless resend "
       "-- see test_v2221.py for the full behavioural proof this actually works",

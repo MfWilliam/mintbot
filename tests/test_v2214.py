@@ -1,5 +1,5 @@
 """v2.21.4 Stage 2c checks: the two remaining, riskier timing items
-from an earlier review -- overlapping the sim across several ranked
+from Malfoid's review -- overlapping the sim across several ranked
 RPCs near the open (feed-less chains only), and the opt-in
 "cheap_revert_ok" fire-on-clock path (unset for every chain as of
 this release, so it must stay fully inert by default). Uses the
@@ -206,13 +206,13 @@ reset()
 w3 = object()
 job = {"drop_start": int((START_AT + timedelta(seconds=1)).timestamp()), "mode": "direct"}
 deadline = START_AT + timedelta(seconds=10)
-run(ns2["_wait_for_open"](w3, job, "0xW", {}, deadline, chain_key="robinhood", clock_offset=0.0))
+run(ns2["_wait_for_open"](w3, job, [("0xW", {})], deadline, chain_key="robinhood", clock_offset=0.0))
 check("within the near-open window on a feed-less chain, the sim call is the multi-RPC one",
       MULTI_SIM_CALLS and not SINGLE_SIM_CALLS)
 
 reset()
 job_feed = {"drop_start": int((START_AT + timedelta(seconds=1)).timestamp()), "mode": "direct"}
-run(ns2["_wait_for_open"](w3, job_feed, "0xW", {}, deadline, chain_key="base", clock_offset=0.0))
+run(ns2["_wait_for_open"](w3, job_feed, [("0xW", {})], deadline, chain_key="base", clock_offset=0.0))
 check("the same near-open moment on a chain WITH a feed still uses the single-RPC sim "
       "(overlap is feed-less chains only)",
       SINGLE_SIM_CALLS and not MULTI_SIM_CALLS)
@@ -220,7 +220,7 @@ check("the same near-open moment on a chain WITH a feed still uses the single-RP
 reset()
 job_far = {"mode": "direct"}  # no drop_start: always far from any specific "near open" window
 deadline_far = START_AT + timedelta(seconds=3)
-run(ns2["_wait_for_open"](w3, job_far, "0xW", {}, deadline_far, chain_key="robinhood", clock_offset=0.0))
+run(ns2["_wait_for_open"](w3, job_far, [("0xW", {})], deadline_far, chain_key="robinhood", clock_offset=0.0))
 check("with no known start at all, the plain single-RPC sim is used, never the overlap",
       SINGLE_SIM_CALLS and not MULTI_SIM_CALLS)
 
@@ -228,7 +228,7 @@ check("with no known start at all, the plain single-RPC sim is used, never the o
 reset()
 job_cr = {"drop_start": int((START_AT + timedelta(seconds=2)).timestamp()), "mode": "direct"}
 deadline_cr = START_AT + timedelta(seconds=10)
-result_default = run(ns2["_wait_for_open"](w3, job_cr, "0xW", {}, deadline_cr,
+result_default = run(ns2["_wait_for_open"](w3, job_cr, [("0xW", {})], deadline_cr,
                                            chain_key="robinhood", clock_offset=0.0))
 check("with cheap_revert_ok unset (every chain, as shipped), the sim is still required before firing "
       "-- behaviour is unchanged from v2.21.3", MULTI_SIM_CALLS and result_default is True)
@@ -245,7 +245,7 @@ ns3["CHAINS"] = {"robinhood": {"cheap_revert_ok": True}}
 lift(ns3, "_poll_interval_secs", "_wait_for_open")
 job_cr2 = {"drop_start": int((START_AT + timedelta(seconds=2)).timestamp()), "mode": "direct"}
 deadline_cr2 = START_AT + timedelta(seconds=10)
-result_opted = run(ns3["_wait_for_open"](w3, job_cr2, "0xW", {}, deadline_cr2,
+result_opted = run(ns3["_wait_for_open"](w3, job_cr2, [("0xW", {})], deadline_cr2,
                                          chain_key="robinhood", clock_offset=0.0))
 check("a chain that explicitly opts in fires True at the known start with NO sim call at all",
       result_opted is True and not SINGLE_SIM_CALLS and not MULTI_SIM_CALLS)
@@ -253,7 +253,7 @@ check("a chain that explicitly opts in fires True at the known start with NO sim
 reset()
 job_cr3 = {"mode": "direct"}  # no known start: cheap_revert_ok has nothing to attach to
 deadline_cr3 = START_AT + timedelta(seconds=3)
-result_cr_nostart = run(ns3["_wait_for_open"](w3, job_cr3, "0xW", {}, deadline_cr3,
+result_cr_nostart = run(ns3["_wait_for_open"](w3, job_cr3, [("0xW", {})], deadline_cr3,
                                               chain_key="robinhood", clock_offset=0.0))
 check("cheap_revert_ok with no known on-chain start still falls back to the normal sim-based loop",
       SINGLE_SIM_CALLS and result_cr_nostart is True)

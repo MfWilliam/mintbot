@@ -106,13 +106,13 @@ class Snap:
     calls = []
 
 
-def fake_snapshot(w3, chain, addrs, attempt=0, presigned=False):
+def fake_snapshot(w3, chain, addrs, attempt=0, presigned=False, tip_override_wei=None):
     Snap.calls.append((tuple(addrs), presigned))
     return {"nonces": {a: 7 for a in addrs}, "balances": {a: 10 ** 9 for a in addrs}}
 
 
 ns.update({"_wallet_snapshot_batch": fake_snapshot,
-           "_presign_fee_snapshot": lambda w3, c, a, attempt=0, snap=None, batch_attempted=False:
+           "_presign_fee_snapshot": lambda w3, c, a, attempt=0, snap=None, batch_attempted=False, tip_override_wei=None:
                ({"maxFeePerGas": 220, "maxPriorityFeePerGas": 100}, "batch-feeHistory", 20),
            "_presign_cap_ok": lambda cap, base: cap >= 3 * base,
            "_wallet_busy_elsewhere": lambda job, addr: addr == "0xbusy"})

@@ -1,5 +1,5 @@
 """v2.22.1 check: the real end-to-end fix for the dead resign-skip
-check caught in the v2.22.0 review. v2.21.5 added a check
+check Malfoid caught in the v2.22.0 review. v2.21.5 added a check
 that was meant to skip resending the original (already fee-
 rejected) raw transaction after a re-sign attempt reached its own
 broadcast and was rejected there too -- but the check read

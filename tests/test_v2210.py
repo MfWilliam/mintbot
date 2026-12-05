@@ -1,5 +1,5 @@
-"""v2.21.0 Stage 1 checks: the double-mint sequence an earlier review
-found (a stale revert from an earlier attempt letting a
+"""v2.21.0 Stage 1 checks: the double-mint sequence Malfoid's
+reviewers found (a stale revert from an earlier attempt letting a
 later attempt's nonce pin be cleared while that attempt is still
 pending), an RPC error never being read as "not found", polling
 (not giving up after one miss) before releasing a nonce pin, and
@@ -184,7 +184,7 @@ ns2["_ranked_read_rpcs"] = lambda chain_key: []  # no alt RPC available in this 
 class SlowFoundRPC:
     """Reports the nonce as spent immediately, but the receipt only
     becomes visible after a couple of polls -- this is exactly the
-    "poll before giving up" behaviour from the spec."""
+    "poll before giving up" behaviour Malfoid asked for."""
 
     def __init__(self, hash_, appear_after):
         self.hash = hash_

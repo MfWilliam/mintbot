@@ -4,13 +4,15 @@
 # needs to change. Each entry needs:
 #   chain_id : the number the chain uses (MetaMask shows it too)
 #   rpcs     : public RPC URLs for the chain, in order. The bot tries
-#              : each one until one answers (v2.10 fallbacks). Each
-#              : chain has 2-3 working public RPCs. Robinhood has 2
-#              : since v2.16.7: the official endpoint plus PublicNode
-#              : (chain ID 4663, ~0.4-0.9s per call, same speed as
-#              : the official one; its value is failover, not speed).
-#              : Blockmachine's free endpoint was tried and rejected:
-#              : it answered but took 13s and 152s for a chainId call.
+#              : each one until one answers (v2.10 fallbacks). Verified
+#              : live 2026-11-14: Base has 3 working, Arbitrum and
+#              : HyperEVM 2 each. Robinhood has 2 since v2.16.7: the
+#              : official endpoint plus PublicNode (verified live
+#              : 2026-11-16, chain ID 4663, ~0.4-0.9s per call, same
+#              : speed as the official one; its value is failover,
+#              : not speed). Blockmachine's free endpoint was tried
+#              : and rejected the same day: it answered but took
+#              : 13s and 152s for a chainId call.
 #   send_only_rpcs : endpoints that take transactions but answer no
 #              : reads (sequencer endpoints). Used for broadcasting
 #              : only, never for chainId / balance / sim / clock reads.
@@ -52,8 +54,9 @@
 #              : before firing, same as every release through
 #              : v2.21.3. Deliberately False (unset) for every chain
 #              : below -- whether a chain's gas is cheap enough to
-#              : accept that tradeoff is the operator's call, not a
-#              : judgment this bot makes on its own.
+#              : accept that tradeoff is Will's call, not a judgment
+#              : this bot makes on its own; see the v2.21.4 Ai-Ai
+#              : post for the open question.
 
 CHAINS = {
     "robinhood": {
@@ -64,7 +67,8 @@ CHAINS = {
             "https://robinhood-rpc.publicnode.com",
         ],
         # (v2.17.12) Read-lag-prone RPCs: the official endpoint lags
-        # ~6-10 blocks behind Alchemy, so until the probe proves it
+        # ~6-10 blocks behind Alchemy (measured Nov 2026, still ~10
+        # behind on the Nov 20 probe), so until the probe proves it
         # fresh it must not win the read ranking over PublicNode:
         # nonces and fees read from a stale block are the wrong
         # numbers for a race. Still a broadcast destination and a
@@ -111,9 +115,9 @@ CHAINS = {
         ],
         # Sequencer endpoint, blast-only (see Robinhood above).
         # Defined but DISABLED and unverified: it closed the
-        # connection without a response when probed, and no Base
-        # wallet holds gas yet, so no send test is possible until
-        # a Base wallet is funded.
+        # connection without a response when probed from this VM
+        # on 2026-11-16, and wallet 1 holds 0 gas on Base, so no
+        # send test is possible until a Base wallet is funded.
         "send_only_rpcs": [
             "https://mainnet-sequencer.base.org",
         ],
@@ -121,6 +125,18 @@ CHAINS = {
         "symbol": "ETH",
         "explorer": "https://basescan.org",
         "block_time_secs": 2,
+        # (v2.24.1) Base orders transactions by priority fee within
+        # each ~200ms block (confirmed from Base's own docs,
+        # flagged in Malfoid's review and built as a per-job --tip
+        # override in v2.24.0) -- the old 0.1 gwei default, shared
+        # with every other chain here, was tuned for chains that
+        # order by arrival instead and simply lost races on Base.
+        # 2 gwei is Will's chosen default (not independently
+        # verified against live Base mempool data -- a ~200k-gas
+        # mint at 2 gwei tip costs ~0.0004 ETH, negligible either
+        # way): --tip on a specific job still overrides this, same
+        # as it overrides any other chain's default.
+        "priority_fee_gwei": 2.0,
     },
     "arbitrum": {
         "name": "Arbitrum One",
@@ -195,8 +211,86 @@ CHAINS = {
     # },
 }
 
+# (v2.25.0) Per-chain OpenSea Seaport listing constants, for the
+# auto-sell feature (/mint's optional sell_target, listing a minted
+# NFT on OpenSea after a successful free mint).
+#
+# Verified against primary sources on 2026-12-04, not guessed:
+# - Seaport 1.6's address and the ConduitController's address are
+#   confirmed identical on EVERY chain they are deployed to, listed
+#   by chain ID in Seaport's own repo (docs/Deployments.md,
+#   ProjectOpenSea/seaport) -- a table checked onchain Nov 9-10,
+#   2026 via cast codesize/chain-id against public RPCs, and it
+#   lists all six of this bot's chains by their exact chain_id
+#   (Robinhood 4663, Base 8453, Arbitrum 42161, Ethereum 1,
+#   Ink 57073, HyperEVM 999).
+# - The CONDUIT address -- the one address a minting wallet's
+#   setApprovalForAll call actually has to target -- is NOT the
+#   same on every chain. Confirmed from OpenSea's own currently
+#   maintained SDK source (ProjectOpenSea/opensea-js,
+#   src/utils/chain.ts's getDefaultConduit, cross-checked against
+#   two independent mirrors of the same file, byte-identical):
+#   Robinhood and HyperEVM use a SECOND, different OpenSea conduit
+#   (OPENSEA_CONDUIT_ADDRESS_2 in that file) than Base, Arbitrum,
+#   Ethereum and Ink (the original OPENSEA_CONDUIT_ADDRESS). Treating
+#   these as interchangeable would have approved the wrong spender
+#   on two of our six chains -- this is exactly why every value
+#   below is sourced, not assumed uniform.
+# - None of this bot's six chains use OpenSea's separate "alternate
+#   protocol" deployment (that set is Gunzilla/Somnia/MegaETH only,
+#   usesAlternateProtocol in the same file) -- so Seaport's own
+#   address is uniform here, only the conduit differs.
+# - opensea_api_chain: the exact ChainIdentifier slug OpenSea's REST
+#   API (and opensea.io URLs) use for each chain -- confirmed live
+#   via real opensea.io token/collection URLs for Robinhood ("robinhood"),
+#   Ink ("ink") and HyperEVM ("hyperevm") specifically, since those
+#   three are newer and NOT safe to assume follow the chain's own
+#   common name.
+SEAPORT_1_6_ADDRESS = "0x0000000000000068F116a894984e2DB1123eB395"
+SEAPORT_CONDUIT_CONTROLLER_ADDRESS = "0x00000000F9490004C11Cef243f5400493c00Ad63"
+# Same on all six of our chains (none of them use OpenSea's separate
+# signed-zone-v2 "alternate protocol" set).
+OPENSEA_SIGNED_ZONE_V2 = "0x000056f7000000ece9003ca63978907a00ffd100"
+OPENSEA_FEE_RECIPIENT = "0x0000a26b00c1f0df003000390027140000faa719"
+
+OPENSEA_LISTING_CHAINS = {
+    "ethereum": {
+        "opensea_api_chain": "ethereum",
+        "conduit_key": "0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000",
+        "conduit_address": "0x1e0049783f008a0085193e00003d00cd54003c71",
+    },
+    "base": {
+        "opensea_api_chain": "base",
+        "conduit_key": "0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000",
+        "conduit_address": "0x1e0049783f008a0085193e00003d00cd54003c71",
+    },
+    "arbitrum": {
+        "opensea_api_chain": "arbitrum",
+        "conduit_key": "0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000",
+        "conduit_address": "0x1e0049783f008a0085193e00003d00cd54003c71",
+    },
+    "ink": {
+        "opensea_api_chain": "ink",
+        "conduit_key": "0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000",
+        "conduit_address": "0x1e0049783f008a0085193e00003d00cd54003c71",
+    },
+    # (v2.25.0) These two use OpenSea's SECOND conduit -- see the
+    # block comment above. Do not "simplify" these to match the
+    # four above; that would approve the wrong address.
+    "robinhood": {
+        "opensea_api_chain": "robinhood",
+        "conduit_key": "0x61159fefdfada89302ed55f8b9e89e2d67d8258712b3a3f89aa88525877f1d5e",
+        "conduit_address": "0x963f00d3ff000064ffcba824b800c0000000c300",
+    },
+    "hyperevm": {
+        "opensea_api_chain": "hyperevm",
+        "conduit_key": "0x61159fefdfada89302ed55f8b9e89e2d67d8258712b3a3f89aa88525877f1d5e",
+        "conduit_address": "0x963f00d3ff000064ffcba824b800c0000000c300",
+    },
+}
+
 # Default mint function selector: mint(uint256) -> 0xa0712d68.
-# Most free mints use this shape. If a mint uses a
+# Most of the free mints Will chases use this shape. If a mint uses a
 # different function, pass --selector 0x........ to /mint.
 DEFAULT_MINT_SELECTOR = "0xa0712d68"
 

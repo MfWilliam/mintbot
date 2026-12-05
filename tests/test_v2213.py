@@ -1,5 +1,5 @@
 """v2.21.3 Stage 2b checks: the two safe, bounded _wait_for_open
-fixes from an earlier review -- the pre-open liveness read's own
+fixes from Malfoid's review -- the pre-open liveness read's own
 duration no longer goes unaccounted for in how long the loop then
 sleeps (recomputed `remaining` after the read, and the read is
 skipped entirely in the very last seconds, when its own 0.4-0.9s
@@ -174,7 +174,7 @@ w3.eth.block_read_delay = 0.6  # a slow read, to make the staleness obvious if i
 job = {"drop_start": int((START_AT + timedelta(seconds=3)).timestamp()), "mode": "direct"}
 deadline = START_AT + timedelta(seconds=10)
 SIM_RESULTS[:] = [False, False, False, True]
-run(ns["_wait_for_open"](w3, job, "0xW", {}, deadline, chain_key="robinhood", clock_offset=0.0))
+run(ns["_wait_for_open"](w3, job, [("0xW", {})], deadline, chain_key="robinhood", clock_offset=0.0))
 check("within VERY_NEAR_OPEN_WINDOW_SECS of the start, the block_number liveness read never runs "
       "(its own 0.4-0.9s cost would eat the very window it's trying to protect)",
       w3.eth.block_number_calls == 0)
@@ -186,7 +186,7 @@ w3b.eth.block_read_delay = 0.5
 job2 = {"drop_start": int((START_AT + timedelta(seconds=20)).timestamp()), "mode": "direct"}
 deadline2 = START_AT + timedelta(seconds=30)
 SIM_RESULTS[:] = [True]
-run(ns["_wait_for_open"](w3b, job2, "0xW", {}, deadline2, chain_key="robinhood", clock_offset=0.0))
+run(ns["_wait_for_open"](w3b, job2, [("0xW", {})], deadline2, chain_key="robinhood", clock_offset=0.0))
 check("farther from the open, the liveness read still runs",
       w3b.eth.block_number_calls >= 1)
 check("the sleep after that read is noticeably shorter than the pre-read `remaining` "
@@ -199,7 +199,7 @@ w3c = FakeW3()
 job3 = {"drop_start": int((START_AT + timedelta(seconds=2)).timestamp()), "mode": "direct"}
 deadline3 = START_AT + timedelta(seconds=10)
 SIM_RESULTS[:] = [False, False, True]
-run(ns["_wait_for_open"](w3c, job3, "0xW", {}, deadline3, chain_key="robinhood", clock_offset=0.0))
+run(ns["_wait_for_open"](w3c, job3, [("0xW", {})], deadline3, chain_key="robinhood", clock_offset=0.0))
 check("a feed-less chain (robinhood, not in FEED_URLS) polls at 250ms once inside the near-open window",
       any(sv is not None and abs(sv - ns["VERY_NEAR_OPEN_POLL_SECS"]) < 0.05 for sv in SLEEPS))
 
@@ -209,7 +209,7 @@ w3d = FakeW3()
 job4 = {"drop_start": int((START_AT + timedelta(seconds=2)).timestamp()), "mode": "direct"}
 deadline4 = START_AT + timedelta(seconds=10)
 SIM_RESULTS[:] = [False, False, True]
-run(ns["_wait_for_open"](w3d, job4, "0xW", {}, deadline4, chain_key="base", clock_offset=0.0))
+run(ns["_wait_for_open"](w3d, job4, [("0xW", {})], deadline4, chain_key="base", clock_offset=0.0))
 check("a chain WITH a feed (base, in FEED_URLS) is never given the 250ms interval",
       not any(sv is not None and abs(sv - ns["VERY_NEAR_OPEN_POLL_SECS"]) < 0.05 for sv in SLEEPS))
 
@@ -219,7 +219,7 @@ w3e = FakeW3()
 job5 = {"mode": "direct"}  # no drop_start: pure polling path, unaffected by this release
 deadline5 = START_AT + timedelta(seconds=30)
 SIM_RESULTS[:] = [None, None, None, None, None, False, True]
-result = run(ns["_wait_for_open"](w3e, job5, "0xW", {}, deadline5, chain_key="robinhood", clock_offset=0.0))
+result = run(ns["_wait_for_open"](w3e, job5, [("0xW", {})], deadline5, chain_key="robinhood", clock_offset=0.0))
 check("still returns True the moment the sim succeeds, five RPC-down sims and all",
       result is True)
 

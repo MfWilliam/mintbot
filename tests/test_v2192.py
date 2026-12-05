@@ -62,7 +62,7 @@ def buttons(markup_or_rows):
     return [b for row in rows for b in row]
 
 
-W1 = "0x1111111111111111111111111111111111111111"
+W1 = "0x3cc3B44b2C09b9a1E435C2460fEEDb70c593EfAD"
 W2 = "0x" + "ab" * 20
 NFT = "0x" + "11" * 20
 now = datetime.now(timezone.utc)
@@ -76,7 +76,7 @@ def fmt_time(dt):
 
 def jobs_fixture():
     return {
-        5: {"id": 5, "status": "scheduled", "chain": "robinhood", "contract": NFT, "name": "Sample Collection",
+        5: {"id": 5, "status": "scheduled", "chain": "robinhood", "contract": NFT, "name": "Doodle Mob",
             "start_utc": (now + timedelta(minutes=30)).isoformat()},
         6: {"id": 6, "status": "failed", "chain": "robinhood", "contract": NFT,
             "start_utc": now.isoformat()},
@@ -104,7 +104,7 @@ check("another chain is separate", [j for j, _ in fd("base", NFT)] == [9]
 check("contract match ignores case", [j for j, _ in fd("robinhood", NFT.upper().replace("0X", "0x"))] == [5])
 txt = ns["_dup_block_text"](fd("robinhood", NFT), "robinhood")
 check("refusal names the live job and says not armed",
-      txt.startswith("⛔ Not armed") and "Job #5 (Sample Collection)" in txt and "Replace" in txt)
+      txt.startswith("⛔ Not armed") and "Job #5 (Doodle Mob)" in txt and "Replace" in txt)
 ns["jobs"][5]["status"] = "firing"
 d_fire = fd("robinhood", NFT)
 check("firing job: no Replace offered", ns["_dup_blocks_replace"](d_fire)
@@ -216,6 +216,7 @@ async def fake_confirm(update, context, d):
 async def fake_continue(message, context):
     flow.append(("REARM", None))
     return "NEXT"
+CH = type("CH", (), {"END": "END"})
 
 
 # (v2.20.2) dup_picked shows the duplicate-block prompt via
@@ -225,7 +226,6 @@ async def fake_continue(message, context):
 # captures doesn't.
 async def fake_flow_show(update, context, text, reply_markup=None):
     flow.append((text, reply_markup))
-CH = type("CH", (), {"END": "END"})
 ns_d = dict(ns, jobs=jobs_fixture(), _owner_only=owner_ok, _confirm_arm=fake_confirm,
             _continue_rearm=fake_continue, ConversationHandler=CH, DUPCHECK="DUPCHECK",
             _draft=lambda ctx: ctx.user_data.setdefault("draft", {}), _do_cancel=None,

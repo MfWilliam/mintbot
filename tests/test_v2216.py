@@ -1,5 +1,5 @@
-"""v2.21.6 checks: a batch of smaller confirmed bugs from an
-earlier review.
+"""v2.21.6 checks: a batch of smaller confirmed bugs from Malfoid's
+original review.
 - chains.py: Base's duplicate PublicNode hostname removed; the four
   chains missing block_time_secs now have one (flagged as estimates
   where not independently verified).

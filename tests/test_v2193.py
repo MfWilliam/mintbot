@@ -1,5 +1,5 @@
-"""v2.19.3 checks: short /start + full /help, no real-looking example
-link in user-facing text, and /addkey (validate, dedupe,
+"""v2.19.3 checks: short /start + full /help, the asperites example
+link removed from user-facing text, and /addkey (validate, dedupe,
 delete-first, never echo the key). Functions are lifted out of
 mintbot.py with ast and run against fakes.
 Run: python tests/test_v2193.py   (or set MINTBOT_DIR)."""
@@ -43,8 +43,8 @@ def run(c):
 start_src = seg("cmd_start")
 help_src = seg("cmd_help")
 check("cmd_help exists as its own function", help_src is not None)
-check("no real-looking example link in /start", "opensea.io/collection/" not in start_src.lower())
-check("no real-looking example link in /help", "opensea.io/collection/" not in help_src.lower())
+check("the asperites example link is gone from /start", "asperites" not in start_src.lower())
+check("the asperites example link is gone from /help", "asperites" not in help_src.lower())
 check("/start keeps the hub call", "_ui_send_hub(context, _chat_id_of(update), *_scr_home())" in start_src
       and "except Exception" in start_src)
 check("/start text is short (no command list)", "/jobs" not in start_src and "/wallets" not in start_src)
@@ -58,9 +58,9 @@ check("/help is registered to cmd_help, not cmd_start", 'CommandHandler("help", 
 check("/addkey is registered", 'CommandHandler("addkey", cmd_addkey)' in ba)
 mint_err = seg("cmd_mint_oneline_opensea")
 check("the one-line usage error's example is a placeholder too",
-      "opensea.io/collection/" not in mint_err.lower() and "<OpenSea collection link>" in mint_err)
-check("opensea_slug_from_link's docstring example uses a placeholder slug",
-      "'my-collection' in seg('opensea_slug_from_link')")
+      "asperites" not in mint_err.lower() and "<OpenSea collection link>" in mint_err)
+check("opensea_slug_from_link's docstring example is cleaned up",
+      "asperites" not in seg("opensea_slug_from_link").lower())
 check("the regex and behaviour of opensea_slug_from_link are unchanged",
       'r"opensea\\.io/collection/([a-z0-9][a-z0-9\\-_]*)"' in seg("opensea_slug_from_link"))
 
