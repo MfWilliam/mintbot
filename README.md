@@ -1,4 +1,4 @@
-# MintBot v2.32.0 — your personal FCFS minting bot
+# MintBot v2.33.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -455,6 +455,93 @@ and by live research (chainlist.org / each RPC provider's own status
 page) rather than by a live `import mintbot` -- see `DELIVERY_v2.32.0.md`
 for exactly what that covered and did not.
 
+
+## What's new in v2.33.0
+
+**Copy detection via chain logs: seconds, not minutes.** The owner
+approved it in chat ("Yeah spec the chain log polling"). The v2.31.0
+OpenSea poll (~3 minutes per watched wallet) is replaced as the
+PRIMARY copy-mint detector by polling each of the 13 chains in
+`chains.py` directly, every ~5 seconds, for ERC721/ERC1155 mint
+Transfers to a watched wallet. The OpenSea poller is UNCHANGED and
+stays running as a fallback -- it still catches a mint a plain
+Transfer-from-zero scan cannot see, and covers any chain whose log
+poll is currently failing. This changes HOW a mint is found, never
+what happens after one is found: every candidate still runs through
+the exact same decision tree (`_copy_consider_candidate`, untouched)
+-- already-copied, bot-wallet loop guard, already-held skip,
+unsupported-method skip, free/paid rules, paid parks for `/confirm`
+and never auto-fires.
+
+- **How it works:** `eth_getLogs` for `Transfer(address,address,
+  uint256)` (ERC721, `from` the zero address) and ERC1155's
+  `TransferSingle`/`TransferBatch` (same, `from` the zero address),
+  filtered by topic to any CURRENTLY watched wallet -- no `address`
+  filter, since any contract can mint. ERC721's mint Transfer is
+  told apart from an ERC20 Transfer sharing the same topic0 by topic
+  COUNT (3 indexed params vs. 2), never by chain or contract
+  guesswork. The three topic0 hashes were verified against
+  independent authoritative references before coding, not guessed
+  -- see `DELIVERY_v2.33.0.md` for the exact sources.
+- **All 13 chains**, not just the six OpenSea indexes -- the whole
+  point: chain logs work on Elysium and the other newer chains
+  OpenSea does not cover.
+- **~5s cadence per chain** (`COPY_LOG_POLL_SECS`, tunable),
+  staggered across all 13 chains so they are not hit in the same
+  instant. Each poll covers only the blocks since that chain's last
+  check -- the last-checked block number is persisted per chain in
+  `copy.json` (reused, no new file), so a restart neither rescans
+  from genesis nor skips blocks.
+- **Backoff, not a tight loop:** an RPC error or a 429 on a chain
+  backs that chain's log poll off exponentially (capped at 60s);
+  meanwhile the existing OpenSea poller is that chain's detector,
+  where it covers it (the original six chains) -- the other seven
+  (added in v2.32.0) have no OpenSea fallback, so copy detection on
+  them is simply paused until the log poll recovers. `/copylist`
+  says so when a chain is in fallback or paused.
+- **`/copylist`'s empty-state text now says detection is seconds,
+  not minutes** -- while keeping the honest caveat: a drop that
+  sells out in seconds can still be gone before the copy fires.
+  Copy minting is still for mints with supply left, allowlist
+  stages and slower drops, not a speed tool.
+- **The OpenSea Stream websocket is explicitly OUT OF SCOPE for this
+  version.** It is faster in the best case, but it is blind on
+  chains OpenSea does not index (the same gap chain logs close),
+  still depends on OpenSea's own ingestion lag, and the France
+  host's flaky network would need the same reconnect/backfill
+  polling logic anyway -- so it would be a layer on top of this
+  release, not a replacement for it. See `DELIVERY_v2.33.0.md` for
+  the recorded rationale; candidate follow-up only if the owner
+  wants the last second after this lands.
+
+**Storage: reuses `copy.json`, nothing new.** Per-chain last-checked
+block numbers are added to the SAME `mintbot_stats/copy.json` the
+watchlist, dedup log and skips already live in, synced through the
+exact same GitHub durable-store mechanism (`GITHUB_TOKEN` /
+`GITHUB_REPO` / `GITHUB_BRANCH`) -- no new file, no new sync
+mechanism, no new secret. The existing RPCs and `OPENSEA_API_KEY`
+(fallback only) are reused as-is.
+
+**What did NOT change:** the fire path, pre-signing, approvals, fund
+movement, listings, and the double-mint guard are untouched -- this
+is a new detector, not a new way to fire. The poller is a separate,
+low-priority task per chain, off the event loop for the actual RPC
+calls, takes no fire-path lock, and never chats during a firing
+window (same ~3-thread, low-CPU-priority standing rule as the rest
+of the bot). `_copy_consider_candidate`, `arm_job` and
+`run_job_guarded` are byte-for-byte unchanged.
+
+Test result: `tests/test_v2330.py` (new checks) covers the log
+parser accepting a real ERC721 mint Transfer and real ERC1155
+TransferSingle/TransferBatch mints, rejecting a non-mint Transfer, a
+mint to an unwatched wallet, and a non-zero-`from` TransferSingle;
+dedup by chain+contract+token id; an RPC failure falling back to the
+OpenSea poll for that chain; a 429 backing off instead of retrying
+tight; the last-checked block surviving a simulated restart; and no
+Telegram message on any skip. See `DELIVERY_v2.33.0.md` for the
+exact pass/fail counts, including the three EXPECTED
+`tests/test_v2190.py` scrub-artifact fails on this pack's scrubbed
+base (not a code defect -- see `AWS_BRIEF.md`).
 
 ## What's new in v2.29.0
 

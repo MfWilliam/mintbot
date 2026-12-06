@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.32.0 - a personal FCFS minting bot.
+MintBot v2.33.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2261,7 +2261,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.32.0"
+MINTBOT_USER_AGENT = "MintBot/2.33.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -6973,7 +6973,7 @@ async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # the six chains in OPENSEA_LISTING_CHAINS (== CHAINS) are polled;
 # any other chain is impossible here since nothing outside those six
 # can be watched in the first place.
-_copy_stats = {"watchlist": {}, "copied": [], "skips": []}
+_copy_stats = {"watchlist": {}, "copied": [], "skips": [], "log_chains": {}}
 _COPY_LOCK = threading.Lock()
 COPY_STATS_FILE = os.path.join(_JOBS_DIR, "copy.json")
 # Deliberately NOT an env-configurable path (same reasoning as
@@ -6985,10 +6985,21 @@ COPY_POLL_INTERVAL_SECS = 180  # ~3 minutes per watched wallet, per spec
 COPY_POLL_STAGGER_SECS = 15    # spread wallets out within one cycle
 COPY_429_BACKOFF_SECS = 120    # back off on a 429 instead of retrying tight
 COPY_BREAK_THRESHOLD = 3       # consecutive full failures before the one "watch broke" message
+# (v2.33.0) Chain-log poller: the new PRIMARY detector (eth_getLogs
+# for mint Transfers to a watched wallet), ~5s per chain instead of
+# OpenSea's ~3 minutes. The OpenSea poller above is UNCHANGED and
+# stays running as a fallback (it also catches non-standard mint
+# events the log scan cannot see, e.g. a contract that never emits
+# a plain Transfer from the zero address).
+COPY_LOG_POLL_SECS = 5          # per-chain log poll cadence (tunable)
+COPY_LOG_BACKOFF_MAX_SECS = 60  # exponential backoff cap on an RPC error/429
+COPY_LOG_MAX_RANGE_BLOCKS = 2000  # clamp: never scan more than this many
+                                  # blocks in one eth_getLogs call (first
+                                  # run after upgrade, or a long gap)
 
 
 def _copy_default():
-    return {"watchlist": {}, "copied": [], "skips": []}
+    return {"watchlist": {}, "copied": [], "skips": [], "log_chains": {}}
 
 
 def load_copy_stats():
@@ -7000,7 +7011,7 @@ def load_copy_stats():
         try:
             with open(COPY_STATS_FILE) as f:
                 loaded = json.load(f)
-            for k in ("watchlist", "copied", "skips"):
+            for k in ("watchlist", "copied", "skips", "log_chains"):
                 loaded.setdefault(k, _copy_default()[k])
             _copy_stats = loaded
             return
@@ -7011,7 +7022,7 @@ def load_copy_stats():
     if remote is not None:
         _sha, data = remote
         if isinstance(data, dict):
-            for k in ("watchlist", "copied", "skips"):
+            for k in ("watchlist", "copied", "skips", "log_chains"):
                 data.setdefault(k, _copy_default()[k])
             _copy_stats = data
             try:
@@ -7236,9 +7247,12 @@ def _copylist_text():
         lines.append("No wallets watched yet. /copy <wallet address> to start "
                      "(add 'paid <max ETH>' to also copy paid mints up to a cap).")
         lines.append("")
-        lines.append("Honest limit: a copy only finds out AFTER the watched "
-                     "wallet minted, so a drop that sells out in seconds will "
-                     "usually be gone before the copy fires. Copy minting is "
+        lines.append("Detection is seconds now, not minutes (v2.33.0): every "
+                     "chain is polled directly for mint transfers every ~5s, "
+                     "with the OpenSea API poll (~3 min) kept as a fallback. "
+                     "Honest limit: a copy only finds out AFTER the watched "
+                     "wallet minted, so a drop that sells out in seconds can "
+                     "still be gone before the copy fires. Copy minting is "
                      "for mints with supply left, allowlist stages and slower "
                      "drops, not a speed tool.")
     else:
@@ -7264,6 +7278,18 @@ def _copylist_text():
             lines.append(f"- job #{c.get('job_id')} · {_chain_name(c.get('chain'))} · "
                          f"{_short_addr(c.get('contract'))}#{c.get('token_id')} "
                          f"(from {_short_addr(c.get('watched_wallet'))})")
+    log_fallback_chains = [c for c in CHAINS if _copy_log_fallback_active(c)]
+    if log_fallback_chains:
+        lines.append("")
+        lines.append("Chain log polling degraded, using the fallback:")
+        for c in log_fallback_chains:
+            if c in OPENSEA_LISTING_CHAINS:
+                lines.append(f"- {_chain_name(c)}: OpenSea poll (~3 min) only "
+                             f"until chain log polling recovers")
+            else:
+                lines.append(f"- {_chain_name(c)}: chain log polling degraded, "
+                             f"NO OpenSea fallback for this chain -- copies "
+                             f"here are paused until it recovers")
     skips = list(reversed(_copy_stats.get("skips") or []))[:10]
     if skips:
         lines.append("")
@@ -7641,6 +7667,386 @@ async def _copy_poll_loop(app):
             print(f"[copy] poll loop error: {_redact_urls_in_text(str(e))[:150]}", flush=True)
             await asyncio.sleep(COPY_POLL_INTERVAL_SECS)
 
+
+# ---------------------------------------------------------------- copy minting: chain-log detection (v2.33.0)
+# Primary detector as of this release: poll each chain directly via
+# eth_getLogs for mint Transfers to a watched wallet, instead of
+# relying solely on the ~180s OpenSea poll above (which STAYS,
+# unchanged, as the fallback -- see _copy_log_fallback_active below
+# and /copylist). Feeds the EXISTING decision tree
+# (_copy_consider_candidate, completely unchanged) the same
+# {chain, contract, token_id} shape the OpenSea poller already
+# builds -- this section only changes HOW a mint is found, never
+# what happens after one is found, and never touches the fire path,
+# pre-signing, approvals, fund movement, listings, or the
+# double-mint guard except by calling arm_job the normal way
+# _copy_consider_candidate already does.
+#
+# Topic0 hashes verified against authoritative references during
+# this build (Dec 2026), never guessed:
+# - Transfer(address,address,uint256) -- EIP-20's and EIP-721's
+#   shared Transfer signature. Confirmed via Avalanche's own
+#   developer docs (build.avax.network/.../erc20transfer, which
+#   states the keccak256 result directly) and cross-checked against
+#   quiknode-labs/quickalerts-examples' own "any-nft-is-minted"
+#   reference doc and multiple independent Stack Overflow/Stack
+#   Exchange answers -- all agree on the same value. ERC721's
+#   Transfer(address indexed from, address indexed to, uint256
+#   indexed tokenId) has THREE indexed params, so its log has 4
+#   topics (signature + from + to + tokenId); ERC20's Transfer
+#   (address indexed from, address indexed to, uint256 value) has
+#   only TWO indexed params (value lives in data, unindexed), so its
+#   log has 3 topics. This is exactly how the parser below tells
+#   an ERC721 mint apart from an ERC20 transfer that happens to
+#   share the same topic0 -- by topic COUNT, never by chain or
+#   contract guesswork.
+# - TransferSingle(address,address,address,uint256,uint256) and
+#   TransferBatch(address,address,address,uint256[],uint256[]) --
+#   ERC-1155's (EIP-1155) events. Both hashes confirmed via
+#   quiknode-labs/quickalerts-examples' own reference doc (which
+#   lists both topic0 hashes directly for exactly this "any NFT is
+#   minted" use case), cross-checked against independent dune.com
+#   query comments and GitHub gists -- all agree on the same
+#   values. Both have THREE indexed params (operator, from, to), so
+#   topics = [signature, operator, from, to]; id/value (TransferSingle)
+#   or the two dynamic arrays ids/values (TransferBatch) live in
+#   data, unindexed, using the standard Solidity ABI head/tail
+#   layout for TransferBatch's two dynamic arrays.
+TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+TRANSFER_SINGLE_TOPIC0 = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
+TRANSFER_BATCH_TOPIC0 = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+ZERO_ADDRESS_TOPIC = "0x" + "0" * 64
+
+
+def _addr_to_topic(addr):
+    """A checksum address as a 32-byte, zero-left-padded log topic
+    (lowercase hex, 0x-prefixed) -- the shape eth_getLogs' own
+    topics filter and every indexed address argument use."""
+    return "0x" + "0" * 24 + Web3.to_checksum_address(addr).lower()[2:]
+
+
+def _normalize_log(log):
+    """web3 returns topics/data/address/transactionHash as
+    HexBytes/AttributeDict -- normalize everything the parse
+    functions below read to plain lowercase hex strings (via
+    Web3.to_hex, which handles HexBytes/bytes/str alike), so those
+    parse functions -- and their tests -- only ever see plain
+    str/dict, never a web3-specific type. Never raises on a
+    well-formed log; a malformed one is the caller's problem (the
+    parse functions below are defensive on their own)."""
+    d = dict(log)
+    return {
+        "address": Web3.to_checksum_address(d.get("address")),
+        "topics": [Web3.to_hex(t) for t in (d.get("topics") or [])],
+        "data": Web3.to_hex(d["data"]) if d.get("data") not in (None, "") else "0x",
+        "transactionHash": (Web3.to_hex(d["transactionHash"])
+                            if d.get("transactionHash") is not None else None),
+    }
+
+
+def _parse_erc721_mint_log(log, watched_lower):
+    """One normalized eth_getLogs entry -> a mint dict ({contract,
+    token_id, to, tx}), or None when it is not an ERC721 MINT
+    Transfer to one of the watched wallets. ERC721's Transfer has 3
+    indexed params (from, to, tokenId) -> topics length 4 -- an
+    ERC20 Transfer (2 indexed params, value in data) has topics
+    length 3 and is rejected here on that count alone, never
+    assumed safe by topic0 matching alone. A mint is from the zero
+    address; `to` must be one of the CURRENTLY watched wallets
+    (watched_lower: a set/list of lowercase addresses). Never
+    raises -- any parse problem is just not a match."""
+    try:
+        topics = log.get("topics") or []
+        if len(topics) != 4:
+            return None
+        if str(topics[0]).lower() != TRANSFER_TOPIC0:
+            return None
+        if str(topics[1]).lower() != ZERO_ADDRESS_TOPIC:
+            return None
+        to_addr = "0x" + str(topics[2]).lower()[-40:]
+        if to_addr not in watched_lower:
+            return None
+        token_id = int(str(topics[3]), 16)
+        contract = Web3.to_checksum_address(log.get("address"))
+        return {"contract": contract, "token_id": str(token_id),
+                "to": to_addr, "tx": log.get("transactionHash")}
+    except Exception:
+        return None
+
+
+def _parse_erc1155_single_mint_log(log, watched_lower):
+    """TransferSingle(address indexed operator, address indexed
+    from, address indexed to, uint256 id, uint256 value) -> topics
+    = [sig, operator, from, to], length 4; id/value are two 32-byte
+    words in data (id first). A mint is from == zero address, to
+    one of the watched wallets. Never raises."""
+    try:
+        topics = log.get("topics") or []
+        if len(topics) != 4:
+            return None
+        if str(topics[0]).lower() != TRANSFER_SINGLE_TOPIC0:
+            return None
+        if str(topics[2]).lower() != ZERO_ADDRESS_TOPIC:
+            return None
+        to_addr = "0x" + str(topics[3]).lower()[-40:]
+        if to_addr not in watched_lower:
+            return None
+        data = str(log.get("data") or "0x")
+        hexdata = data[2:] if data.startswith("0x") else data
+        if len(hexdata) < 64:
+            return None
+        token_id = int(hexdata[0:64], 16)
+        contract = Web3.to_checksum_address(log.get("address"))
+        return {"contract": contract, "token_id": str(token_id),
+                "to": to_addr, "tx": log.get("transactionHash")}
+    except Exception:
+        return None
+
+
+def _parse_erc1155_batch_mint_logs(log, watched_lower):
+    """TransferBatch(address indexed operator, address indexed
+    from, address indexed to, uint256[] ids, uint256[] values) --
+    same topics shape as TransferSingle (operator/from/to indexed);
+    ids/values are two dynamic arrays in data, standard Solidity ABI
+    head/tail layout (offset to ids, offset to values, then each
+    array's own length word and elements). An allowlist claim often
+    mints several ids in one TransferBatch -- this returns a LIST,
+    one dict per id, since the rest of the pipeline
+    (_copy_consider_candidate) works one token at a time, same as a
+    single ERC721 Transfer or a TransferSingle. Never raises; a
+    parse problem returns []."""
+    try:
+        topics = log.get("topics") or []
+        if len(topics) != 4:
+            return []
+        if str(topics[0]).lower() != TRANSFER_BATCH_TOPIC0:
+            return []
+        if str(topics[2]).lower() != ZERO_ADDRESS_TOPIC:
+            return []
+        to_addr = "0x" + str(topics[3]).lower()[-40:]
+        if to_addr not in watched_lower:
+            return []
+        data = str(log.get("data") or "0x")
+        hexdata = data[2:] if data.startswith("0x") else data
+        if len(hexdata) < 128:
+            return []
+        ids_offset = int(hexdata[0:64], 16) * 2  # bytes -> hex chars
+        ids_len = int(hexdata[ids_offset:ids_offset + 64], 16)
+        contract = Web3.to_checksum_address(log.get("address"))
+        tx = log.get("transactionHash")
+        out = []
+        for i in range(ids_len):
+            start = ids_offset + 64 + i * 64
+            token_id = int(hexdata[start:start + 64], 16)
+            out.append({"contract": contract, "token_id": str(token_id),
+                       "to": to_addr, "tx": tx})
+        return out
+    except Exception:
+        return []
+
+
+def _copy_log_last_block(chain_key):
+    """Persisted last-checked block for one chain, or None when
+    never polled yet (first run after upgrade, or a chain just
+    added). Never raises."""
+    try:
+        with _COPY_LOCK:
+            return (_copy_stats.get("log_chains") or {}).get(chain_key, {}).get("last_block")
+    except Exception:
+        return None
+
+
+def _copy_log_set_last_block(chain_key, block_num):
+    """Persist the last-checked block for one chain, local file +
+    durable store, same discipline as every other copy-stats write
+    in this file. Never raises."""
+    try:
+        with _COPY_LOCK:
+            lc = _copy_stats.setdefault("log_chains", {})
+            lc[chain_key] = {"last_block": int(block_num)}
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copylog] could not persist last-checked block for "
+              f"{chain_key}: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+_COPY_LOG_FAIL_STATE = {}  # chain_key -> {"fail_count": int}
+
+
+def _copy_log_backoff_secs(fail_count):
+    """Exponential backoff on a chain's log poll, capped at
+    COPY_LOG_BACKOFF_MAX_SECS -- same shape as every other backoff
+    in this file (never a tight retry loop)."""
+    if fail_count <= 0:
+        return 0
+    return min(COPY_LOG_BACKOFF_MAX_SECS,
+               COPY_LOG_POLL_SECS * (2 ** (fail_count - 1)))
+
+
+def _copy_log_fallback_active(chain_key):
+    """True while this chain's log poll is backed off after an RPC
+    error or a 429 -- /copylist's cue that the existing OpenSea
+    poller (where it covers this chain) is this chain's only
+    detector right now."""
+    st = _COPY_LOG_FAIL_STATE.get(chain_key)
+    return bool(st and st.get("fail_count", 0) > 0)
+
+
+def _copy_log_scan_chain_sync(chain_key, watched_lower, from_block, to_block):
+    """Sync, meant to run in a thread: one eth_getLogs sweep on one
+    chain for ERC721 Transfer and ERC1155 TransferSingle/
+    TransferBatch mint events (from the zero address) to any
+    CURRENTLY watched wallet, over [from_block, to_block]. No
+    `address` filter -- any contract can mint, so every log
+    matching the topic/zero-address shape is considered, same as
+    any other "watch an address for incoming mints" query.
+
+    Returns (candidates, err): candidates is a flat list of
+    {contract, token_id, to, tx} dicts (same shape
+    _copy_log_poll_chain_once below adds "chain" to before handing
+    each one to _copy_consider_candidate); err is None on success
+    (even with zero candidates), "429" specifically on a rate limit
+    (so the caller backs off without ever retrying tight), or a
+    short message for any other RPC problem (both trigger the same
+    per-chain backoff + OpenSea-fallback-for-this-chain behaviour
+    upstream). Never raises."""
+    try:
+        w3 = get_w3(chain_key)
+    except Exception as e:
+        return [], f"chain unreachable: {_redact_urls_in_text(str(e))[:100]}"
+    to_topics = [_addr_to_topic(a) for a in watched_lower]
+    candidates = []
+    try:
+        raw721 = w3.eth.get_logs({
+            "fromBlock": from_block, "toBlock": to_block,
+            "topics": [TRANSFER_TOPIC0, ZERO_ADDRESS_TOPIC, to_topics]})
+        for log in raw721:
+            parsed = _parse_erc721_mint_log(_normalize_log(log), watched_lower)
+            if parsed:
+                candidates.append(parsed)
+        raw_single = w3.eth.get_logs({
+            "fromBlock": from_block, "toBlock": to_block,
+            "topics": [TRANSFER_SINGLE_TOPIC0, None, ZERO_ADDRESS_TOPIC, to_topics]})
+        for log in raw_single:
+            parsed = _parse_erc1155_single_mint_log(_normalize_log(log), watched_lower)
+            if parsed:
+                candidates.append(parsed)
+        raw_batch = w3.eth.get_logs({
+            "fromBlock": from_block, "toBlock": to_block,
+            "topics": [TRANSFER_BATCH_TOPIC0, None, ZERO_ADDRESS_TOPIC, to_topics]})
+        for log in raw_batch:
+            candidates.extend(
+                _parse_erc1155_batch_mint_logs(_normalize_log(log), watched_lower))
+    except Exception as e:
+        msg = str(e)
+        if "429" in msg or "too many requests" in msg.lower():
+            return [], "429"
+        return [], f"getLogs failed: {_redact_urls_in_text(msg)[:150]}"
+    return candidates, None
+
+
+async def _copy_log_poll_chain_once(app, chain_key):
+    """One polling attempt for one chain: resolves the block range
+    since the last check (persisted in copy.json, so a restart
+    neither rescans from genesis nor skips blocks), scans it, and
+    runs every candidate through the EXISTING decision tree
+    (_copy_consider_candidate, unchanged). The watchlist is re-read
+    fresh at the top, so an empty watchlist costs nothing (no RPC
+    call at all) and a wallet added/removed mid-flight is honoured
+    at once -- same as the OpenSea poller's own per-cycle re-read.
+
+    Returns None on success (including "nothing new since the last
+    poll"), or a short error string on an RPC problem -- the caller
+    (the forever-loop below) uses that to back this chain off and
+    rely on the OpenSea fallback meanwhile; this function itself
+    never sleeps and never retries. Never touches the fire path or
+    a fire-path lock, only ever reaches it through
+    _copy_consider_candidate -> arm_job, the same door every typed
+    job and the OpenSea poller already use."""
+    with _COPY_LOCK:
+        watched_lower = list(_copy_stats["watchlist"].keys())
+    if not watched_lower:
+        return None
+    try:
+        w3 = await asyncio.to_thread(get_w3, chain_key)
+        latest = await asyncio.to_thread(lambda: w3.eth.block_number)
+    except Exception as e:
+        return f"chain unreachable: {_redact_urls_in_text(str(e))[:100]}"
+    last = _copy_log_last_block(chain_key)
+    if last is None:
+        from_block = max(0, latest - COPY_LOG_MAX_RANGE_BLOCKS)
+    else:
+        from_block = last + 1
+        if latest - from_block > COPY_LOG_MAX_RANGE_BLOCKS:
+            from_block = latest - COPY_LOG_MAX_RANGE_BLOCKS
+    if from_block > latest:
+        return None
+    candidates, err = await asyncio.to_thread(
+        _copy_log_scan_chain_sync, chain_key, watched_lower, from_block, latest)
+    if err is not None:
+        return err
+    _copy_log_set_last_block(chain_key, latest)
+    with _COPY_LOCK:
+        wl = dict(_copy_stats["watchlist"])
+    for cand in candidates:
+        entry = wl.get((cand.get("to") or "").lower())
+        if entry is None:
+            continue  # the wallet was un-watched between the scan and now
+        cand2 = {"chain": chain_key, "contract": cand["contract"],
+                 "token_id": cand["token_id"]}
+        try:
+            await _copy_consider_candidate(app, entry, cand2)
+        except Exception as e:
+            print(f"[copylog] candidate handling failed: "
+                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+    return None
+
+
+async def _copy_log_poll_chain_loop(app, chain_key, stagger_secs):
+    """One lightweight task per chain (13 total, started in
+    _rearm): polls _copy_log_poll_chain_once every
+    COPY_LOG_POLL_SECS, staggered at startup (stagger_secs) so all
+    13 chains are not hit in the same instant. On an RPC error or a
+    429, backs this chain off exponentially (capped at
+    COPY_LOG_BACKOFF_MAX_SECS) instead of retrying tight -- the
+    existing OpenSea poller (where OPENSEA_LISTING_CHAINS covers
+    this chain) is this chain's only detector meanwhile; where it
+    does not (most of the 13 chains added in v2.32.0), this chain's
+    copy detection is simply paused until the log poll recovers,
+    logged locally, never a Telegram message (no-spam rule: a
+    routine backoff is not a skip and not a fire, so it never
+    chats). Off the event loop for the real work
+    (asyncio.to_thread inside _copy_log_poll_chain_once /
+    _copy_log_scan_chain_sync); takes no fire-path lock, only ever
+    reaches the fire path through arm_job, same door every typed
+    job and the OpenSea poller use."""
+    await asyncio.sleep(stagger_secs)
+    while True:
+        try:
+            st = _COPY_LOG_FAIL_STATE.setdefault(chain_key, {"fail_count": 0})
+            err = await _copy_log_poll_chain_once(app, chain_key)
+            if err is not None:
+                st["fail_count"] += 1
+                backoff = _copy_log_backoff_secs(st["fail_count"])
+                print(f"[copylog] {chain_key} poll failed ({err}); backing "
+                      f"off {backoff:.0f}s" +
+                      (" -- OpenSea fallback covers this chain meanwhile"
+                       if chain_key in OPENSEA_LISTING_CHAINS else
+                       " -- no OpenSea fallback for this chain, copy "
+                       "detection paused until it recovers"), flush=True)
+                await asyncio.sleep(backoff)
+                continue
+            if st["fail_count"]:
+                st["fail_count"] = 0
+            await asyncio.sleep(COPY_LOG_POLL_SECS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[copylog] {chain_key} poll loop error: "
+                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+            await asyncio.sleep(COPY_LOG_POLL_SECS)
 
 
 def find_duplicate_jobs(chain, contract, exclude_id=None):
@@ -18780,10 +19186,13 @@ def _scr_copy(notice=""):
     if not wl:
         lines.append("Not watching any wallet yet.")
         lines.append("")
-        lines.append("Honest limit: a copy only finds out AFTER the watched "
-                     "wallet minted, so a fast sellout will usually be gone "
-                     "before the copy fires. Best for mints with supply "
-                     "left, allowlist stages and slower drops.")
+        lines.append("Detection is seconds now (v2.33.0), not minutes -- "
+                     "every chain is polled directly every ~5s, OpenSea's "
+                     "poll (~3 min) is kept as a fallback. Honest limit: a "
+                     "copy only finds out AFTER the watched wallet minted, "
+                     "so a fast sellout can still be gone before the copy "
+                     "fires. Best for mints with supply left, allowlist "
+                     "stages and slower drops.")
     else:
         lines.append(f"Watching {len(wl)}/{COPY_WATCHLIST_MAX}:")
         for low, entry in wl.items():
@@ -19561,6 +19970,21 @@ def _build_app():
         _ct = asyncio.create_task(_copy_poll_loop(app))
         _BACKGROUND_TASKS.add(_ct)
         _ct.add_done_callback(_BACKGROUND_TASKS.discard)
+        # (v2.33.0) Chain-log copy-mint pollers: one lightweight task
+        # per chain (13 total), the new PRIMARY detector -- the
+        # OpenSea task above is unchanged and stays as the fallback.
+        # Staggered across COPY_LOG_POLL_SECS so all 13 chains are
+        # not hit in the same instant; each sleeps on its own
+        # whenever the watchlist is empty (see
+        # _copy_log_poll_chain_loop) -- never touches the fire path,
+        # no shared lock with it.
+        _n_log_chains = len(CHAINS) or 1
+        for _lci, _lck in enumerate(CHAINS):
+            _lc_stagger = (COPY_LOG_POLL_SECS / _n_log_chains) * _lci
+            _lct = asyncio.create_task(
+                _copy_log_poll_chain_loop(app, _lck, _lc_stagger))
+            _BACKGROUND_TASKS.add(_lct)
+            _lct.add_done_callback(_BACKGROUND_TASKS.discard)
         # (v2.17.16) Tell the owner about any state file that could
         # not be read at startup, instead of starting silently empty.
         for _p, _keep in list(_UNREADABLE_STATE_FILES.items()):

@@ -380,14 +380,14 @@ check("no /pnl function calls anything on the fire path, "
 # ---------------------------------------------------------------
 # Part 9: version bump
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.32.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.32.0"' in SRC)
+check("User-Agent is MintBot/2.33.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.33.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.30.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.30.0",
       ns_v["_version"]() == "2.30.0")
-check("the header names v2.32.0",
-      "MintBot v2.32.0" in SRC)
+check("the header names v2.33.0",
+      "MintBot v2.33.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:
