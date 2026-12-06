@@ -155,11 +155,16 @@ ns = {"asyncio": asyncio, "datetime": FakeDT, "timedelta": timedelta,
       # getting a working fallback RPC.
       "_refresh_rpc": lambda ck: FakeW3(),
       "_realign_seadrop_wait": fake_realign,
-      "FEED_URLS": {"base": "wss://feed.example"}}
+      "FEED_URLS": {"base": "wss://feed.example"},
+      # (v2.29.0) _wait_for_open now checks other wallets via the
+      # concurrent _other_wallets_any_open helper: lift the real
+      # one so this file tests the real call path. Single-wallet
+      # scenarios below hit its empty-list fast path (no sims).
+      "EARLY_FIRE_OTHER_TIMEOUT_SECS": 0.4}
 for name in ("WAIT_OPEN_POLL_SECS", "NEAR_OPEN_WINDOW_SECS", "NEAR_OPEN_POLL_SECS",
              "VERY_NEAR_OPEN_WINDOW_SECS", "VERY_NEAR_OPEN_POLL_SECS"):
     exec(seg_assign(name), ns)
-lift(ns, "_poll_interval_secs", "_wait_for_open")
+lift(ns, "_poll_interval_secs", "_other_wallets_any_open", "_wait_for_open")
 
 
 def reset_clock():

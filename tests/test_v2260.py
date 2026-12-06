@@ -208,6 +208,10 @@ def make_wait_ns(sim_results):
         "asyncio": asyncio,
         "CHAINS": {}, "FEED_URLS": {},
         "VERY_NEAR_OPEN_WINDOW_SECS": 5,
+        # (v2.29.0) _wait_for_open now checks other wallets via the
+        # concurrent _other_wallets_any_open helper: lift the real
+        # one so this file tests the real call path.
+        "EARLY_FIRE_OTHER_TIMEOUT_SECS": 0.4,
     }
 
     def fake_mint_sim_ok(w3, addr, pw, job):
@@ -230,6 +234,7 @@ def make_wait_ns(sim_results):
     ns["_poll_interval_secs"] = fake_poll_interval_secs
     ns["_refresh_rpc"] = lambda chain_key: None
     ns["_realign_seadrop_wait"] = lambda *a, **k: None
+    lift(ns, "_other_wallets_any_open")
     return ns
 
 

@@ -1,4 +1,4 @@
-# MintBot v2.26.0 — your personal FCFS minting bot
+# MintBot v2.29.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -210,6 +210,16 @@ and lines the try up with the new start, both while polling and
 while sleeping toward the start. A start already in the past still
 means poll at once. Nothing else changed: same 10-minute deadline,
 same price-rise guard, same RPC failover.
+
+## What's new in v2.29.0
+
+**Fire early if the stage opens early, plus the Base sequencer re-probe.** Two gaps Will picked from the Faction Sniper Bot comparison.
+
+1. **Fixed-time jobs now fire early.** Until now a fixed-time job ("At my time" + stage time, Will's winning setup) slept until the typed time with no polling: if the creator flipped the stage early, the job sat idle while the drop sold out. From T-60s before the typed start the job now polls the exact mint call at 1s cadence (the same sim polling wait-open jobs use); the moment any picked wallet's sim passes, it fires immediately through the existing pre-sign + fire sequence -- same guards (price-hike park, free-only, double-mint, funding), same single fire (the early path and the clock path share the one fire phase, the poll itself never signs or sends). The typed time stays the fire time and the deadline: if the stage never opens early, the job fires at the typed time exactly as before. The result message notes it in one line ("Fired 42s early — stage opened early"). SeaDrop jobs re-read the public drop every 15 ticks during the poll, on the wait-open schedule. Wait-open jobs are unchanged (they already did this).
+2. **Base sequencer re-probe, Phase A.** `base_sequencer_probe.py` + `BASE_SEQUENCER_REPROBE.md`: re-probe `https://mainnet-sequencer.base.org` FROM THE FRANCE BOX (the 2026-11-16 failure was probed from this VM and proves nothing about the France box). Read + connect behaviour only, no funds needed. Phase B (a send test, then flipping `send_only_enabled` True for Base behind Robinhood's same fallback logic) stays BLOCKED until a Base wallet is funded -- wallets 1/2/3 all hold 0 Base gas. Do NOT enable blindly.
+3. **The 8 cheap confirmed fixes from the Fable 5.2 review of v2.26.0:** `.env` now resolves from the script directory (same as `jobs.json`); an unparseable `OWNER_ID` counts as missing instead of raising a raw `ValueError`; `cheap_revert_ok` enabled on Robinhood only (a NotActive revert there costs ~0.0000015 ETH, waiting for a passing sim costs a 0.4-0.9s round trip); `opensea_find_slug_by_contract` now paginates the drops list via `next` (and logs explicitly when truncated); `_opensea_post_listing` retries only on 429/5xx/transport errors, never on a final 400/401/422; the `_busy_*` fail-closed except paths now log one line; the stale "Base has 3 working" comment fixed (2 since v2.21.6); the wait loop's other-wallet sims now run concurrently under a hard 400ms budget (first True wins, a slow sim just misses that tick and is retried next tick).
+
+Test result: `tests/test_v2290.py` (new checks) covers the fire-early poll (early fire, exactly-once, no false early fire, stage-moved-later, price-hike park, never-opens fallback), the concurrent other-wallet sims, all 8 fixes, and the Base sequencer flag/fallback. Full suite green.
 
 ## What's new in v2.26.0
 

@@ -5,7 +5,7 @@
 #   chain_id : the number the chain uses (MetaMask shows it too)
 #   rpcs     : public RPC URLs for the chain, in order. The bot tries
 #              : each one until one answers (v2.10 fallbacks). Verified
-#              : live 2026-11-14: Base has 3 working, Arbitrum and
+#              : live 2026-11-14: Base has 2 working, Arbitrum and
 #              : HyperEVM 2 each. Robinhood has 2 since v2.16.7: the
 #              : official endpoint plus PublicNode (verified live
 #              : 2026-11-16, chain ID 4663, ~0.4-0.9s per call, same
@@ -52,8 +52,11 @@
 #              : a burned retry budget. Missing key (or False) means
 #              : the old behaviour: always wait for a passing sim
 #              : before firing, same as every release through
-#              : v2.21.3. Deliberately False (unset) for every chain
-#              : below -- whether a chain's gas is cheap enough to
+#              : v2.21.3. (v2.29.0) Enabled on Robinhood ONLY: a
+#              : NotActive revert there costs ~0.0000015 ETH, while
+#              : waiting for a passing sim costs a 0.4-0.9s round
+#              : trip right at the open. Every other chain stays
+#              : unset -- whether a chain's gas is cheap enough to
 #              : accept that tradeoff is Will's call, not a judgment
 #              : this bot makes on its own; see the v2.21.4 Ai-Ai
 #              : post for the open question.
@@ -88,6 +91,14 @@ CHAINS = {
             "https://sequencer.mainnet.chain.robinhood.com",
         ],
         "send_only_enabled": True,
+        # (v2.29.0) cheap_revert_ok: the wait-for-open loop's very
+        # first attempt at the known start fires on the clock
+        # without waiting for a passing sim (see the header
+        # comment). A NotActive revert on Robinhood costs
+        # ~0.0000015 ETH; waiting for the sim costs a 0.4-0.9s
+        # round trip at the open. Robinhood is the ONLY chain
+        # with this set.
+        "cheap_revert_ok": True,
         "symbol": "ETH",
         "explorer": "https://robinhoodchain.blockscout.com",
         # (v2.21.6) Was missing, so this fell back to the 1.0s
@@ -118,6 +129,13 @@ CHAINS = {
         # connection without a response when probed from this VM
         # on 2026-11-16, and wallet 1 holds 0 gas on Base, so no
         # send test is possible until a Base wallet is funded.
+        # (v2.29.0) Phase A re-probe: run base_sequencer_probe.py
+        # FROM THE FRANCE BOX (plugged.host), not from this VM --
+        # the 2026-11-16 failure was a probe from this VM and
+        # proves nothing about the France box. See
+        # BASE_SEQUENCER_REPROBE.md for the procedure. Phase B
+        # (send test, then flip this flag True) stays BLOCKED
+        # until a Base wallet is funded. Do NOT enable blindly.
         "send_only_rpcs": [
             "https://mainnet-sequencer.base.org",
         ],

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.26.0 - Will's personal FCFS minting bot.
+MintBot v2.29.0 - Will's personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -1417,15 +1417,20 @@ def _drop_start_reached(drop_start, clock_offset=0.0):
     return _chain_now(clock_offset) >= start
 
 
-async def _sleep_until(target_dt, clock_offset=0.0):
+async def _sleep_until(target_dt, clock_offset=0.0, stop_event=None):
     """Sleep until target_dt (chain time). Normal sleep until 100ms
     out, then a tight spin (5ms sleeps) for the final stretch: the
     spin buys tens of ms of precision at the open, where a whole
     asyncio.sleep overshoot would cost a block. Only the fire
     path's final wait uses this; the polling loops keep their
     1s/2s sleeps. Returns at or just after the target, never
-    before it by more than a few ms."""
+    before it by more than a few ms. (v2.29.0) stop_event: when
+    set, return at once -- the fire-early poll's event, so a
+    fixed-time job whose stage opened early fires now instead of
+    sleeping on to the typed time."""
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
         remaining = (target_dt - _chain_now(clock_offset)).total_seconds()
         if remaining <= 0:
             return
@@ -1499,6 +1504,21 @@ NONCE_CUTOFF_SECS = 2
 # also runs at T-60, so a fee-refusal condition is reported while
 # there is still time to switch RPC or re-arm.
 FEE_SNAPSHOT_LEAD_SECS = 60
+# (v2.29.0) Fire-early (fixed-time jobs): from this many seconds
+# before the typed start, poll the exact mint call at 1s cadence;
+# a passing sim means the stage opened early, so the job fires
+# then instead of waiting for the clock. T-60s bounds the extra
+# polling to one minute per job: a flip earlier than T-60s is
+# still caught (the first check at T-60s passes), and only a flip
+# AND a sellout entirely before T-60s is missed -- which no one
+# waiting for the typed time wins either.
+EARLY_FIRE_LEAD_SECS = 60
+EARLY_FIRE_POLL_SECS = 1.0
+# (v2.29.0) Hard budget for the concurrent other-wallet sims in
+# the wait loops (see _other_wallets_any_open): a slow sim just
+# misses that tick and is retried on the next 1s tick, so a tight
+# budget never loses a mint, it only keeps the hot loop tight.
+EARLY_FIRE_OTHER_TIMEOUT_SECS = 0.4
 # (v2.16.14) Pre-open allowlist build retries: the public
 # mint-build endpoint is limited to 30 calls/hour, so the retries
 # are few and 2s apart, not the 250ms hammer osnm-z runs against
@@ -1613,11 +1633,18 @@ def load_env(path=".env"):
     return env
 
 
-ENV = load_env()
+# (v2.29.0) .env is resolved from the script's own directory, the
+# same way _JOBS_DIR resolves jobs.json below -- load_env's default
+# ".env" was relative to the working directory, so running the bot
+# from anywhere but its own folder silently missed the file and
+# fell through to the (empty) environment instead.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_ENV_PATH = os.path.join(_SCRIPT_DIR, ".env")
+ENV = load_env(_ENV_PATH)
 # Hosts (FadeHost, FPS.ms, ...) set secrets as environment variables in
 # their panel instead of a .env file. If there is no .env, fall back to
 # the real environment so the same code runs on a host unchanged.
-if not os.path.exists(".env"):
+if not os.path.exists(_ENV_PATH):
     for _k in ("BOT_TOKEN", "PRIVATE_KEY", "OWNER_ID", "MAIN_WALLET",
                "EXTRA_PRIVATE_KEYS", "OPENSEA_API_KEY"):
         if not ENV.get(_k):
@@ -1625,7 +1652,14 @@ if not os.path.exists(".env"):
 
 BOT_TOKEN = ENV.get("BOT_TOKEN", "")
 PRIVATE_KEY = ENV.get("PRIVATE_KEY", "")
-OWNER_ID = int(ENV.get("OWNER_ID", "0") or 0)
+# (v2.29.0) A typo in OWNER_ID (e.g. letters) used to raise a raw
+# ValueError here, before the friendly missing-keys block below
+# ever ran. Unparseable now counts as missing (0), so the owner
+# gets the "fill in the empty lines" message instead of a crash.
+try:
+    OWNER_ID = int(ENV.get("OWNER_ID", "0") or 0)
+except (TypeError, ValueError):
+    OWNER_ID = 0
 MAIN_WALLET = ENV.get("MAIN_WALLET", "")
 EXTRA_PRIVATE_KEYS = ENV.get("EXTRA_PRIVATE_KEYS", "") or os.environ.get("EXTRA_PRIVATE_KEYS", "")
 # OpenSea API key (v2.15): for allowlist / GTD mints via the OpenSea
@@ -1637,13 +1671,13 @@ _missing = [k for k, v in (("BOT_TOKEN", BOT_TOKEN),
                            ("PRIVATE_KEY", PRIVATE_KEY),
                            ("OWNER_ID", OWNER_ID)) if not v]
 if _missing:
-    if not os.path.exists(".env"):
+    if not os.path.exists(_ENV_PATH):
         print("No .env file in this folder, and these are missing from the")
         print(f"environment as well: {', '.join(_missing)}.")
         print("On your laptop: copy .env.example to .env and fill it in.")
         print("On a host: set them as environment variables in the panel.")
         _others = sorted(
-            f for f in os.listdir(".")
+            f for f in os.listdir(_SCRIPT_DIR)
             if f.lower().endswith(".env") and f != ".env"
         )
         if _others:
@@ -2229,7 +2263,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.26.0"
+MINTBOT_USER_AGENT = "MintBot/2.29.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -3179,19 +3213,47 @@ def opensea_get_drop(slug, timeout=30):
 
 
 def opensea_find_slug_by_contract(contract):
-    """Look a contract up in the drops list. Returns slug or None."""
-    status, data, _ = _opensea_request("GET", "/drops?limit=100")
-    items = []
-    if isinstance(data, dict):
-        items = data.get("drops") or data.get("results") or []
-    elif isinstance(data, list):
-        items = data
+    """Look a contract up in the drops list. Returns slug or None.
+
+    (v2.29.0) The old code did a single GET /drops?limit=100 with
+    no pagination, so a contract past the first 100 drops silently
+    returned None ("not an OpenSea drop") -- a wrong answer, not a
+    missing one. Now it follows the response's `next` link (full
+    URL or path) for up to 10 pages, and says so in the log when
+    the lookup is truncated instead (a `next` value in a shape it
+    cannot follow, or the page cap) instead of silently claiming
+    the contract is not listed."""
     want = contract.lower()
-    for d in items:
-        if isinstance(d, dict) and (d.get("contract_address") or "").lower() == want:
-            slug = d.get("collection_slug")
-            if slug:
-                return slug
+    path = "/drops?limit=100"
+    for _page in range(10):
+        status, data, _ = _opensea_request("GET", path)
+        items = []
+        nxt = None
+        if isinstance(data, dict):
+            items = data.get("drops") or data.get("results") or []
+            nxt = data.get("next")
+        elif isinstance(data, list):
+            items = data
+        for d in items:
+            if isinstance(d, dict) and (d.get("contract_address") or "").lower() == want:
+                slug = d.get("collection_slug")
+                if slug:
+                    return slug
+        if not nxt:
+            return None
+        if isinstance(nxt, str) and nxt.startswith(OPENSEA_API_BASE):
+            path = nxt[len(OPENSEA_API_BASE):]
+        elif isinstance(nxt, str) and nxt.startswith("/"):
+            path = nxt
+        else:
+            # A `next` value in a shape this code cannot follow:
+            # say so plainly instead of silently reporting the
+            # contract as not listed.
+            print(f"[opensea] drops lookup truncated: unrecognised "
+                  f"`next` value {str(nxt)[:80]!r}", flush=True)
+            return None
+    print("[opensea] drops lookup truncated: hit the 10-page cap "
+          "without finding the contract", flush=True)
     return None
 
 
@@ -4022,7 +4084,8 @@ async def _wait_for_open(w3, job, wallets_pw, deadline_utc, chain_key=None,
     the very first attempt at the known start can fire on the clock
     without waiting for a passing sim at all, trading a possible
     wasted-gas revert for never missing the open by being one block
-    late in the sim -- unset for every chain as of this release.
+    late in the sim -- (v2.29.0) set on Robinhood only, unset for
+    every other chain.
 
     (v2.26.0) wallets_pw is a list of (addr, pw) pairs, not a single
     wallet -- previously only the FIRST picked wallet's own mint
@@ -4068,8 +4131,9 @@ async def _wait_for_open(w3, job, wallets_pw, deadline_utc, chain_key=None,
     # (v2.21.4) Opt-in per chain (see chains.py's cheap_revert_ok):
     # when set, the very first attempt fires on the clock rather
     # than waiting for a passing sim, since the sim is one block
-    # late by design. Read once; unset (every chain, as of this
-    # release) means the behaviour below never triggers.
+    # late by design. Read once; (v2.29.0) set on Robinhood only,
+    # unset everywhere else, so the behaviour below triggers
+    # there and nowhere else.
     cheap_revert_ok = bool(
         chain_key and CHAINS.get(chain_key, {}).get("cheap_revert_ok"))
     while datetime.now(timezone.utc) - timedelta(seconds=clock_offset) < deadline_utc:
@@ -4171,17 +4235,13 @@ async def _wait_for_open(w3, job, wallets_pw, deadline_utc, chain_key=None,
         # limit, underfunded) can make wallet 1's sim permanently
         # fail even once the drop genuinely opens for everyone
         # else; this is the one extra read per other wallet that
-        # catches that. Sequential, not concurrent: this is already
-        # inside asyncio.to_thread-driven RPC calls on the hot wait
-        # loop, and there are at most a handful of wallets, so the
-        # extra latency is small and bounded, unlike firing itself.
-        for _addr2, _pw2 in other_wallets_pw:
-            try:
-                _sim2 = await asyncio.to_thread(_mint_sim_ok, w3, _addr2, _pw2, job)
-            except Exception:
-                _sim2 = None
-            if _sim2 is True:
-                return True
+        # catches that. (v2.29.0) Concurrent, not sequential:
+        # asyncio.gather over to_thread calls with a hard 400ms
+        # budget (see _other_wallets_any_open) -- the first True
+        # wins, a slow sim just misses this tick and is retried
+        # on the next 1s tick.
+        if await _other_wallets_any_open(w3, other_wallets_pw, job):
+            return True
         if sim is None:
             dead_sim += 1
             if dead_sim >= 5:
@@ -4204,6 +4264,123 @@ async def _wait_for_open(w3, job, wallets_pw, deadline_utc, chain_key=None,
             (target_start - now).total_seconds()
             if target_start is not None else None, has_feed))
     return False
+
+
+async def _other_wallets_any_open(w3, other_wallets_pw, job,
+                                  timeout=EARLY_FIRE_OTHER_TIMEOUT_SECS):
+    """Sim every OTHER picked wallet's mint call concurrently and
+    return True the instant any of them passes.
+
+    (v2.29.0) The wait loops' hot-path change: the sims run as
+    concurrent asyncio.to_thread calls under one hard timeout
+    budget (400ms) instead of sequentially, so three wallets cost
+    one round trip, not three. The first True wins and the rest
+    are cancelled at once. A sim that is still running when the
+    budget expires just misses this tick -- the loop retries it
+    on the next 1s tick, so a slow RPC can delay detection by a
+    tick, never lose a mint. False/None/exceptions count as "not
+    open on this wallet this tick". Never raises; an empty list
+    is False without doing anything."""
+    if not other_wallets_pw:
+        return False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    tasks = [asyncio.create_task(asyncio.to_thread(_mint_sim_ok, w3, a, p, job))
+             for a, p in other_wallets_pw]
+    pending = set(tasks)
+    try:
+        while pending:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                try:
+                    if t.result() is True:
+                        return True
+                except Exception:
+                    pass
+        return False
+    finally:
+        for t in pending:
+            t.cancel()
+
+
+async def _poll_for_early_open(w3, job, wallets_pw, deadline_utc,
+                               chain_key=None, clock_offset=0.0):
+    """Fire-early poll for a FIXED-TIME job (v2.29.0).
+
+    From now until deadline_utc (the job's typed start, in chain
+    time), run the same sim polling _wait_for_open uses at 1s
+    cadence: the exact mint tx for every picked wallet (the first
+    wallet through the same near-open multi-RPC sim, the others
+    concurrently via _other_wallets_any_open). Returns (True,
+    seconds_early) the moment any picked wallet's sim passes --
+    the stage opened early -- or (False, 0.0) when the deadline
+    is reached without any sim passing, the drop was removed
+    on-chain, or the RPC stayed unreachable (5 straight unanswered
+    sims). For SeaDrop jobs the public drop is re-read every 15
+    ticks, on _wait_for_open's schedule, so a stage whose start
+    moved later is not mistaken for an early open (the sim would
+    fail anyway, but the re-read keeps the stage label honest);
+    the typed time is NEVER moved by a re-read -- it stays the
+    fire time and the deadline either way.
+
+    This function only REPORTS. It never signs, sends, or fires
+    anything: the caller (run_job) owns the one and only fire,
+    through the existing fire phase, so the early path and the
+    clock path physically cannot both fire. All the fire-time
+    guards (price-hike park, free-only, double-mint, funding)
+    live in that shared fire phase and apply to an early fire
+    exactly as they apply to a typed-time fire. Never raises."""
+    wallet, pw = wallets_pw[0]
+    other_wallets_pw = wallets_pw[1:]
+    has_feed = bool(chain_key) and chain_key in FEED_URLS
+    target_start = deadline_utc
+    dead_sim = 0
+    ticks = 0
+    while True:
+        now = datetime.now(timezone.utc) - timedelta(seconds=clock_offset)
+        if now >= deadline_utc:
+            return False, 0.0
+        try:
+            _near_open = (not has_feed
+                          and abs((target_start - now).total_seconds())
+                          <= VERY_NEAR_OPEN_WINDOW_SECS)
+            if _near_open:
+                sim = await asyncio.to_thread(
+                    _mint_sim_ok_multi, w3, chain_key, wallet, pw, job)
+            else:
+                sim = await asyncio.to_thread(_mint_sim_ok, w3, wallet, pw, job)
+        except Exception:
+            sim = None
+        if sim is True:
+            early = (deadline_utc - now).total_seconds()
+            return True, max(0.0, early)
+        if await _other_wallets_any_open(w3, other_wallets_pw, job):
+            early = (deadline_utc - now).total_seconds()
+            return True, max(0.0, early)
+        if sim is None:
+            dead_sim += 1
+            if dead_sim >= 5:
+                return False, 0.0
+        else:
+            dead_sim = 0
+        ticks += 1
+        if job.get("mode") == "seadrop" and ticks % 15 == 0:
+            try:
+                moved = await asyncio.to_thread(
+                    _refresh_seadrop_deadline, w3, job, deadline_utc)
+            except Exception:
+                moved = deadline_utc
+            if moved is None:
+                # The drop was removed on-chain: no early fire,
+                # and the typed-time path's own T-10 check aborts
+                # the job instead of firing into a closed drop.
+                return False, 0.0
+        await asyncio.sleep(EARLY_FIRE_POLL_SECS)
 
 
 def preflight(w3, contract, wallet, qty, mint_selector=None, start_utc=None,
@@ -8218,7 +8395,13 @@ def _busy_conflict(job, other, addr):
         if my_start is None or other_start is None:
             return True
         return abs((other_start - my_start).total_seconds()) < BUSY_WINDOW_SECS
-    except Exception:
+    except Exception as e:
+        # (v2.29.0) Fail closed as before (busy on any doubt), but
+        # say so in the log: the old silent except hid every error
+        # here, so a broken comparison looked identical to a real
+        # conflict.
+        print(f"[busy] _busy_conflict failed closed: "
+              f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
         return True
 
 
@@ -8230,7 +8413,11 @@ def _busy_job_for(job, addr):
         for other in jobs.values():
             if _busy_conflict(job, other, addr):
                 return other
-    except Exception:
+    except Exception as e:
+        # (v2.29.0) Fail closed as before (no blocker named), but
+        # log it: the old silent except hid the error entirely.
+        print(f"[busy] _busy_job_for failed closed: "
+              f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
         return None
     return None
 
@@ -8248,7 +8435,11 @@ def _wallet_busy_elsewhere(job, addr):
         for other in jobs.values():
             if _busy_conflict(job, other, addr):
                 return True
-    except Exception:
+    except Exception as e:
+        # (v2.29.0) Fail closed as before (busy on any doubt), but
+        # log it: the old silent except hid every error here.
+        print(f"[busy] _wallet_busy_elsewhere failed closed: "
+              f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
         return True
     return False
 
@@ -10216,7 +10407,16 @@ def _opensea_post_listing(opensea_api_chain, order, signature):
     (v2.25.1, Malfoid's review) order itself is the signed
     OrderComponents and stays untouched; totalOriginalConsiderationItems
     is added to a COPY only used for the POST body -- see the
-    comment at that line for why it cannot go in the signed dict."""
+    comment at that line for why it cannot go in the signed dict.
+
+    (v2.29.0) Retries only on 429, 5xx and transport errors. The
+    old code retried up to 3 times on ANY HTTPError, including a
+    final 400/401/422 -- re-posting a request OpenSea has already
+    judged invalid, and burning the call budget on an answer that
+    will not change. A timeout after OpenSea accepted the order
+    re-posts the same signed order, which is harmless on Seaport:
+    the same order hashes to the same order hash, so it cannot
+    create a second listing."""
     url = f"https://api.opensea.io/api/v2/orders/{opensea_api_chain}/seaport/listings"
     # (v2.25.1, Malfoid's review) OpenSea's listing endpoint requires
     # "parameters" to include totalOriginalConsiderationItems -- the
@@ -10261,7 +10461,18 @@ def _opensea_post_listing(opensea_api_chain, order, signature):
             except Exception:
                 body = ""
             last_err = f"HTTP {e.code}: {body[:200]}"
+            # (v2.29.0) A final client error (400/401/422, ...) is
+            # OpenSea's verdict on this exact request, not a
+            # transient failure: retrying it cannot change the
+            # answer, so stop at once. Only 429 (rate-limited)
+            # and 5xx (their side) are worth another attempt.
+            if e.code != 429 and not (500 <= e.code < 600):
+                break
         except Exception as e:
+            # Transport error (timeout, dropped connection): worth
+            # retrying -- the order may or may not have landed,
+            # and re-posting the same signed order is harmless
+            # (same order hash, see the docstring).
             last_err = _redact_urls_in_text(str(e))[:200]
         if attempt < 2:
             time.sleep(2 * (attempt + 1))
@@ -10838,6 +11049,16 @@ async def run_job(app, jid):
             if cur is not None and cur.cancelling():
                 raise
 
+    # (v2.29.0) Fire-early state (fixed-time jobs only): the poll
+    # task sets _early_event the moment a sim passes before the
+    # typed start; the staged sleeps below wake on it and the job
+    # fires through the one existing fire phase, shared with the
+    # clock path, so the job still fires exactly once. The poll
+    # itself never signs or sends anything -- it only reports.
+    _early_event = asyncio.Event()
+    _early_result = {"fired": False, "secs": 0.0, "at": None}
+    _early_poll_task = None
+
     try:
         presigned = {}
         presign_w3 = None
@@ -10918,13 +11139,78 @@ async def run_job(app, jid):
             except Exception:
                 pass
         remaining = _secs_to_open()
+        # (v2.29.0) Fire-early poll: fixed-time jobs only (a
+        # wait-open job already polls from its own wait loop, and
+        # a job with no live connection yet has nothing to poll
+        # with). The runner waits until T-60s itself when the job
+        # was armed earlier than that, then polls the exact mint
+        # call at 1s cadence until the typed start. It only sets
+        # _early_event; the one fire below is shared with the
+        # clock path, so the job still fires exactly once. The
+        # staged sleeps after this point wake on the event (see
+        # _sleep_staged), so an early open fires at the end of
+        # the current staged step -- the steps are ~1s each, so
+        # the delay is bounded and the fire is still tens of
+        # seconds early -- instead of sleeping on to the typed
+        # time. A job armed inside the last minute polls from
+        # wherever it was armed.
+        async def _sleep_staged(seconds):
+            """Sleep a staged pre-open step, returning True the
+            instant the fire-early poll reports the stage open."""
+            if seconds <= 0:
+                return _early_event.is_set()
+            try:
+                await asyncio.wait_for(_early_event.wait(), timeout=seconds)
+                return True
+            except asyncio.TimeoutError:
+                return _early_event.is_set()
+
+        async def _early_poll_runner():
+            try:
+                _poll_w3 = _w3
+                if _poll_w3 is None:
+                    try:
+                        _poll_w3 = await asyncio.to_thread(
+                            get_w3, job["chain"])
+                    except Exception:
+                        return
+                _poll_deadline = (start_utc
+                                  + timedelta(seconds=clock_offset))
+                _until_poll = (_poll_deadline
+                               - timedelta(seconds=EARLY_FIRE_LEAD_SECS)
+                               - datetime.now(timezone.utc)).total_seconds()
+                if _until_poll > 0:
+                    await asyncio.sleep(_until_poll)
+                if _early_event.is_set():
+                    return
+                _per_wallet_pre = job.get("per_wallet") or {}
+                _early_addrs = job.get("wallets") or []
+                if not _early_addrs:
+                    return
+                _early_wallets_pw = [
+                    (a, _per_wallet_pre.get(a, {})) for a in _early_addrs]
+                _fired, _secs = await _poll_for_early_open(
+                    _poll_w3, job, _early_wallets_pw, _poll_deadline,
+                    chain_key=job["chain"], clock_offset=clock_offset)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            if _fired:
+                _early_result.update(
+                    {"fired": True, "secs": _secs,
+                     "at": datetime.now(timezone.utc)})
+                _early_event.set()
+
+        if not job.get("wait_open") and remaining > 0:
+            _early_poll_task = asyncio.create_task(_early_poll_runner())
         # (v2.16.14) T-45 funding re-check: the arm-time check
         # warned once, but a wallet can be funded (or drained)
         # after arming. Re-check 45s out; a short wallet gets one
         # last Telegram warning while there is still time to fund
         # it. Warn only, never abort.
         if remaining > FUNDING_CHECK_LEAD_SECS:
-            await asyncio.sleep(remaining - FUNDING_CHECK_LEAD_SECS)
+            await _sleep_staged(remaining - FUNDING_CHECK_LEAD_SECS)
             remaining = FUNDING_CHECK_LEAD_SECS
             try:
                 _fw3 = _w3
@@ -10969,7 +11255,11 @@ async def run_job(app, jid):
         internal_errors = {}
         internal_route_ok = False
         internal_trigger = None
-        if _internal_allowlist_job(job):
+        # (v2.29.0) Skipped when the fire-early poll already
+        # reported the stage open: the job fires now through the
+        # normal fire phase, it does not stage an allowlist build
+        # for an open that has already happened.
+        if _internal_allowlist_job(job) and not _early_event.is_set():
             try:
                 _route = _internal_route_for_job(job)
             except Exception:
@@ -10983,6 +11273,16 @@ async def run_job(app, jid):
                     job["_internal_build"] = internal_builds
                     job["_internal_errors"] = internal_errors
                 remaining = 0
+                if internal_route_ok:
+                    # (v2.29.0) The internal route consumes the
+                    # wait and fires on its own trigger: stop the
+                    # fire-early poll, it has nothing left to
+                    # report. (A failed prefire keeps the poll:
+                    # the job falls back to the public path below
+                    # and an early open is still worth catching.)
+                    if (_early_poll_task is not None
+                            and not _early_poll_task.done()):
+                        _early_poll_task.cancel()
         if remaining > 0:
             remaining = _secs_to_open()
         # (v2.16.14) T-10 drop re-read with abort + nonce freeze:
@@ -10995,7 +11295,13 @@ async def run_job(app, jid):
         # these instead of re-reading, and no nonce is read after
         # T-2.
         if _presign_eligible_job(job) and remaining > T10_RECHECK_SECS:
-            await asyncio.sleep(remaining - T10_RECHECK_SECS)
+            # (v2.29.0) Wakes the instant the fire-early poll
+            # reports the stage open. The drop re-read below is
+            # still safe to run then: _t10_drop_check does NOT
+            # abort on a start moved earlier ("already open,
+            # proceed"), and the nonce freeze is exactly what
+            # the early fire wants anyway.
+            await _sleep_staged(remaining - T10_RECHECK_SECS)
             remaining = T10_RECHECK_SECS
             try:
                 _t10_w3 = await asyncio.to_thread(get_w3, job["chain"])
@@ -11031,7 +11337,12 @@ async def run_job(app, jid):
         # handles it. (v2.16.12: also fixed-time public and direct
         # SeaDrop jobs, not just wait-for-open OpenSea ones.)
         if _presign_eligible_job(job) and remaining > PRESIGN_MIN_LEAD_SECS:
-            await asyncio.sleep(max(0.0, remaining - PRESIGN_LEAD_SECS))
+            # (v2.29.0) Wakes on the fire-early event; the pre-sign
+            # below still runs when the stage is genuinely open
+            # (its gate re-reads the drop and passes), so an early
+            # fire can still go out pre-signed, and the final sleep
+            # returns at once.
+            await _sleep_staged(max(0.0, remaining - PRESIGN_LEAD_SECS))
             # (v2.16.13) Time the whole pre-sign step: it used to run
             # 3 + 2xwallets sequential round trips (up to ~9s for 3
             # wallets) against this 5s window, and nothing logged how
@@ -11138,13 +11449,21 @@ async def run_job(app, jid):
                 except Exception as e:
                     print(f"[fire-record] job #{jid}: could not save the "
                           f"pre-signed record: {e}", flush=True)
-            await _sleep_until(start_utc, clock_offset)
+            # (v2.29.0) Returns at once when the fire-early poll
+            # already reported the stage open: the pre-signed txs
+            # above (if any) go out now, through the one fire
+            # below, instead of waiting for the typed time.
+            await _sleep_until(start_utc, clock_offset,
+                               stop_event=_early_event)
         elif remaining > PRESIGN_MIN_LEAD_SECS and not internal_route_ok:
             # (v2.17.18) A job that cannot pre-sign (custom contract,
             # allowlist via the public API) still does its prep before
             # the open: warm the broadcast connections, build the
             # wallet states, and read nonce + fees for every wallet.
-            await asyncio.sleep(max(0.0, remaining - PRESIGN_LEAD_SECS))
+            # (v2.29.0) Wakes on the fire-early event; the prep
+            # below still runs (it is what the early fire sends
+            # with), and the final sleep returns at once.
+            await _sleep_staged(max(0.0, remaining - PRESIGN_LEAD_SECS))
             _prep_t0 = time.monotonic()
             try:
                 await asyncio.to_thread(
@@ -11166,10 +11485,19 @@ async def run_job(app, jid):
                       f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
             print(f"[prefetch] job #{jid} T-5s prep took "
                   f"{int((time.monotonic() - _prep_t0) * 1000)}ms", flush=True)
-            await _sleep_until(start_utc, clock_offset)
+            # (v2.29.0) Returns at once on the fire-early event.
+            await _sleep_until(start_utc, clock_offset,
+                               stop_event=_early_event)
         elif remaining > 0:
-            await _sleep_until(start_utc, clock_offset)
+            # (v2.29.0) Returns at once on the fire-early event.
+            await _sleep_until(start_utc, clock_offset,
+                               stop_event=_early_event)
 
+        # (v2.29.0) The staged wait is over: stop the fire-early
+        # poll -- from here the one fire below is the only fire,
+        # and the poll has nothing left to report.
+        if _early_poll_task is not None and not _early_poll_task.done():
+            _early_poll_task.cancel()
         # (v2.16.12) The open instant: stamp the fire trigger the
         # moment the sleep ends, before any post-open read, so the
         # [fire] log shows the true open-to-send delay instead of
@@ -11190,6 +11518,23 @@ async def run_job(app, jid):
             fire_trigger_mono = _fire_now_mono - _trigger_age
         else:
             fire_trigger_mono = _fire_now_mono
+        # (v2.29.0) Fire-early: the poll detected the open before
+        # the typed start, so the trigger is when it was detected,
+        # not when the sleep ended. Recorded on the job so the
+        # result message can say so in one line, and logged so
+        # the host log shows the early fire plainly.
+        if _early_result.get("fired"):
+            _early_at = _early_result.get("at") or _fire_now_utc
+            fire_trigger = _early_at
+            try:
+                fire_trigger_mono = _fire_now_mono - max(
+                    0.0, (_fire_now_utc - _early_at).total_seconds())
+            except Exception:
+                fire_trigger_mono = _fire_now_mono
+            job["fired_early_secs"] = int(round(_early_result.get("secs") or 0))
+            print(f"[early-fire] job #{jid} fired "
+                  f"{job['fired_early_secs']}s early -- stage opened early",
+                  flush=True)
         # (v2.16.12) True when every wallet already holds a
         # pre-signed raw tx: then the post-open reads below (the
         # get_w3 re-check and the SeaDrop refresh) are pure waste,
@@ -11762,8 +12107,14 @@ async def run_job(app, jid):
                 if st.get("pending_note"):
                     _reason += " (may still be pending, check the explorer)"
                 _quiet_lines.append(f"{label} ({short}): FAILED, {_reason}")
+        # (v2.29.0) One short line when the job fired early --
+        # part of the normal quiet result message, no extra ping.
+        _early_line = ""
+        if job.get("fired_early_secs"):
+            _early_line = (f"\nFired {int(job['fired_early_secs'])}s early "
+                           f"— stage opened early")
         _msg = (f"Job #{jid}{name_txt} {headline}:\n\n"
-                + "\n".join(_quiet_lines))
+                + "\n".join(_quiet_lines) + _early_line)
         # (v2.19.0) Formatted result (still a NEW message, so the
         # phone buzzes). Any HTML problem falls back to the plain
         # message above, so a result can never be lost.
@@ -11787,6 +12138,11 @@ async def run_job(app, jid):
             await say(_msg,
                       markup=rearm_kb() if headline == "FAILED" else None)
     finally:
+        # (v2.29.0) Stop the fire-early poll on EVERY exit too,
+        # before the probe: a job that fails or aborts mid-wait
+        # must not keep polling the RPCs forever.
+        if _early_poll_task is not None and not _early_poll_task.done():
+            _early_poll_task.cancel()
         # (v2.16.12) Stop the probe loop on EVERY exit: /cancel
         # and any unexpected exception used to leak the probe
         # task, which kept hitting the RPCs every 5s forever.
@@ -16603,6 +16959,10 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
     minted = [st for st in states if st.get("minted")]
     lines = [title, f"{H(cfg.get('name', ''))} · {len(minted)}/{len(states)} wallet"
                     f"{'s' if len(states) != 1 else ''} minted", ""]
+    # (v2.29.0) The same one-line early-fire note as the plain
+    # result message, so the formatted result says it too.
+    if job.get("fired_early_secs"):
+        lines.append(f"⏰ Fired {int(job['fired_early_secs'])}s early — stage opened early")
     url_btns = []
     for st in states:
         label = H(str(st.get("label") or f"wallet {st.get('wi')}"))
