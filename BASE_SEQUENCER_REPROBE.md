@@ -29,8 +29,8 @@ not a verdict.
 ## Phase B — send test, then enable (BLOCKED until a Base wallet is funded)
 
 Wallets 1, 2 and 3 all hold **0 gas on Base**, so no send test is
-possible until Will funds a Base wallet with a small amount of ETH
-(enough for one test mint's gas — Will decides the amount).
+possible until the owner funds a Base wallet with a small amount of ETH
+(enough for one test mint's gas — the owner decides the amount).
 
 1. Fund one Base wallet (any of the three mint wallets).
 2. Run a real send through the sequencer and confirm it lands:
@@ -54,4 +54,4 @@ possible until Will funds a Base wallet with a small amount of ETH
   send test.
 - Do not "test" it by flipping the flag and hoping a live mint
   works. The send test comes first, on a funded wallet, with
-  Will's say-so.
+  the owner's say-so.

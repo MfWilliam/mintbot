@@ -234,7 +234,11 @@ ns_h = {"CHAINS": {"robinhood": {"explorer": "x"}}, "MAIN_WALLET": "0xmain",
         "load_wallets": lambda: [{"address": W1, "private_key": "k"}],
         "get_w3": lambda c: object(), "_short_addr": lambda a: a[:6],
         "_tid_short": lambda t: str(t),
-        "send_nft": lambda *a, **k: (sent.append(a) or "0xs", {"status": 1})}
+        "send_nft": lambda *a, **k: (sent.append(a) or "0xs", {"status": 1}),
+        # (v2.30.0, disclosed fixture update -- assertions unchanged)
+        # _hold_send now also calls this after a confirmed send, for
+        # /pnl's "sent to main wallet" bookkeeping. No-op stub here.
+        "_record_pnl_sent": lambda *a, **k: None}
 exec(ast.get_source_segment(SRC, F["_hold_send"]), ns_h)
 item = {"chain": "robinhood", "contract": "0xc", "token_id": "5", "addr": W1,
         "wallet_no": 1, "name": "N"}

@@ -1,6 +1,6 @@
 """v2.24.1 check: Base's own chain-level default priority fee is now
 2.0 gwei (was implicitly 0.1 via the missing-key fallback), set in
-chains.py per Will's decision -- Base orders transactions by
+chains.py per the owner's decision -- Base orders transactions by
 priority fee within each block, so the old flat default tuned for
 arrival-order chains (Robinhood) simply lost races there.
 
@@ -39,7 +39,7 @@ CHAINS = ns["CHAINS"]
 check("Base has an explicit priority_fee_gwei key now (not relying "
       "on the missing-key 0.1 fallback any more)",
       "priority_fee_gwei" in CHAINS["base"])
-check("Base's new default is exactly 2.0 gwei, per Will's decision",
+check("Base's new default is exactly 2.0 gwei, per the owner's decision",
       CHAINS["base"]["priority_fee_gwei"] == 2.0)
 check("Robinhood is UNCHANGED -- it orders first-come-first-served, "
       "so it correctly has no explicit override (falls back to 0.1)",

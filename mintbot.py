@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.29.0 - Will's personal FCFS minting bot.
+MintBot v2.32.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -143,7 +143,7 @@ price rose. Also: the guided OpenSea flow now offers the stage's
 known start time as a button ("Use stage time (10:03 WAT)"); manual
 time entry is unchanged. And /start is rewritten to be scannable.
 
-v2.16: four things Will asked for on 2026-11-15 after the OPEN BOTS
+v2.16: four things the owner asked for on 2026-11-15 after the OPEN BOTS
 GTD job failed on eligibility.
 /history: finished jobs (done, failed, cancelled) are listed, most
 recent first, capped at 10, with the token id / tx hash or the
@@ -280,8 +280,7 @@ the bot's tx in the first wave after the open; it does not
 guarantee a win in a sub-second sellout.
 
 v2.16.9: concurrent wallet firing, chain-clock alignment, multi-RPC
-broadcast, per-chain priority fee, and bug fixes. Claude (Nov 2026)
-read the v2.16.6 code and found the bot still did its slowest work
+broadcast, per-chain priority fee, and bug fixes. A review (Nov 2026) of the v2.16.6 code found the bot still did its slowest work
 serially: wallet 2 fired only after wallet 1's mint AND auto-send
 receipts were both in (12-24s of dead time on Ethereum), and the
 blocking web3 calls froze the event loop while it waited. Wallets
@@ -309,7 +308,7 @@ expectation: this removes the bot's own serial delays; in a
 sub-second sellout the race is still a race.
 
 v2.16.10: inline keyboards in a grid instead of one button per row.
-Will asked for this after seeing another bot's menu laid out two
+the owner asked for this after seeing another bot's menu laid out two
 buttons per row. Every keyboard now goes through one small helper,
 _grid: a flat list of buttons becomes rows of at most 2, and a
 per_row of 1 (or a literal single-button row) keeps a long label
@@ -372,8 +371,7 @@ unchanged. Honest expectation: this shortens detection and gets
 the tx onto the fastest path; in a sub-second sellout the race is
 still a race.
 
-v2.16.12: the Claude-audit fix release. Claude read v2.16.11 and
-named 9 things; 7 checked out against the live code, and this
+v2.16.12: the audit fix release. A review of v2.16.11 named 9 things; 7 checked out against the live code, and this
 release is all of them. (1) Fee clamp: _fee_fields floored
 maxFeePerGas at tip + 0.05 gwei, because at low base fees the old
 2xbase + 0.05 gwei math built a cap below the tip and nodes reject
@@ -399,10 +397,7 @@ latency numbers first. Honest expectation: the open second now
 costs the sim and the send, not the reads; the first live [fire]
 line will say how much is left.
 
-v2.16.13: the second Claude-audit fix release. Claude diffed
-v2.16.12 against v2.16.11 and tested the warmed-connection code;
-all five fixes checked out, and he found three new problems and
-one miss. (1) Security: RPC URLs went unredacted into error text,
+v2.16.13: the second audit fix release. A diff of v2.16.12 against v2.16.11 and a test of the warmed-connection code; all five fixes checked out, and three new problems and one miss were found. (1) Security: RPC URLs went unredacted into error text,
 so the Alchemy key (it sits in the URL path) could leak to
 Telegram, jobs.json, and the host logs on the first failure or the
 first successful pre-signed mint. One _redact_rpc_url helper now
@@ -542,7 +537,7 @@ on a price rise), same allowlist route, same T-10 check, same
 sequencer endpoints still DISABLED, same early-send still
 deferred.
 
-v2.17.2: the Claude v2.17 audit fixes. Four small changes, none
+v2.17.2: the v2.17 audit fixes. Four small changes, none
 of which touches the fire path (no new RPC calls, no added delay
 at the open). (1) _t10_drop_check is now direction-aware: a drop
 start moved LATER aborts the job, but a start moved EARLIER means
@@ -613,7 +608,7 @@ auto-send keep the old 2x + 0.05 gwei. No change to fire-path
 timing, gas limit, RPC order, or pre-sign logic.
 
 v2.17.9: hoist the states stage to T-5s, honest User-Agent, and
-persist [rpc-result]. Claude's v2.17.8 review (audited Nov 2026)
+persist [rpc-result]. The v2.17.8 review (Nov 2026)
 found the trigger-to-first-send gap was still 300.9ms, and 299.4ms
 of it was the states stage (load_wallets, address derivation,
 label lookup), none of which depends on the open. That work is
@@ -637,8 +632,8 @@ checks what the pre-signed tx actually signs; still
 warning-only, never blocks arming.
 
 v2.17.10: funding check uses the pre-signed ceiling, and the
-[rpc-result] error is kept to 300 chars. Claude's v2.17.9 review
-(audited Nov 2026) found two small gaps. (1) The arm-time funding
+[rpc-result] error is kept to 300 chars. The v2.17.9 review
+(Nov 2026) found two small gaps. (1) The arm-time funding
 check used the live-send fee ceiling (2x base + 0.05 gwei, floored
 at tip + 0.05 = 0.15 gwei), so at a 0.02 gwei base it checked
 400,000 x 0.15 gwei = 0.00006 ETH while the pre-signed tx signs at
@@ -659,7 +654,7 @@ pushes it out. Both truncation sites now keep 300 chars. The
 
 v2.17.11: warm only the job's slots, pre-sign balance check, retry
 cap from the node's baseFee, on-demand probe. Claude's v2.17.10
-review (audited Nov 2026) found the warm-up opens one slot per
+review (Nov 2026) found the warm-up opens one slot per
 wallet the bot knows (3), not per wallet in the job (usually 1): a
 one-wallet job opened 12 handshakes where 4 would do, and the unused
 ones compete for time and CPU inside the 1.0s WARM_DEADLINE_SECS.
@@ -700,7 +695,7 @@ footer line double-counts the meta files' re-run sub-suites; an
 earlier partial sum of that method (1,854) does not reconcile.
 
 v2.17.15: pre-sign fee-refusal Telegram alert kept alive, early
-fee snapshots at arm time and T-60s. Claude's v2.17.14 review
+fee snapshots at arm time and T-60s. The v2.17.14 review
 found two items. (1) The pre-sign fee-refusal Telegram alert was
 sent with asyncio.create_task(say(...)) and the task was never
 stored, while the other create_task calls in the file all store
@@ -1034,11 +1029,11 @@ the free-only guard is unchanged.
 v2.17.14: changelog wording fixed, /feecheck off the event loop,
 pre-sign fee refusal now reaches Telegram. Claude's v2.17.13
 review found three small items. (1) The v2.17.13 changelog entry
-overclaimed: it said Claude's v2.17.12 review "verified the
-3-param feeHistory fix live", but Claude ran the real fee
+overclaimed: it said the v2.17.12 review "verified the
+3-param feeHistory fix live", but the review ran the real fee
 functions against mocked fee calls, not live nodes. The entry now
 says what was actually tested and how, and cites the real live
-proof instead: Will's /feecheck on 2026-11-21 (cap 0.220 gwei,
+proof instead: a /feecheck run on 2026-11-21 (cap 0.220 gwei,
 source batch-feeHistory, base fee 0.020 gwei). (2) /feecheck used
 to call get_w3() and load_wallets() directly on the event loop and
 only the fee snapshot ran via asyncio.to_thread; the whole
@@ -1058,7 +1053,7 @@ v2.17.12 review ran the real fee functions against mocked fee
 calls (fallback cap 0.221 gwei, re-sign cap 0.250 gwei at base fee
 20,230,000 wei, reserve 0.0001 ETH within wallet 1's balance) --
 not against live nodes -- and raised four items. The fix was
-proven live by Will's /feecheck on 2026-11-21 (cap 0.220 gwei,
+proven live by a /feecheck run on 2026-11-21 (cap 0.220 gwei,
 source batch-feeHistory, base fee 0.020 gwei). (1) New /feecheck [chain]
 command (owner-only, robinhood default) runs the same fee snapshot
 a pre-sign would -- the batch wallet snapshot, then the sequential
@@ -1078,14 +1073,14 @@ signs nothing, so when fee_history fails it still estimates the
 pre-signed ceiling from the gas price (6x + 0.1 gwei, the same
 proxy the batch uses) instead of the flat 1 gwei fallback. (4) Test counts are dropped
 from the changelog: entries say "0 failures" only. The v2.17.12
-count is removed -- Claude's count by the same LAST FOOTER PER
+count is removed -- the count by the same LAST FOOTER PER
 FILE method differs, so it is not reproducible across machines.
 Older entries keep their counts as history. Test result:
 0 failures.
 
 v2.17.12: fee fix as one unit, immediate re-sign on a fee
 rejection, early-fire guard, arm-time warning, official-RPC lag,
-urlopen_ms rename. Claude's v2.17.11 review (audited Nov 2026)
+urlopen_ms rename. The v2.17.11 review (Nov 2026)
 found the batch snapshot sent eth_feeHistory with 2 params, which
 the official Robinhood RPC and PublicNode reject with -32602
 "missing value for required argument 2": the fee slot always
@@ -1134,7 +1129,7 @@ untouched, so this cannot slow a mint down.
 
 v2.17.4: parallel Robinhood sequencer broadcast and per-RPC send timing.
 
-v2.17.3: the Claude v2.17.2 audit fixes. Two changes, neither of
+v2.17.3: the v2.17.2 audit fixes. Two changes, neither of
 which touches the fire path (no new RPC calls, no added delay at
 the open). (1) Chokepoint redaction: v2.17.2 redacted /balance, but
 a raw web3 exception could still reach Telegram and jobs.json from
@@ -1184,7 +1179,7 @@ import urllib.request
 import warnings
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 from zoneinfo import ZoneInfo
 
 # Silence one harmless library warning: the button flow tracks one
@@ -1259,9 +1254,12 @@ ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 # the optional per-job tip override, same QTY/QTY_CUSTOM-style pair).
 # (v2.25.0) SELL/SELL_CUSTOM: the optional auto-sell target price,
 # same TIP/TIP_CUSTOM-style pair, one more link in the chain.
+# (v2.32.0) ABIPICK: which detected mint-like function to use, when
+# a contract's ABI was found with more than one candidate. PROOF:
+# the Merkle-proof values, only asked when the chosen function needs one.
 (CHAIN, CONTRACT, STAGE, QTY, QTY_CUSTOM, PRICE, PRICE_CUSTOM,
  START, START_CUSTOM, WAITOPEN, WALLETS, TIP, TIP_CUSTOM, SELL,
- SELL_CUSTOM, CONFIRM, DUPCHECK, ELIGCHECK) = range(18)
+ SELL_CUSTOM, CONFIRM, DUPCHECK, ELIGCHECK, ABIPICK, PROOF) = range(20)
 
 # Wait-for-open (v2.14): how often the bot re-checks the drop, and how
 # long past the drop's on-chain start time it keeps waiting.
@@ -1957,7 +1955,7 @@ def new_generated_wallet():
     """Generate a fresh wallet on this host, save its key, return it.
 
     The key never leaves this machine except through /showkey, which
-    Will has to ask for explicitly. The chat only ever sees the
+    the owner has to ask for explicitly. The chat only ever sees the
     address, so funding it is safe to do from anywhere.
     """
     acct = Web3().eth.account.create()
@@ -2263,7 +2261,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.29.0"
+MINTBOT_USER_AGENT = "MintBot/2.32.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -5736,6 +5734,25 @@ def token_id_from_receipt(receipt, contract=None, to_addr=None):
     return ids[0] if ids else None
 
 
+def _receipt_gas_cost_wei(receipt):
+    """(v2.30.0) gasUsed x effectiveGasPrice from a mint receipt, in
+    wei -- for /pnl's mint cost (gas only; the mints this bot does
+    are free). None when either field is missing (an RPC that does
+    not return effectiveGasPrice, or no receipt at all): /pnl shows
+    those as "n/a" and never guesses a gas cost from the chain.
+    Never raises."""
+    try:
+        if not receipt:
+            return None
+        gas_used = receipt.get("gasUsed")
+        price = receipt.get("effectiveGasPrice")
+        if gas_used is None or price is None:
+            return None
+        return int(gas_used) * int(price)
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- jobs
 
 jobs = {}          # id -> job dict (also saved to jobs.json)
@@ -5854,6 +5871,11 @@ def _mark_finished(job, status, result):
     save_jobs()
     if status in ("done", "failed"):
         _record_winrate_for_job(job)
+    if status == "done":
+        # (v2.30.0) Same chokepoint, same reasoning: /pnl's minted-
+        # token + gas-cost ledger is seeded from here instead of
+        # hunting down every place a job can finish with mints.
+        _record_pnl_mint_for_job(job)
 
 
 def load_jobs():
@@ -6266,6 +6288,1361 @@ async def cmd_winrate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(_winrate_text())
 
 
+# ---------------------------------------------------------------- pnl (v2.30.0)
+# /pnl: ZyPer-style profit & loss per collection (minted / sold /
+# holding, gas-only mint cost, OpenSea sale proceeds, profit).
+# READ-ONLY, owner-only, on-demand fetch only -- no background job,
+# no polling loop, nothing here ever touches the fire path,
+# pre-signing, fund movement, listings, or the double-mint guard.
+#
+# Storage: mintbot_stats/pnl.json, next to winrate's stats.json,
+# synced through the exact same GitHub durable-store mechanism
+# winrate already uses (GITHUB_TOKEN / GITHUB_REPO / GITHUB_BRANCH --
+# no new env var). Per (chain, contract): the minted token set, each
+# token's gas cost (split evenly across the wallet entry that minted
+# it -- see _record_pnl_mint_for_job) and whether it was sent to the
+# main wallet, plus counted_jobs for the same idempotent-counting
+# idea as winrate's. Sale data (price, date, who sold what) is NEVER
+# persisted here -- it is fetched fresh from OpenSea every /pnl call
+# (through a 10-minute in-memory cache, per spec) and joined against
+# the persisted minted-token set at report time, by (chain, contract,
+# token id). That keeps this file small and keeps "sold" always as
+# fresh as the cache allows, instead of a second, driftable copy.
+_pnl_stats = {"collections": {}, "counted_jobs": []}
+_PNL_LOCK = threading.Lock()
+PNL_STATS_FILE = os.path.join(_JOBS_DIR, "pnl.json")
+# Deliberately NOT an env-configurable path (unlike winrate's
+# GITHUB_STATS_PATH) -- the spec asks for no new env vars, and one
+# fixed path next to winrate.json in the same repo is all this needs.
+GITHUB_PNL_PATH = "mintbot_stats/pnl.json"
+
+
+def _pnl_default():
+    return {"collections": {}, "counted_jobs": []}
+
+
+def _pnl_key(chain, contract):
+    return f"{chain}|{(contract or '').lower()}"
+
+
+def load_pnl_stats():
+    """Local file, else the durable store's copy (a fresh server),
+    else empty + startup backfill -- same shape as
+    load_winrate_stats. Never raises."""
+    global _pnl_stats
+    if os.path.exists(PNL_STATS_FILE):
+        try:
+            with open(PNL_STATS_FILE) as f:
+                loaded = json.load(f)
+            for k in ("collections", "counted_jobs"):
+                loaded.setdefault(k, _pnl_default()[k])
+            _pnl_stats = loaded
+            return
+        except Exception as e:
+            print(f"[pnl] local pnl.json unreadable, trying the "
+                  f"durable store: {e}", flush=True)
+    remote = _github_get_pnl()
+    if remote is not None:
+        _sha, data = remote
+        if isinstance(data, dict):
+            for k in ("collections", "counted_jobs"):
+                data.setdefault(k, _pnl_default()[k])
+            _pnl_stats = data
+            try:
+                save_pnl_stats_local()
+            except Exception:
+                pass
+            print("[pnl] loaded from the durable store (no local "
+                  "pnl.json -- fresh server)", flush=True)
+            return
+    print("[pnl] starting from zero (no local file, durable store "
+          "unreachable or not configured); backfilling from jobs.json",
+          flush=True)
+
+
+def save_pnl_stats_local():
+    """Atomic local write. Never raises on its own -- callers already
+    wrap this in try/except, same discipline as winrate's stats."""
+    _atomic_write_json(PNL_STATS_FILE, _pnl_stats)
+
+
+def _github_get_pnl():
+    """(sha, parsed_dict) of the durable pnl file, or None when not
+    configured, unreachable, or the file does not exist yet. Reuses
+    the exact same Contents-API helper winrate's durable sync uses --
+    no second sync mechanism. Never raises."""
+    if not _github_configured():
+        return None
+    status, data = _github_api_request(
+        "GET", f"{GITHUB_PNL_PATH}?ref={GITHUB_BRANCH}")
+    if status != 200 or not isinstance(data, dict) or "content" not in data:
+        return None
+    try:
+        content = base64.b64decode(data["content"]).decode("utf-8")
+        return data.get("sha"), json.loads(content)
+    except Exception as e:
+        print(f"[pnl] could not decode the durable store's content: "
+              f"{e}", flush=True)
+        return None
+
+
+def _github_put_pnl(stats_obj):
+    """Write stats_obj to the durable store, same shape as winrate's
+    _github_put_stats (read the current sha first, PUT with it).
+    Never raises; logs the outcome either way."""
+    if not _github_configured():
+        return False
+    existing = _github_get_pnl()
+    sha = existing[0] if existing else None
+    body = {
+        "message": "mintbot: update pnl stats",
+        "content": base64.b64encode(
+            json.dumps(stats_obj, indent=2).encode()).decode(),
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    status, _resp = _github_api_request("PUT", GITHUB_PNL_PATH, body=body)
+    if status in (200, 201):
+        print("[pnl] synced to the durable store", flush=True)
+        return True
+    print(f"[pnl] durable sync failed (status {status}); the local "
+          f"copy still has the current numbers and the next job's "
+          f"sync will try again", flush=True)
+    return False
+
+
+def _sync_pnl_durable_background():
+    """Fire-and-forget durable sync, off the event loop -- same shape
+    as _sync_winrate_durable_background. No-op when not configured."""
+    if not _github_configured():
+        return
+    with _PNL_LOCK:
+        snapshot = json.loads(json.dumps(_pnl_stats))
+    threading.Thread(target=_github_put_pnl, args=(snapshot,),
+                     daemon=True).start()
+
+
+def _record_pnl_mint_for_job(job):
+    """Update pnl.json for one finished job's minted tokens
+    (v2.30.0). Idempotent via counted_jobs, mirroring
+    _record_winrate_for_job exactly -- a job id already recorded is
+    skipped, so a later backfill pass or a repeat _mark_finished call
+    never double-counts. Per-wallet-entry gas cost
+    (job["minted_tokens"][i]["gas_cost_wei"], captured at the receipt
+    -- see _receipt_gas_cost_wei) is split evenly across that entry's
+    token ids, per the spec ("cost per token = job gas cost / tokens
+    minted in that wallet entry"). A job finished before this field
+    existed (or whose receipt never returned effectiveGasPrice)
+    stores gas_known False -- /pnl shows "n/a" for those and excludes
+    them from profit totals, never guessing a gas cost from the
+    chain. Never raises -- stats must never break a mint or a /pnl
+    read."""
+    try:
+        jid = job.get("id")
+        if jid is None:
+            return
+        with _PNL_LOCK:
+            if jid in _pnl_stats["counted_jobs"]:
+                return
+            chain = job.get("chain")
+            contract = job.get("contract")
+            minted = job.get("minted_tokens") or []
+            if not chain or not contract or not minted:
+                _pnl_stats["counted_jobs"].append(jid)
+                save_pnl_stats_local()
+                return
+            key = _pnl_key(chain, contract)
+            coll = _pnl_stats["collections"].setdefault(
+                key, {"chain": chain, "contract": contract,
+                      "name": job.get("name"), "tokens": {}})
+            if job.get("name") and not coll.get("name"):
+                coll["name"] = job["name"]
+            for entry in minted:
+                ids = entry.get("token_ids") or []
+                if not ids:
+                    continue
+                gas_total = entry.get("gas_cost_wei")
+                gas_known = gas_total is not None
+                per_token = (gas_total / len(ids)) if gas_known else None
+                for tid in ids:
+                    tid = str(tid)
+                    if tid in coll["tokens"]:
+                        continue  # already recorded
+                    coll["tokens"][tid] = {
+                        "wallet": entry.get("wallet"),
+                        "addr": entry.get("addr"),
+                        "job_id": jid,
+                        "gas_cost_wei": per_token,
+                        "gas_known": gas_known,
+                        "sent_to_main": False,
+                        "sent_tx": None,
+                    }
+            _pnl_stats["counted_jobs"].append(jid)
+            save_pnl_stats_local()
+        _sync_pnl_durable_background()
+    except Exception as e:
+        print(f"[pnl] could not record job #{job.get('id')}: {e}",
+              flush=True)
+
+
+def _backfill_pnl_from_jobs():
+    """Once at startup, after load_jobs() and load_pnl_stats(): seed
+    the pnl ledger from whatever finished-job history survived,
+    exactly like _backfill_winrate_from_jobs. Never raises."""
+    try:
+        for jid, job in sorted(jobs.items()):
+            if job.get("status") == "done":
+                job.setdefault("id", jid)
+                _record_pnl_mint_for_job(job)
+    except Exception as e:
+        print(f"[pnl] backfill failed: {e}", flush=True)
+
+
+def _record_pnl_sent(chain, contract, token_id, tx_hash=None):
+    """Mark one minted token as sent to the main wallet (v2.30.0):
+    called right after /send and the NFTs-held "send" button confirm
+    a successful transfer. Tokens moved this way count as "sent", not
+    sold and not holding, per the spec. Never raises -- a bookkeeping
+    miss here must never undo, block, or even slow a send that
+    already happened; it only runs after the transfer is confirmed."""
+    try:
+        key = _pnl_key(chain, contract)
+        with _PNL_LOCK:
+            coll = _pnl_stats["collections"].get(key)
+            if not coll:
+                return
+            tok = (coll.get("tokens") or {}).get(str(token_id))
+            if not tok:
+                return
+            tok["sent_to_main"] = True
+            tok["sent_tx"] = tx_hash
+            save_pnl_stats_local()
+        _sync_pnl_durable_background()
+    except Exception as e:
+        print(f"[pnl] could not record sent token: {e}", flush=True)
+
+
+# ---- OpenSea sales: on-demand fetch, 10-minute cache, never persisted ----
+
+_PNL_SALES_CACHE = {}
+_PNL_SALES_TTL_SECS = 600  # 10 minutes, per spec
+_PNL_SALES_LOCK = threading.Lock()
+
+
+def _opensea_events_for_account(address, opensea_chain, event_type="sale",
+                                max_pages=6, timeout=20):
+    """GET /events/accounts/{address} -- every event of event_type for
+    one account on one chain (v2.30.0). Verified against OpenSea's
+    live v2 API reference (Dec 2026, docs.opensea.io /
+    opensea.readme.io/reference/list_events_by_account and the
+    published OpenAPI spec for this endpoint): event_type and chain
+    are query parameters (event_type is a repeated/array param),
+    pagination is a `next` cursor, and the payload shape is
+    {"asset_events": [...], "next": ...}. Paginates up to max_pages
+    pages. Returns (events_list, error_or_None). Never raises -- a
+    transport error or a non-200 status is reported back as a plain
+    string, so the caller can fail the whole /pnl command instead of
+    rendering a half-filled table."""
+    events = []
+    cursor = None
+    for _ in range(max_pages):
+        path = (f"/events/accounts/{address}?event_type={event_type}"
+                f"&chain={opensea_chain}&limit=50")
+        if cursor:
+            path += f"&next={quote(str(cursor))}"
+        status, data, _raw = _opensea_request("GET", path, timeout=timeout)
+        if status != 200 or not isinstance(data, dict):
+            return events, f"OpenSea events lookup failed (status {status})"
+        events.extend(data.get("asset_events") or [])
+        cursor = data.get("next")
+        if not cursor:
+            break
+    return events, None
+
+
+def _pnl_cached_sales_for_account(address, opensea_chain):
+    """10-minute in-memory cache around _opensea_events_for_account
+    (v2.30.0 spec), so repeated /pnl taps in a row do not hammer the
+    API. Never written to disk -- a request-rate guard only, not a
+    data store (sale data is never persisted, see the module header
+    comment above). Returns (events, error) same shape as the fetch."""
+    key = (str(address).lower(), opensea_chain)
+    now = time.monotonic()
+    with _PNL_SALES_LOCK:
+        hit = _PNL_SALES_CACHE.get(key)
+        if hit and now - hit[0] < _PNL_SALES_TTL_SECS:
+            return hit[1], None
+    events, err = _opensea_events_for_account(address, opensea_chain)
+    if err:
+        return [], err
+    with _PNL_SALES_LOCK:
+        _PNL_SALES_CACHE[key] = (now, events)
+    return events, None
+
+
+def _parse_sale_event(ev):
+    """One OpenSea v2 'sale' asset_event -> {"contract": lowercase
+    hex, "token_id": str, "price_wei": int, "symbol": str, "date":
+    iso8601 str or None, "tx": str or None} -- or None when the event
+    cannot be read (wrong event_type, missing nft/payment data, or a
+    shape this parser does not recognise). Tries the couple of key
+    layouts OpenSea's v2 events have used (nft.identifier /
+    nft.contract is the current one; a couple of older/alternate
+    keys are tried too) so a minor field-name drift turns into
+    "ignore this one event", never a crash -- the spec requires the
+    same outcome (ignore, debug log, never crash) for a sale that
+    just does not match a minted token, and an unparsable event gets
+    exactly that outcome too. Never raises."""
+    try:
+        if not isinstance(ev, dict):
+            return None
+        if ev.get("event_type") != "sale":
+            return None
+        nft = ev.get("nft") or ev.get("asset") or {}
+        contract = (nft.get("contract") or nft.get("contract_address")
+                    or ev.get("contract_address") or "")
+        token_id = (nft.get("identifier") if nft.get("identifier") is not None
+                    else nft.get("token_id"))
+        if not contract or token_id is None:
+            return None
+        payment = ev.get("payment") or {}
+        price_raw = payment.get("quantity")
+        if price_raw is None:
+            return None
+        price_wei = int(price_raw)
+        symbol = payment.get("symbol") or "ETH"
+        closing = ev.get("closing_date")
+        if closing is None:
+            closing = ev.get("event_timestamp")
+        date_iso = None
+        if closing is not None:
+            try:
+                date_iso = datetime.fromtimestamp(
+                    float(closing), tz=timezone.utc).isoformat()
+            except Exception:
+                date_iso = str(closing)
+        tx = ev.get("transaction") or ev.get("transaction_hash")
+        return {"contract": str(contract).lower(), "token_id": str(token_id),
+                "price_wei": price_wei, "symbol": symbol,
+                "date": date_iso, "tx": tx}
+    except Exception:
+        return None
+
+
+def _pnl_fetch_sales_for_collections(keys):
+    """Sales for exactly the given collection keys (v2.30.0),
+    fetched on demand -- call only from inside a /pnl command, never
+    from a background loop. Matches a sale to a minted token strictly
+    by (chain, contract, token id); a sale whose token id is not in
+    that contract's minted set is ignored (one debug print, never
+    counted, never a crash). Returns (sales_by_key, error); error is
+    a plain string on ANY OpenSea failure, so the caller fails the
+    whole command cleanly instead of rendering a half-filled table.
+    Never raises."""
+    sales_by_key = {}
+    collections = _pnl_stats["collections"]
+    wanted = {}
+    for key in keys:
+        coll = collections.get(key)
+        if not coll:
+            continue
+        chain = coll.get("chain")
+        api_chain = (OPENSEA_LISTING_CHAINS.get(chain) or {}).get("opensea_api_chain")
+        if not api_chain:
+            continue
+        addrs = {(t.get("addr") or "").lower()
+                 for t in (coll.get("tokens") or {}).values() if t.get("addr")}
+        for addr in addrs:
+            wanted.setdefault((addr, api_chain), set()).add(key)
+    for (addr, api_chain), rel_keys in wanted.items():
+        events, err = _pnl_cached_sales_for_account(addr, api_chain)
+        if err:
+            return {}, err
+        for ev in events:
+            parsed = _parse_sale_event(ev)
+            if parsed is None:
+                continue
+            for key in rel_keys:
+                coll = collections.get(key)
+                if not coll or (coll.get("contract") or "").lower() != parsed["contract"]:
+                    continue
+                if parsed["token_id"] not in (coll.get("tokens") or {}):
+                    print(f"[pnl-debug] ignoring sale for "
+                          f"{coll.get('contract')}#{parsed['token_id']} "
+                          f"-- not in this bot's minted set", flush=True)
+                    continue
+                sales_by_key.setdefault(key, {})[parsed["token_id"]] = parsed
+    return sales_by_key, None
+
+
+# ---- aggregation + formatting ----
+
+def _pnl_symbol_for_chain(chain):
+    return CHAINS.get(chain, {}).get("symbol", "ETH")
+
+
+def _pnl_fmt_eth(wei, symbol="ETH"):
+    try:
+        amt = Web3.from_wei(int(round(wei)), "ether")
+    except Exception:
+        amt = Decimal(0)
+    return f"{amt:.4f} {symbol}"
+
+
+def _pnl_collection_label(coll):
+    chain = coll.get("chain")
+    name = coll.get("name") or _short_addr(coll.get("contract"))
+    cname = CHAINS.get(chain, {}).get("name", chain)
+    return f"{name} ({cname})"
+
+
+def _pnl_matches_query(coll, query):
+    q = (query or "").strip().lower()
+    if not q:
+        return False
+    contract = (coll.get("contract") or "").lower()
+    name = (coll.get("name") or "").lower()
+    q_bare = q[2:] if q.startswith("0x") else q
+    c_bare = contract[2:] if contract.startswith("0x") else contract
+    return q == contract or (c_bare and q_bare == c_bare) or (name and q in name)
+
+
+def _pnl_collection_totals(coll, sales_for_coll):
+    """(minted, sold, sent, holding, unknown_gas, cost_wei,
+    proceeds_wei, profit_wei_or_None) for one collection.
+    sales_for_coll: {token_id_str: parsed_sale_dict}, already matched
+    by (chain, contract, token id). holding = minted - sold - sent,
+    exactly per spec. Cost/proceeds/profit are computed ONLY over
+    tokens with a KNOWN gas cost: a pre-v2.30.0 mint with no recorded
+    gas cost is excluded from profit totals entirely (both its cost
+    and, if it ever sold, its proceeds), so "Profit = Sold - Cost"
+    always holds over the exact same subset of tokens those two
+    lines describe -- never a number that mixes known and unknown
+    mints. profit_wei is None only when EVERY token's gas cost is
+    unknown (cost is then genuinely "n/a", not just small). Pure,
+    never raises on bad input (a missing/odd field just contributes
+    0)."""
+    tokens = coll.get("tokens") or {}
+    minted = len(tokens)
+    sold = sum(1 for tid in tokens if tid in sales_for_coll)
+    sent = sum(1 for t in tokens.values() if t.get("sent_to_main"))
+    holding = minted - sold - sent
+    unknown_gas = sum(1 for t in tokens.values() if not t.get("gas_known"))
+    cost_wei = 0
+    proceeds_wei = 0
+    for tid, t in tokens.items():
+        if not t.get("gas_known"):
+            continue
+        cost_wei += t.get("gas_cost_wei") or 0
+        sale = sales_for_coll.get(tid)
+        if sale:
+            proceeds_wei += sale["price_wei"]
+    known_count = minted - unknown_gas
+    profit_wei = (proceeds_wei - cost_wei) if known_count else None
+    return {"minted": minted, "sold": sold, "sent": sent, "holding": holding,
+            "unknown_gas": unknown_gas, "cost_wei": cost_wei,
+            "proceeds_wei": proceeds_wei, "profit_wei": profit_wei}
+
+
+def _pnl_collection_lines(coll, totals):
+    """The ZyPer-style block for one collection, modelled on the
+    spec's own example. A collection with 0 sales still lists, with
+    holding count and cost only (no Sold/Profit lines) -- per spec.
+    A collection whose every mint has unknown gas shows cost as
+    literal "n/a" and stops there (cost/profit cannot be computed at
+    all)."""
+    sym = _pnl_symbol_for_chain(coll.get("chain"))
+    lines = [_pnl_collection_label(coll),
+             f"Minted {totals['minted']} \u00b7 Sold {totals['sold']} \u00b7 "
+             f"Holding {totals['holding']}"
+             + (f" \u00b7 Sent {totals['sent']}" if totals["sent"] else "")]
+    if totals["unknown_gas"] == totals["minted"]:
+        lines.append("Mint cost n/a (no recorded gas cost -- pre-v2.30.0 mints)")
+        return lines
+    lines.append(f"Mint cost {_pnl_fmt_eth(totals['cost_wei'], sym)} "
+                 f"(gas only, the mints were free)")
+    if totals["sold"] == 0:
+        return lines
+    lines.append(f"Sold {_pnl_fmt_eth(totals['proceeds_wei'], sym)}")
+    profit = totals["profit_wei"] or 0
+    sign = "+" if profit >= 0 else ""
+    pct = (f"{(100 * profit / totals['cost_wei']):+.1f}%"
+           if totals["cost_wei"] else "-")
+    lines.append(f"Profit {sign}{_pnl_fmt_eth(profit, sym)} ({pct})")
+    return lines
+
+
+def _pnl_token_sort_key(tid):
+    try:
+        return (0, int(tid))
+    except Exception:
+        return (1, str(tid))
+
+
+def _pnl_detail_text(coll, sales_for_coll):
+    """/pnl <query> for one matched collection: every minted token id
+    with its status (sold / holding / sent to main wallet), sale
+    price and date per sold token, then the same totals block."""
+    totals = _pnl_collection_totals(coll, sales_for_coll)
+    sym = _pnl_symbol_for_chain(coll.get("chain"))
+    lines = [_pnl_collection_label(coll), f"Contract {coll.get('contract')}", ""]
+    tokens = coll.get("tokens") or {}
+    for tid in sorted(tokens, key=_pnl_token_sort_key):
+        tok = tokens[tid]
+        sale = sales_for_coll.get(tid)
+        if sale:
+            price = _pnl_fmt_eth(sale["price_wei"], sale.get("symbol") or sym)
+            when = f" on {sale['date'][:10]}" if sale.get("date") else ""
+            lines.append(f"#{tid}  sold {price}{when}")
+        elif tok.get("sent_to_main"):
+            lines.append(f"#{tid}  sent to main wallet")
+        else:
+            lines.append(f"#{tid}  holding")
+    lines.append("")
+    lines.extend(_pnl_collection_lines(coll, totals))
+    if totals["unknown_gas"]:
+        lines.append("")
+        lines.append(f"{totals['unknown_gas']} of these mints have no "
+                     f"recorded gas cost (pre-v2.30.0) and are excluded "
+                     f"from the cost/profit above.")
+    return "\n".join(lines)
+
+
+PNL_TOP_N = 10
+
+
+def _pnl_footer_lines(unknown_total):
+    # (v2.30.0) The spec's exact footnote wording, literal: "N mints
+    # have no recorded gas cost (pre-v2.30.0) and are excluded from
+    # profit." -- kept word-for-word, including for N == 1.
+    lines = []
+    if unknown_total:
+        lines.append(f"{unknown_total} mints have no recorded gas cost "
+                     f"(pre-v2.30.0) and are "
+                     f"excluded from profit.")
+    lines.append("Only this bot's own mint wallets are watched -- a sale "
+                 "made straight from your main wallet is not included.")
+    lines.append("Synced to a durable store outside this server."
+                 if _github_configured() else
+                 "Local only -- set GITHUB_TOKEN/GITHUB_REPO to survive "
+                 "a server wipe (see README).")
+    return lines
+
+
+def _pnl_summary_text(collections, sales_by_key):
+    """/pnl with no args: overall totals, then up to the 10 most
+    profitable collections (profit descending; collections with no
+    computable profit sort last), then how many more exist."""
+    rows = []
+    total_minted = total_sold = total_sent = total_holding = 0
+    total_unknown = 0
+    by_symbol = {}
+    for key, coll in collections.items():
+        totals = _pnl_collection_totals(coll, sales_by_key.get(key, {}))
+        if totals["minted"] == 0:
+            continue
+        total_minted += totals["minted"]
+        total_sold += totals["sold"]
+        total_sent += totals["sent"]
+        total_holding += totals["holding"]
+        total_unknown += totals["unknown_gas"]
+        sym = _pnl_symbol_for_chain(coll.get("chain"))
+        agg = by_symbol.setdefault(sym, {"cost": 0, "proceeds": 0, "known": False})
+        agg["cost"] += totals["cost_wei"]
+        agg["proceeds"] += totals["proceeds_wei"]
+        if totals["profit_wei"] is not None:
+            agg["known"] = True
+        rows.append((key, coll, totals))
+    rows.sort(key=lambda r: (r[2]["profit_wei"] is None, -(r[2]["profit_wei"] or 0)))
+
+    lines = [f"Overall: minted {total_minted} \u00b7 sold {total_sold} \u00b7 "
+             f"holding {total_holding}"
+             + (f" \u00b7 sent {total_sent}" if total_sent else "")]
+    for sym, agg in sorted(by_symbol.items()):
+        if not agg["known"]:
+            continue
+        profit = agg["proceeds"] - agg["cost"]
+        sign = "+" if profit >= 0 else ""
+        pct = f"{(100 * profit / agg['cost']):+.1f}%" if agg["cost"] else "-"
+        lines.append(f"Cost {_pnl_fmt_eth(agg['cost'], sym)} \u00b7 "
+                     f"Sold {_pnl_fmt_eth(agg['proceeds'], sym)} \u00b7 "
+                     f"Profit {sign}{_pnl_fmt_eth(profit, sym)} ({pct})")
+
+    shown = rows[:PNL_TOP_N]
+    for _key, coll, totals in shown:
+        lines.append("")
+        lines.extend(_pnl_collection_lines(coll, totals))
+    if len(rows) > PNL_TOP_N:
+        extra = len(rows) - PNL_TOP_N
+        lines.append("")
+        lines.append(f"...and {extra} more collection{'s' if extra != 1 else ''} "
+                     f"(use /pnl <name> for one)")
+    lines.append("")
+    lines.extend(_pnl_footer_lines(total_unknown))
+    return "\n".join(lines)
+
+
+def _pnl_report(query=None):
+    """The /pnl reply (v2.30.0). READ-ONLY: nothing in this function
+    or anything it calls touches the fire path, pre-signing, fund
+    movement, listings, or the double-mint guard -- it only ever
+    reads _pnl_stats and OpenSea. On-demand OpenSea fetch only, run
+    exactly once per /pnl tap (never from a background loop). Never
+    raises; an OpenSea failure returns the plain error line the spec
+    asks for, never a half-filled table, and never a crash."""
+    try:
+        with _PNL_LOCK:
+            collections = {k: dict(v, tokens=dict(v.get("tokens") or {}))
+                           for k, v in _pnl_stats["collections"].items()}
+        collections = {k: c for k, c in collections.items()
+                       if c.get("tokens")}
+        if not collections:
+            return "No finished mints yet -- /pnl has nothing to show."
+
+        if query:
+            matches = [(k, c) for k, c in collections.items()
+                       if _pnl_matches_query(c, query)]
+            if not matches:
+                return (f"No collection matches '{query}'. Use /pnl with no "
+                        f"args to see every collection's name.")
+            if len(matches) > 1:
+                names = ", ".join(_pnl_collection_label(c) for _, c in matches[:10])
+                return (f"'{query}' matches {len(matches)} collections: "
+                        f"{names}. Be more specific.")
+            key, coll = matches[0]
+            sales_by_key, err = _pnl_fetch_sales_for_collections([key])
+            if err:
+                return "OpenSea sales check failed, try again"
+            return _pnl_detail_text(coll, sales_by_key.get(key, {}))
+
+        sales_by_key, err = _pnl_fetch_sales_for_collections(list(collections))
+        if err:
+            return "OpenSea sales check failed, try again"
+        return _pnl_summary_text(collections, sales_by_key)
+    except Exception as e:
+        print(f"[pnl] /pnl failed to build a report: {e}", flush=True)
+        return "OpenSea sales check failed, try again"
+
+
+async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.30.0) /pnl [name|contract|part of a name] -- ZyPer-style
+    profit & loss per collection. Owner-only, read-only, on-demand
+    (no background polling) -- same shape as /winrate and /listings.
+    Run in a thread: it can make OpenSea HTTP calls, which must never
+    block the event loop other jobs rely on."""
+    if not await _owner_only(update):
+        return
+    query = " ".join(context.args) if context.args else None
+    text = await asyncio.to_thread(_pnl_report, query)
+    await update.message.reply_text(text)
+
+
+
+# ---------------------------------------------------------------- copy minting (v2.31.0)
+# /copy <wallet>: watch a wallet (free-only by default) and copy its
+# mints -- a copy is a normal job whose contract came from a watched
+# wallet instead of the owner typing it. Reuses the SAME preview,
+# free-only guard, double-mint guard and funding check every typed
+# job already goes through (arm_job, unchanged), and the SAME
+# pre-sign + fire path (run_job_guarded, unchanged) -- this section
+# never touches the fire path, pre-signing, approvals, fund
+# movement, listings, or the double-mint guard itself; it only ever
+# calls arm_job the way cmd_mint_oneline already does.
+#
+# Storage: mintbot_stats/copy.json, next to winrate.json and
+# pnl.json, synced through the exact same GitHub durable-store
+# mechanism those two already use (GITHUB_TOKEN / GITHUB_REPO /
+# GITHUB_BRANCH -- no new env var, no second sync mechanism).
+#
+# Finding copies: GET /events/accounts/{address} on OpenSea's API v2
+# (the same endpoint /pnl already uses for sales -- see
+# _opensea_events_for_account above), asking for event_type=transfer
+# AND event_type=mint together. Verified live against OpenSea's
+# current API reference during this build (Dec 2026:
+# opensea.readme.io/reference/list_events_by_account, and the
+# opensea-sdk repo's developerDocs/api-reference.md "Event
+# endpoints" section, which documents event_type as including a
+# dedicated "mint" type IN ADDITION TO "transfer" on this exact
+# account-events endpoint -- a change from the sales-only shape
+# /pnl's v2.30.0 build checked). This build asks for both, so a mint
+# is recognised whichever shape OpenSea answers with for a given
+# chain: a dedicated event_type == "mint", or an event_type ==
+# "transfer" whose from_address is the zero address -- never assumed
+# from memory, and never just reusing /pnl's sale-only call. Only
+# the six chains in OPENSEA_LISTING_CHAINS (== CHAINS) are polled;
+# any other chain is impossible here since nothing outside those six
+# can be watched in the first place.
+_copy_stats = {"watchlist": {}, "copied": [], "skips": []}
+_COPY_LOCK = threading.Lock()
+COPY_STATS_FILE = os.path.join(_JOBS_DIR, "copy.json")
+# Deliberately NOT an env-configurable path (same reasoning as
+# GITHUB_PNL_PATH above) -- no new configuration surface.
+GITHUB_COPY_PATH = "mintbot_stats/copy.json"
+COPY_WATCHLIST_MAX = 10
+COPY_SKIPS_MAX = 20
+COPY_POLL_INTERVAL_SECS = 180  # ~3 minutes per watched wallet, per spec
+COPY_POLL_STAGGER_SECS = 15    # spread wallets out within one cycle
+COPY_429_BACKOFF_SECS = 120    # back off on a 429 instead of retrying tight
+COPY_BREAK_THRESHOLD = 3       # consecutive full failures before the one "watch broke" message
+
+
+def _copy_default():
+    return {"watchlist": {}, "copied": [], "skips": []}
+
+
+def load_copy_stats():
+    """Local file, else the durable store's copy (a fresh server),
+    else empty -- same shape as load_pnl_stats / load_winrate_stats.
+    Never raises."""
+    global _copy_stats
+    if os.path.exists(COPY_STATS_FILE):
+        try:
+            with open(COPY_STATS_FILE) as f:
+                loaded = json.load(f)
+            for k in ("watchlist", "copied", "skips"):
+                loaded.setdefault(k, _copy_default()[k])
+            _copy_stats = loaded
+            return
+        except Exception as e:
+            print(f"[copy] local copy.json unreadable, trying the "
+                  f"durable store: {e}", flush=True)
+    remote = _github_get_copy()
+    if remote is not None:
+        _sha, data = remote
+        if isinstance(data, dict):
+            for k in ("watchlist", "copied", "skips"):
+                data.setdefault(k, _copy_default()[k])
+            _copy_stats = data
+            try:
+                save_copy_stats_local()
+            except Exception:
+                pass
+            print("[copy] loaded from the durable store (no local "
+                  "copy.json -- fresh server)", flush=True)
+            return
+    print("[copy] starting from zero (no local file, durable store "
+          "unreachable or not configured)", flush=True)
+
+
+def save_copy_stats_local():
+    """Atomic local write. Never raises on its own, same discipline
+    as winrate's/pnl's stats."""
+    _atomic_write_json(COPY_STATS_FILE, _copy_stats)
+
+
+def _github_get_copy():
+    """(sha, parsed_dict) of the durable copy file, or None when not
+    configured, unreachable, or the file does not exist yet. Reuses
+    the exact same Contents-API helper winrate's and pnl's durable
+    sync use -- no second sync mechanism. Never raises."""
+    if not _github_configured():
+        return None
+    status, data = _github_api_request(
+        "GET", f"{GITHUB_COPY_PATH}?ref={GITHUB_BRANCH}")
+    if status != 200 or not isinstance(data, dict) or "content" not in data:
+        return None
+    try:
+        content_ = base64.b64decode(data["content"]).decode("utf-8")
+        return data.get("sha"), json.loads(content_)
+    except Exception as e:
+        print(f"[copy] could not decode the durable store's content: "
+              f"{e}", flush=True)
+        return None
+
+
+def _github_put_copy(stats_obj):
+    """Write stats_obj to the durable store, same shape as
+    _github_put_pnl / _github_put_stats. Never raises; logs the
+    outcome either way."""
+    if not _github_configured():
+        return False
+    existing = _github_get_copy()
+    sha = existing[0] if existing else None
+    body = {
+        "message": "mintbot: update copy-mint stats",
+        "content": base64.b64encode(
+            json.dumps(stats_obj, indent=2).encode()).decode(),
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    status, _resp = _github_api_request("PUT", GITHUB_COPY_PATH, body=body)
+    if status in (200, 201):
+        print("[copy] synced to the durable store", flush=True)
+        return True
+    print(f"[copy] durable sync failed (status {status}); the local "
+          f"copy still has the current data and the next change "
+          f"will try again", flush=True)
+    return False
+
+
+def _sync_copy_durable_background():
+    """Fire-and-forget durable sync, off the event loop -- same shape
+    as _sync_winrate_durable_background / _sync_pnl_durable_background.
+    No-op when not configured."""
+    if not _github_configured():
+        return
+    with _COPY_LOCK:
+        snapshot = json.loads(json.dumps(_copy_stats))
+    threading.Thread(target=_github_put_copy, args=(snapshot,),
+                     daemon=True).start()
+
+
+def _copy_is_bot_wallet(address):
+    """True when address is one of this bot's own mint wallets (the
+    loop-prevention check: a watched wallet that is also a bot
+    wallet must never cause a loop). Never raises."""
+    try:
+        low = (address or "").lower()
+        return low in {w["address"].lower() for w in load_wallets()}
+    except Exception:
+        return False
+
+
+def _copy_add_wallet(address, mode="free", max_eth=None):
+    """/copy's core logic: validate, loop-check, cap-check, then add
+    or update the watchlist entry. Returns (ok, message). Shared by
+    cmd_copy (typed) and nothing else needing a second implementation
+    -- the button Add-wallet flow also calls cmd_copy itself (see
+    _awaiting_text_router), not a copy of this."""
+    try:
+        addr_cs = Web3.to_checksum_address(address)
+    except Exception:
+        return False, "That does not look like a valid wallet address (0x + 40 hex chars)."
+    low = addr_cs.lower()
+    if _copy_is_bot_wallet(addr_cs):
+        return False, ("That is one of this bot's own mint wallets -- watching "
+                       "it would copy the bot's own mints back at itself "
+                       "(loop guard). Not added.")
+    with _COPY_LOCK:
+        wl = _copy_stats["watchlist"]
+        is_new = low not in wl
+        if is_new and len(wl) >= COPY_WATCHLIST_MAX:
+            return False, (f"Watchlist is full ({COPY_WATCHLIST_MAX} wallets max "
+                           f"in v1). /uncopy one first.")
+        entry = {
+            "address": addr_cs,
+            "mode": mode,
+            "max_price_wei": None,
+            "added": wl.get(low, {}).get("added") or datetime.now(timezone.utc).isoformat(),
+            "last_polled_after": wl.get(low, {}).get("last_polled_after")
+                                 or int(time.time()),
+        }
+        if mode == "paid":
+            entry["max_price_wei"] = str(int(Web3.to_wei(max_eth, "ether")))
+        wl[low] = entry
+        save_copy_stats_local()
+    _sync_copy_durable_background()
+    if mode == "paid":
+        return True, (f"Watching {_short_addr(addr_cs)}: paid mode, up to "
+                      f"{max_eth} ETH per mint. Paid copies always park for "
+                      f"/confirm -- they never auto-fire.")
+    return True, f"Watching {_short_addr(addr_cs)}: free mints only."
+
+
+def _copy_remove_wallet(address):
+    """/uncopy's core logic, shared by cmd_uncopy and the Uncopy
+    button on /copylist's screen. Returns (ok, message)."""
+    try:
+        low = Web3.to_checksum_address(address).lower()
+    except Exception:
+        low = str(address or "").lower()
+    with _COPY_LOCK:
+        wl = _copy_stats["watchlist"]
+        if low not in wl:
+            return False, "That wallet is not on the watchlist. See /copylist."
+        removed = wl.pop(low)
+        save_copy_stats_local()
+    _COPY_FAIL_STATE.pop(low, None)
+    _sync_copy_durable_background()
+    return True, f"Stopped watching {_short_addr(removed.get('address') or address)}."
+
+
+def _copy_already_copied(chain, contract, token_id):
+    """Dedup forever, per spec -- this list is never pruned."""
+    want = (chain, (contract or "").lower(), str(token_id))
+    for c in _copy_stats.get("copied") or []:
+        if (c.get("chain"), (c.get("contract") or "").lower(),
+                str(c.get("token_id"))) == want:
+            return True
+    return False
+
+
+def _copy_already_held(chain, contract):
+    """Cheap, local-only proxy for 'this bot's wallets already hold
+    this collection': any job already finished 'done' for this
+    (chain, contract) pair. Deliberately does NOT re-check live
+    on-chain ownership (a /send could move a token out later) -- the
+    poller must stay lightweight and RPC-light, per spec ("short
+    polls only"); /pnl and the NFTs-held screen are the live, heavier
+    source of truth for exactly what MintBot still holds right now.
+    Documented in DELIVERY.md."""
+    want = (contract or "").lower()
+    for job in jobs.values():
+        if job.get("status") != "done":
+            continue
+        if (job.get("chain") or "") != chain:
+            continue
+        if (job.get("contract") or "").lower() != want:
+            continue
+        return True
+    return False
+
+
+def _copy_record_copied(chain, contract, token_id, job_id, watched_wallet):
+    """Record a fired/parked copy for dedup-forever. Never raises --
+    a bookkeeping miss here must never undo a job that already
+    armed."""
+    try:
+        with _COPY_LOCK:
+            _copy_stats.setdefault("copied", []).append({
+                "chain": chain, "contract": contract, "token_id": str(token_id),
+                "job_id": job_id, "watched_wallet": watched_wallet,
+                "at": datetime.now(timezone.utc).isoformat()})
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not record copied mint: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+def _copy_record_skip(chain, contract, wallet, reason):
+    """Record a skip -- copy log ONLY, per the no-spam rule: a skip
+    NEVER sends a Telegram message, it only ever lands here (visible
+    via /copylist). Capped at the last COPY_SKIPS_MAX, oldest
+    dropped first. Never raises."""
+    try:
+        with _COPY_LOCK:
+            skips = _copy_stats.setdefault("skips", [])
+            skips.append({"at": datetime.now(timezone.utc).isoformat(),
+                         "chain": chain, "contract": contract,
+                         "wallet": wallet, "reason": str(reason)[:150]})
+            if len(skips) > COPY_SKIPS_MAX:
+                del skips[:len(skips) - COPY_SKIPS_MAX]
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not record skip: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+def _copylist_text():
+    """The /copylist reply: the watchlist, recent copies, recent
+    skips, and the honest speed limit when the watchlist is empty."""
+    wl = _copy_stats.get("watchlist") or {}
+    lines = []
+    if not wl:
+        lines.append("No wallets watched yet. /copy <wallet address> to start "
+                     "(add 'paid <max ETH>' to also copy paid mints up to a cap).")
+        lines.append("")
+        lines.append("Honest limit: a copy only finds out AFTER the watched "
+                     "wallet minted, so a drop that sells out in seconds will "
+                     "usually be gone before the copy fires. Copy minting is "
+                     "for mints with supply left, allowlist stages and slower "
+                     "drops, not a speed tool.")
+    else:
+        lines.append(f"Watching {len(wl)}/{COPY_WATCHLIST_MAX} wallet(s):")
+        for low, entry in wl.items():
+            mode = entry.get("mode", "free")
+            added = str(entry.get("added") or "?")[:10]
+            if mode == "paid":
+                try:
+                    cap = Web3.from_wei(int(entry.get("max_price_wei") or 0), "ether")
+                except Exception:
+                    cap = "?"
+                mode_txt = f"paid, up to {cap} ETH"
+            else:
+                mode_txt = "free only"
+            lines.append(f"- {_short_addr(entry.get('address') or low)} · "
+                         f"{mode_txt} · added {added}")
+    copied = list(reversed(_copy_stats.get("copied") or []))[:10]
+    if copied:
+        lines.append("")
+        lines.append("Recent copies:")
+        for c in copied:
+            lines.append(f"- job #{c.get('job_id')} · {_chain_name(c.get('chain'))} · "
+                         f"{_short_addr(c.get('contract'))}#{c.get('token_id')} "
+                         f"(from {_short_addr(c.get('watched_wallet'))})")
+    skips = list(reversed(_copy_stats.get("skips") or []))[:10]
+    if skips:
+        lines.append("")
+        lines.append("Recent skips:")
+        for s in skips:
+            lines.append(f"- {_chain_name(s.get('chain'))} "
+                         f"{_short_addr(s.get('contract') or '')} "
+                         f"(from {_short_addr(s.get('wallet') or '')}): "
+                         f"{s.get('reason')}")
+    lines.append("")
+    lines.append("Synced to a durable store outside this server."
+                 if _github_configured() else
+                 "Local only -- set GITHUB_TOKEN/GITHUB_REPO to survive "
+                 "a server wipe (see README).")
+    return "\n".join(lines)
+
+
+async def cmd_copy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/copy <wallet address> [paid [max ETH]] -- watch a wallet,
+    free-only by default. Paid mode is opt-in per wallet and needs a
+    max price; there is no global/default paid cap. Owner-only."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    usage = ("Usage: /copy <wallet address> [paid [max ETH]]\n"
+             "Free mode (default): only free mints from that wallet are copied.\n"
+             "Paid mode: /copy <wallet> paid <max ETH> -- also copies paid mints "
+             "up to that cap; a paid copy always parks for /confirm, never "
+             "auto-fires.")
+    if not args:
+        await update.message.reply_text(usage)
+        return
+    addr = args[0]
+    if not re.fullmatch(r"0x[a-fA-F0-9]{40}", addr):
+        await update.message.reply_text("Wallet must be a 0x address (40 hex chars).\n\n" + usage)
+        return
+    mode = "free"
+    max_eth = None
+    if len(args) > 1:
+        if args[1].lower() != "paid":
+            await update.message.reply_text(usage)
+            return
+        mode = "paid"
+        if len(args) < 3:
+            await update.message.reply_text(
+                "Paid mode needs a max price: /copy <wallet> paid <max ETH>. "
+                "Max is required -- there is no global/default paid cap.")
+            return
+        try:
+            max_eth = Decimal(args[2])
+            if max_eth <= 0:
+                raise ValueError
+        except Exception:
+            await update.message.reply_text("Max ETH must be a positive number.\n\n" + usage)
+            return
+    ok, msg = _copy_add_wallet(addr, mode, max_eth)
+    await update.message.reply_text(msg)
+
+
+async def cmd_copylist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/copylist -- the watchlist, recent copies, recent skips.
+    Owner-only, read-only, like /winrate and /listings."""
+    if not await _owner_only(update):
+        return
+    await update.message.reply_text(_copylist_text())
+
+
+async def cmd_uncopy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/uncopy <wallet address> -- stop watching a wallet."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    if not args:
+        await update.message.reply_text("Usage: /uncopy <wallet address>  (see /copylist)")
+        return
+    ok, msg = _copy_remove_wallet(args[0])
+    await update.message.reply_text(msg)
+
+
+def _parse_mint_transfer_event(ev, watched_address):
+    """One OpenSea v2 account event -> a mint-transfer dict ({chain
+    filled in by the caller, contract, token_id, tx, event_ts}), or
+    None when it is not a mint TO the watched wallet. A mint is
+    either a dedicated event_type == "mint" (see the module comment
+    above for where this was verified), or event_type == "transfer"
+    with from_address the zero address. Defensive, like
+    _parse_sale_event: tries a couple of known key-name variants,
+    never raises, an unrecognised shape is just not a match."""
+    try:
+        if not isinstance(ev, dict):
+            return None
+        etype = ev.get("event_type")
+        if etype not in ("mint", "transfer"):
+            return None
+        frm = str(ev.get("from_address") or "").lower()
+        to = str(ev.get("to_address") or "").lower()
+        if etype == "transfer" and frm != ZERO_ADDRESS.lower():
+            return None
+        if not to or to != (watched_address or "").lower():
+            return None
+        nft = ev.get("nft") or ev.get("asset") or {}
+        contract = (nft.get("contract") or nft.get("contract_address")
+                    or ev.get("contract_address") or "")
+        token_id = (nft.get("identifier") if nft.get("identifier") is not None
+                    else nft.get("token_id"))
+        if not contract or token_id is None:
+            return None
+        ts = ev.get("event_timestamp")
+        return {"contract": str(contract), "token_id": str(token_id),
+                "tx": ev.get("transaction"), "event_ts": ts}
+    except Exception:
+        return None
+
+
+def _copy_poll_one_wallet_sync(entry):
+    """Sync, meant to run in a thread (asyncio.to_thread): one short
+    poll per watched wallet, across the six supported chains only.
+    Returns (candidates, newest_ts, any_ok, any_429). Never raises."""
+    address = entry.get("address")
+    after_ts = entry.get("last_polled_after")
+    candidates = []
+    newest = after_ts or 0
+    any_ok = False
+    any_429 = False
+    for chain_key, cfg in OPENSEA_LISTING_CHAINS.items():
+        if chain_key not in CHAINS:
+            continue
+        api_chain = cfg.get("opensea_api_chain")
+        if not api_chain:
+            continue
+        path = (f"/events/accounts/{address}?event_type=transfer&event_type=mint"
+                f"&chain={api_chain}&limit=50")
+        if after_ts:
+            path += f"&after={int(after_ts)}"
+        try:
+            status, data, _raw = _opensea_request("GET", path, timeout=20)
+        except Exception:
+            status, data = 0, None
+        if status == 429:
+            any_429 = True
+            continue
+        if status != 200 or not isinstance(data, dict):
+            continue
+        any_ok = True
+        for ev in data.get("asset_events") or []:
+            parsed = _parse_mint_transfer_event(ev, address)
+            if parsed is None:
+                continue
+            parsed["chain"] = chain_key
+            candidates.append(parsed)
+            try:
+                newest = max(newest, int(parsed.get("event_ts") or 0))
+            except Exception:
+                pass
+    return candidates, newest, any_ok, any_429
+
+
+async def _copy_consider_candidate(app, entry, cand):
+    """Everything that happens between 'OpenSea says this wallet
+    minted something' and 'a job exists, or a reason it does not'.
+    Runs the SAME checks as a normal job (preflight, free-only
+    guard, double-mint guard via arm_job's own hard block,
+    already-held skip, funding check via arm_job) before anything
+    fires, and arms through the exact same arm_job + run_job_guarded
+    path every typed job uses. Never touches the fire path itself."""
+    chain = cand["chain"]
+    contract = cand["contract"]
+    token_id = cand["token_id"]
+    watched = entry.get("address")
+
+    if _copy_already_copied(chain, contract, token_id):
+        return
+    if _copy_is_bot_wallet(watched):
+        # Re-checked at detection time too, not only at /copy time:
+        # the wallet list can change after a wallet was added to
+        # the watchlist.
+        _copy_record_skip(chain, contract, watched,
+                          "watched wallet is one of this bot's own mint "
+                          "wallets (loop guard)")
+        return
+    if _copy_already_held(chain, contract):
+        _copy_record_skip(chain, contract, watched,
+                          "this bot's wallets already hold this collection")
+        return
+    try:
+        w3 = await asyncio.to_thread(get_w3, chain)
+    except Exception as e:
+        _copy_record_skip(chain, contract, watched,
+                          f"chain unreachable: {_redact_urls_in_text(str(e))[:80]}")
+        return
+    wallets = load_wallets()
+    if not wallets:
+        _copy_record_skip(chain, contract, watched, "no mint wallets configured")
+        return
+    try:
+        check = await asyncio.to_thread(
+            preflight, w3, contract, wallets[0]["address"], 1,
+            chain_name=CHAINS[chain]["name"])
+    except Exception as e:
+        _copy_record_skip(chain, contract, watched,
+                          f"preflight failed: {_redact_urls_in_text(str(e))[:100]}")
+        return
+    if check["problems"]:
+        # Covers the unsupported-mint-method case too (no mint()
+        # selector and no SeaDrop match): skipped quietly, per spec.
+        _copy_record_skip(chain, contract, watched, "; ".join(check["problems"])[:150])
+        return
+    price_wei = check["onchain_price_wei"]
+    mode = entry.get("mode", "free")
+    if price_wei > 0:
+        if mode != "paid":
+            _copy_record_skip(
+                chain, contract, watched,
+                f"paid mint ({Web3.from_wei(price_wei, 'ether')} ETH) skipped "
+                f"-- this wallet is watched free-only")
+            return
+        cap_wei = int(entry.get("max_price_wei") or 0)
+        if price_wei > cap_wei:
+            _copy_record_skip(
+                chain, contract, watched,
+                f"paid mint ({Web3.from_wei(price_wei, 'ether')} ETH) is over "
+                f"the {Web3.from_wei(cap_wei, 'ether')} ETH cap, skipped")
+            return
+    job = {
+        "chain": chain,
+        "contract": Web3.to_checksum_address(contract),
+        "qty": 1,
+        "price_eth": float(Web3.from_wei(price_wei, "ether")) if price_wei else 0.0,
+        "price_wei": "0",
+        "selector": DEFAULT_MINT_SELECTOR,
+        "start_utc": datetime.now(timezone.utc).isoformat(),
+        "wait_open": False,
+        "wallets": None,
+        "status": "scheduled",
+        "autosend": False,
+        "result": "",
+        "max_fee_wei": None,
+        "max_total_wei": None,
+        "tip_wei": None,
+        "sell_target_wei": None,
+        "copy_source": watched,
+    }
+    # arm_job is the SAME entry point cmd_mint_oneline uses: its own
+    # hard block (find_duplicate_jobs) is this feature's double-mint
+    # guard, its own free-only guard parks any paid price, and its
+    # own funding check runs exactly as it does for a typed job. A
+    # string return here means arm_job refused to arm it (closed,
+    # reverting, no funds, or any other preflight problem found a
+    # second time inside arm_job's own re-check) -- treated as a
+    # quiet skip, never a Telegram message, per the no-spam rule.
+    try:
+        text = await arm_job(app, job, OWNER_ID)
+    except Exception as e:
+        _copy_record_skip(chain, contract, watched,
+                          f"arm failed: {_redact_urls_in_text(str(e))[:120]}")
+        return
+    jid = job.get("id")
+    if jid is None:
+        _copy_record_skip(chain, contract, watched, _redact_urls_in_text(str(text))[:150])
+        return
+    _copy_record_copied(chain, contract, token_id, jid, watched)
+    if job.get("status") == "needs-confirm":
+        # No-spam rule (b): one message, the exact price, the
+        # Confirm button -- never auto-fired.
+        try:
+            price_txt = Web3.from_wei(int(job.get("price_wei") or 0), "ether")
+            await app.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(f"👯 Copy from {_short_addr(watched)}: a PAID mint parked as "
+                      f"job #{jid} ({CHAINS[chain]['name']}), {price_txt} ETH. "
+                      f"/confirm {jid} to arm it, or /cancel {jid} to drop it."),
+                reply_markup=InlineKeyboardMarkup([[_btn("✅ Confirm", "confirm", jid)]]))
+        except Exception as e:
+            print(f"[copy] parked-copy message not sent: "
+                  f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+    # A free copy (status "scheduled") sends NOTHING here: run_job's
+    # own quiet fire-result message (no-spam rule (a)) is the only
+    # Telegram message for that case, exactly like a typed job --
+    # an extra "armed" notice here would be a second message the
+    # spec's no-spam rule does not allow.
+
+
+_COPY_FAIL_STATE = {}
+
+
+async def _copy_poll_one_wallet(app, low, entry):
+    """Runs the OpenSea fetch for one wallet in a thread, updates its
+    polling cursor, handles the 'watch broke / recovered' message
+    (no-spam rule (c): one message, then quiet), and considers every
+    candidate found. Returns True on a 429 (caller backs off)."""
+    candidates, newest, any_ok, any_429 = await asyncio.to_thread(
+        _copy_poll_one_wallet_sync, entry)
+    with _COPY_LOCK:
+        cur = _copy_stats["watchlist"].get(low)
+        if cur is not None and newest:
+            cur["last_polled_after"] = newest
+            save_copy_stats_local()
+    st = _COPY_FAIL_STATE.setdefault(low, {"consec_fail": 0, "notified": False})
+    if any_ok:
+        if st["notified"]:
+            try:
+                await app.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=f"✅ Copy watch on {_short_addr(entry.get('address'))} is "
+                         f"reachable again.")
+            except Exception:
+                pass
+        st["consec_fail"] = 0
+        st["notified"] = False
+    else:
+        st["consec_fail"] += 1
+        if st["consec_fail"] >= COPY_BREAK_THRESHOLD and not st["notified"]:
+            st["notified"] = True
+            try:
+                await app.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=(f"⚠️ Copy watch on {_short_addr(entry.get('address'))}: "
+                          f"OpenSea has not answered in {st['consec_fail']} tries. "
+                          f"Still watching quietly -- I'll say when it recovers."))
+            except Exception as e:
+                print(f"[copy] break notice not sent: "
+                      f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+    for cand in candidates:
+        try:
+            await _copy_consider_candidate(app, entry, cand)
+        except Exception as e:
+            print(f"[copy] candidate handling failed: "
+                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+    return any_429
+
+
+async def _copy_poll_loop(app):
+    """The one lightweight poller task (v2.31.0): polls only while
+    the watchlist is non-empty, staggers wallets within each cycle
+    so they are not all hit at once, backs off on a 429 instead of
+    retrying tight, and takes no lock the fire path needs -- it only
+    ever reaches the fire path through arm_job/run_job_guarded, the
+    same door every typed job uses. Short polls only, off the event
+    loop for the actual HTTP work (asyncio.to_thread), so it never
+    slows a mint down or chats during a firing window: a candidate
+    can only ever send ONE of the three allowed messages, from
+    inside _copy_consider_candidate / _copy_poll_one_wallet, never
+    from here."""
+    while True:
+        try:
+            with _COPY_LOCK:
+                wallets = list(_copy_stats["watchlist"].items())
+            if not wallets:
+                await asyncio.sleep(COPY_POLL_INTERVAL_SECS)
+                continue
+            backed_off = False
+            for low, entry in wallets:
+                with _COPY_LOCK:
+                    if low not in _copy_stats["watchlist"]:
+                        continue
+                try:
+                    got_429 = await _copy_poll_one_wallet(app, low, entry)
+                except Exception as e:
+                    print(f"[copy] poll failed for "
+                          f"{_short_addr(entry.get('address'))}: "
+                          f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+                    got_429 = False
+                if got_429:
+                    backed_off = True
+                    await asyncio.sleep(COPY_429_BACKOFF_SECS)
+                else:
+                    await asyncio.sleep(COPY_POLL_STAGGER_SECS)
+            if not backed_off:
+                remaining = COPY_POLL_INTERVAL_SECS - COPY_POLL_STAGGER_SECS * len(wallets)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[copy] poll loop error: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+            await asyncio.sleep(COPY_POLL_INTERVAL_SECS)
+
+
+
 def find_duplicate_jobs(chain, contract, exclude_id=None):
     """Live jobs (scheduled or needs-confirm) for the same contract
     on the same chain. Used by the duplicate warning (v2.16): arming
@@ -6506,6 +7883,86 @@ def _parse_tip_flag(args):
     return value, None
 
 
+# (v2.32.0) Named gas-mode presets, on top of the existing --tip
+# mechanism. AUTO is not in this dict on purpose: it means "no
+# override", i.e. exactly today's existing behaviour (the chain's own
+# priority_fee_gwei default from chains.py) -- resolving it to a
+# number here would just reinvent that default badly.
+#
+# FAST/TURBO/ULTRA each resolve to a tip that is a documented multiple
+# of the CHAIN'S OWN current base fee, read live (via the same
+# eth_feeHistory round trip _fee_fields/_fees_from_history already
+# make on every fire) at the moment the job is built -- never an
+# invented flat gwei number that ignores the chain. A chain with a
+# near-zero base fee (Robinhood, HyperEVM) would multiply out to a
+# near-zero tip, so the result is floored at the chain's own
+# priority_fee_gwei default: a preset is never WORSE than AUTO, only
+# the same or more aggressive.
+#   FAST  : 1x the chain's current base fee.
+#   TURBO : 2x the chain's current base fee.
+#   ULTRA : 4x the chain's current base fee.
+# This resolves ONCE, at job-build time (one-line command or the
+# guided flow's tip step), into a plain wei number stored in the
+# job's EXISTING tip_wei field -- the exact same field a manual --tip
+# already fills. Nothing downstream (_fee_fields, _fees_from_history,
+# the pre-sign path, the free-only guard, the pre-sign cap check) is
+# touched or even aware a preset was involved; this only changes what
+# NUMBER ends up in a field that already existed.
+GAS_MODE_MULTIPLIERS = {"fast": 1, "turbo": 2, "ultra": 4}
+
+
+def _parse_gas_flag(args):
+    """(v2.32.0) Parse --gas <auto|fast|turbo|ultra> from one-line
+    args, same shape and discipline as _parse_tip_flag: a sibling,
+    not a merge. Returns (gas_mode, error); gas_mode is None when
+    --gas was not passed, or when it was passed as "auto" (both mean
+    the same thing: no preset, the chain's own default tip applies,
+    unchanged). An unrecognised value is an error, not a silent
+    ignore."""
+    if "--gas" not in args:
+        return None, None
+    i = args.index("--gas")
+    if i + 1 >= len(args):
+        return None, "--gas needs a value: auto, fast, turbo, or ultra."
+    value = args[i + 1].strip().lower()
+    if value == "auto":
+        return None, None
+    if value not in GAS_MODE_MULTIPLIERS:
+        return None, (f"--gas value '{args[i + 1]}' not recognised. "
+                      f"Use auto, fast, turbo, or ultra.")
+    return value, None
+
+
+async def _resolve_gas_preset(chain_key, gas_mode):
+    """(v2.32.0) Resolve a named gas preset (fast/turbo/ultra -- never
+    called with auto/None, callers leave tip_wei at None for those
+    instead) into a tip in wei, read live off the chain's current
+    base fee via the same fee-history round trip the fire path
+    already makes elsewhere. Returns (tip_wei, error); error is a
+    plain string on failure (chain unreachable, or no base fee in
+    the reply), tip_wei is None then -- the caller refuses to arm the
+    job on error, same discipline as a bad --tip value, rather than
+    silently falling back to a guess. Never raises."""
+    multiplier = GAS_MODE_MULTIPLIERS.get(gas_mode)
+    if multiplier is None:
+        return None, f"Unknown gas mode '{gas_mode}'."
+    try:
+        w3 = await _get_w3_async(chain_key)
+    except Exception as e:
+        return None, (f"Could not reach {CHAINS[chain_key]['name']} to read "
+                      f"its current fee market for --gas {gas_mode}: "
+                      f"{_redact_urls_in_text(str(e))}")
+    try:
+        hist = await asyncio.to_thread(w3.eth.fee_history, 1, "latest")
+        base_fee_wei = int(hist["baseFeePerGas"][-1])
+    except Exception as e:
+        return None, (f"Could not read {CHAINS[chain_key]['name']}'s current "
+                      f"base fee for --gas {gas_mode}: "
+                      f"{_redact_urls_in_text(str(e))}")
+    default_tip_wei = Web3.to_wei(
+        CHAINS[chain_key].get("priority_fee_gwei", 0.1), "gwei")
+    tip_wei = max(int(base_fee_wei * multiplier), int(default_tip_wei))
+    return tip_wei, None
 def _parse_sell_target_flag(args):
     """(v2.25.0) Parse --sell <price> from one-line args: the
     auto-sell target price, in the chain's native token. Sibling to
@@ -6580,9 +8037,15 @@ def _fee_caps_line(job):
                      f"{Web3.from_wei(int(job['max_total_wei']), 'ether')} ETH")
     line = ("\nFee caps: " + ", ".join(parts)) if parts else ""
     if job.get("tip_wei") is not None:
+        # (v2.32.0) gas_mode is informational only (set alongside
+        # tip_wei when a --gas preset, not a manual --tip, produced
+        # the number) -- say which preset it was, same tip_wei either
+        # way.
+        _preset = job.get("gas_mode")
+        _preset_note = f" [gas preset: {_preset.upper()}]" if _preset else ""
         line += (f"\nCustom tip: "
                  f"{Web3.from_wei(int(job['tip_wei']), 'gwei'):.3f} gwei "
-                 f"(overrides the chain default)")
+                 f"(overrides the chain default){_preset_note}")
     if job.get("sell_target_wei") is not None:
         _sym = CHAINS.get(job.get("chain"), {}).get("symbol", "ETH")
         line += (f"\nAuto-sell: list on OpenSea at "
@@ -8911,7 +10374,7 @@ def _send_raw_presigned(w3, raw):
 
 
 # ---------------------------------------------------------------- concurrent fire (v2.16.9)
-# Claude (Nov 2026) found the fire loop still did its slowest work
+# A Nov 2026 review found the fire loop still did its slowest work
 # serially: wallet 2 fired only after wallet 1's mint receipt AND
 # auto-send receipt were both in (12-24s of dead time on Ethereum),
 # and the blocking web3 calls froze the event loop while it waited.
@@ -9429,6 +10892,8 @@ def _late_receipt_check(w3, st):
             st["token_ids"] = token_ids_from_receipt(
                 r, st.get("contract"), st.get("addr"))
             st["token_id"] = st["token_ids"][0] if st["token_ids"] else None
+            # (v2.30.0) /pnl's mint cost: gas only, captured right here.
+            st["gas_cost_wei"] = _receipt_gas_cost_wei(r)
             st["pending_note"] = ""
             print(f"[late-receipt] wallet {st.get('wi')} tx {h} landed "
                   f"(status 1) after its receipt wait", flush=True)
@@ -9978,6 +11443,8 @@ def _wait_wallet_receipt(w3, st):
         st["token_ids"] = token_ids_from_receipt(
             receipt, st.get("contract"), st.get("addr"))
         st["token_id"] = st["token_ids"][0] if st["token_ids"] else None
+        # (v2.30.0) /pnl's mint cost: gas only, captured right here.
+        st["gas_cost_wei"] = _receipt_gas_cost_wei(receipt)
     else:
         st["last_error"] = (
             f"{'pre-signed tx' if st.get('presigned') else 'tx'} "
@@ -12075,7 +13542,11 @@ async def run_job(app, jid):
                     [st["token_id"]] if st.get("token_id") is not None else [])
                 _minted_tokens.append({"wallet": st["wi"], "addr": st["addr"],
                                        "token_ids": [str(t) for t in _ids],
-                                       "tx": st.get("tx_hash")})
+                                       "tx": st.get("tx_hash"),
+                                       # (v2.30.0) /pnl's mint cost: gas only,
+                                       # for the whole wallet entry -- split
+                                       # per token when /pnl records it.
+                                       "gas_cost_wei": st.get("gas_cost_wei")})
         if _minted_tokens:
             job["minted_tokens"] = _minted_tokens
         _mark_finished(job, "done" if any_minted else "failed",
@@ -12156,7 +13627,7 @@ async def run_job(app, jid):
 # ---------------------------------------------------------------- telegram
 
 async def _owner_only(update):
-    """True if the message is from Will. Everyone else gets silence."""
+    """True if the message is from the owner. Everyone else gets silence."""
     user = update.effective_user
     return user is not None and user.id == OWNER_ID
 
@@ -12187,6 +13658,312 @@ def _cancel_kb():
     )
 
 
+# ---------------------------------------------------------------- ABI auto-detect + Merkle proof (v2.32.0)
+# A new way to BUILD a calldata mint call, for the guided flow's
+# contract step and /mintcalldata -- never a new way to fire one.
+# Whatever this section produces (mint_data, a job's selector/args)
+# still goes through the exact same preview + arm_job + free-only
+# guard + double-mint guard + funding check every calldata job
+# already goes through; nothing here touches run_job, the pre-sign
+# gate, or any fire-path function.
+#
+# Lookup order, both free, no API key, per the spec ("explorer API
+# or Sourcify"):
+#   1. Sourcify (sourcify.dev) -- cross-chain, keyless, the same
+#      request shape on every chain. Tried first because it never
+#      needs a chain-specific guess.
+#   2. The chain's own explorer, via the classic Etherscan-shaped
+#      "getabi" endpoint (module=contract&action=getabi) at
+#      chains.py's own "explorer" URL. Blockscout-family explorers
+#      (several of this bot's chains, old and new) serve this for
+#      free with no key; Etherscan-family explorers increasingly
+#      require a key for it (Etherscan's 2023+ "V2" API) -- tried
+#      anyway, since a 401/404/invalid-JSON response from one is
+#      just "not found" here, not a crash, and no key is read from
+#      the environment for it (no new secret).
+# Either step failing, or both failing, means abi=None -- the
+# caller falls back to today's /mintcalldata behaviour exactly, no
+# error shown for this alone.
+def _http_get_json(url, timeout=12):
+    """One GET, parsed as JSON. Returns (status, parsed_or_None, raw);
+    status 0 means the request itself failed (DNS/connect/timeout).
+    Never raises -- mirrors _opensea_request's own contract so every
+    caller here can use the same shape."""
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("User-Agent", MINTBOT_USER_AGENT)
+    req.add_header("Accept", "application/json")
+    try:
+        with urllib.request.build_opener().open(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            try:
+                return r.status, json.loads(raw), raw
+            except Exception:
+                return r.status, None, raw
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            raw = ""
+        return e.code, None, raw
+    except Exception as e:
+        return 0, None, str(e)
+
+
+def _sourcify_fetch_abi(chain_id, address):
+    """Sourcify's own repo API, full match first then partial match
+    (a partial match's bytecode differs in metadata only, the ABI
+    itself is still trustworthy for building a call). Returns the
+    abi list, or None -- never raises."""
+    addr = Web3.to_checksum_address(address)
+    for match in ("full_match", "partial_match"):
+        url = (f"https://repo.sourcify.dev/contracts/{match}/"
+               f"{int(chain_id)}/{addr}/metadata.json")
+        status, data, _raw = _http_get_json(url)
+        if status == 200 and isinstance(data, dict):
+            try:
+                abi = data["output"]["abi"]
+                if isinstance(abi, list) and abi:
+                    return abi
+            except Exception:
+                pass
+    return None
+
+
+def _explorer_fetch_abi(chain_key, address):
+    """The chain's own explorer, classic Etherscan-shaped
+    getabi endpoint. No API key is read from the environment for
+    this (no new secret) -- a response that needs one (an error
+    JSON, an HTML page, a non-list "result") is just treated as
+    "not found", same as a 404. Returns the abi list, or None --
+    never raises."""
+    cfg = CHAINS.get(chain_key) or {}
+    explorer = cfg.get("explorer")
+    if not explorer:
+        return None
+    addr = Web3.to_checksum_address(address)
+    url = f"{explorer}/api?module=contract&action=getabi&address={addr}"
+    status, data, _raw = _http_get_json(url)
+    if status != 200 or not isinstance(data, dict):
+        return None
+    result = data.get("result")
+    if not isinstance(result, str):
+        return None
+    try:
+        abi = json.loads(result)
+    except Exception:
+        return None
+    if isinstance(abi, list) and abi:
+        return abi
+    return None
+
+
+async def _fetch_contract_abi(chain_key, address):
+    """Try Sourcify, then the chain's own explorer, in a thread (both
+    are blocking HTTP calls). Returns (abi, source) where source is
+    "Sourcify" or the chain's explorer host, or (None, None) when
+    neither has it -- the caller's fallback path handles that, this
+    function never raises and never tells the owner anything on its
+    own (silence on failure is the whole point of "no error")."""
+    cfg = CHAINS.get(chain_key) or {}
+    chain_id = cfg.get("chain_id")
+    if chain_id is not None:
+        try:
+            abi = await asyncio.to_thread(_sourcify_fetch_abi, chain_id, address)
+            if abi:
+                return abi, "Sourcify"
+        except Exception:
+            pass
+    try:
+        abi = await asyncio.to_thread(_explorer_fetch_abi, chain_key, address)
+        if abi:
+            return abi, urlparse(cfg.get("explorer") or "").hostname or "the explorer"
+    except Exception:
+        pass
+    return None, None
+
+
+# Names that look like a mint action by themselves, even though they
+# don't literally contain "mint" or "claim" (v2.32.0 spec names mint,
+# claim, publicMint explicitly, "and similarly-shaped functions").
+_MINT_LIKE_EXTRA_NAMES = {"publicsale", "buy", "purchase", "airdropclaim"}
+# Name fragments that make an otherwise mint/claim-shaped name NOT a
+# mint action -- an admin/config call, not something the owner would
+# ever want to fire from a guided mint flow (set the mint price,
+# pause minting, and so on). Checked before the positive match, so
+# "setMintPrice" is excluded even though it contains "mint".
+_MINT_LIKE_EXCLUDE_FRAGMENTS = (
+    "setmint", "pausemint", "unpausemint", "mintprice", "mintenabled",
+    "mintstate", "mintstatus", "mintwindow", "mintsupply", "mintlimit",
+    "mintconfig", "mintphase", "setclaim", "claimstate", "claimenabled",
+    "pauseclaim",
+)
+
+
+def _find_mint_like_functions(abi):
+    """Every state-mutating function in abi whose name looks like a
+    mint action: mint, claim, publicMint, and similarly-shaped names
+    (v2.32.0 spec wording) -- a case-insensitive match on "mint" or
+    "claim" as a substring, or one of a short extra list for names
+    that don't literally say either, minus a short exclude list for
+    admin/config calls that happen to contain "mint"/"claim" without
+    being one. view/pure functions are never included (they cannot
+    change state, so they cannot be what fires a mint). Returns a
+    list of the matching ABI function dicts, in the ABI's own order.
+    Never raises; a malformed abi entry is just skipped."""
+    out = []
+    for entry in abi or []:
+        try:
+            if entry.get("type") != "function":
+                continue
+            if entry.get("stateMutability") in ("view", "pure"):
+                continue
+            name = entry.get("name") or ""
+            lname = name.lower()
+            if any(frag in lname for frag in _MINT_LIKE_EXCLUDE_FRAGMENTS):
+                continue
+            if "mint" in lname or "claim" in lname or lname in _MINT_LIKE_EXTRA_NAMES:
+                out.append(entry)
+        except Exception:
+            continue
+    return out
+
+
+def _abi_fn_signature(fn_abi):
+    """fn(type1,type2,...) -- the exact string selector() hashes."""
+    types = [inp.get("type", "") for inp in (fn_abi.get("inputs") or [])]
+    return f"{fn_abi.get('name', '')}({','.join(types)})"
+
+
+def _abi_fn_label(fn_abi):
+    """Short button label: the function name plus its argument
+    names (not full types -- a button has little room, and the
+    param names are what actually tells the owner apart two
+    same-named-type candidates, e.g. mint(qty) vs mint(amount))."""
+    names = [inp.get("name") or inp.get("type", "?")
+            for inp in (fn_abi.get("inputs") or [])]
+    return f"{fn_abi.get('name', '?')}({', '.join(names)})"
+
+
+# Only these input shapes are auto-encodable without risking a wrong
+# guess (v2.32.0): at most one qty-like integer, at most one
+# Merkle-proof-like bytes32[] array, nothing else. A function with
+# an address parameter (a per-wallet "to"/recipient the bot would
+# have to bake the SAME value into for every wallet, wrong for any
+# wallet but one) or more than one ambiguous integer is listed as a
+# candidate (so the owner can see it exists) but is refused at
+# encode time with a plain message pointing at /mintcalldata's
+# manual calldata instead -- never silently guessed.
+def _abi_classify_inputs(fn_abi):
+    """Returns (qty_index_or_None, proof_index_or_None, ok) for one
+    function's inputs: ok is False the moment any input is NOT one
+    of "a single uint*-type slot" or "a single bytes32[] slot" --
+    the caller must not auto-encode when ok is False. Never raises."""
+    inputs = fn_abi.get("inputs") or []
+    qty_idx = None
+    proof_idx = None
+    for i, inp in enumerate(inputs):
+        t = (inp.get("type") or "")
+        if t.startswith("uint") or t.startswith("int"):
+            if qty_idx is not None:
+                return None, None, False  # more than one integer: ambiguous
+            qty_idx = i
+        elif t == "bytes32[]":
+            if proof_idx is not None:
+                return None, None, False
+            proof_idx = i
+        else:
+            return None, None, False  # address, bytes, string, bool, ... : refuse
+    return qty_idx, proof_idx, True
+
+
+def _abi_encode_mint_call(fn_abi, qty=None, proof=None):
+    """ABI-encode a call to fn_abi with the restricted shape
+    _abi_classify_inputs allows: zero args, a single qty (uint256),
+    a single proof (bytes32[]), or both in whichever order the real
+    ABI declares them. Hand-encoded (head/tail scheme per the
+    Solidity ABI spec) rather than depending on a specific web3.py
+    version's Contract.encodeABI/encode_abi method name, since this
+    shape is simple enough to encode directly and audit here.
+    Returns the full "0x..." calldata string, or raises ValueError
+    on a shape _abi_classify_inputs would have refused (callers must
+    check that first) or a missing required value. Proof entries
+    must already be validated 0x+64-hex bytes32 strings."""
+    qty_idx, proof_idx, ok = _abi_classify_inputs(fn_abi)
+    if not ok:
+        raise ValueError("this function's parameters cannot be auto-filled safely")
+    n_params = len(fn_abi.get("inputs") or [])
+    sel = selector(_abi_fn_signature(fn_abi))
+    if n_params == 0:
+        return sel
+    proof = proof or []
+    head_slots = [None] * n_params
+    tail = ""
+    if qty_idx is not None:
+        if qty is None:
+            raise ValueError("this function needs a quantity, none was given")
+        head_slots[qty_idx] = enc_uint(qty)
+    if proof_idx is not None:
+        offset = n_params * 32
+        head_slots[proof_idx] = enc_uint(offset)
+        tail = enc_uint(len(proof)) + "".join(
+            p[2:].rjust(64, "0").lower() if p.startswith("0x") else p.rjust(64, "0").lower()
+            for p in proof)
+    return sel + "".join(head_slots) + tail
+
+
+# Parameter-name/type hints for a Merkle proof slot, used by the
+# guided flow to decide whether to ask the proof question at all
+# (and by --proof's own validation message).
+def _function_takes_proof(fn_abi):
+    """True when fn_abi has a bytes32[] input -- the standard
+    OpenZeppelin-style Merkle-proof parameter shape. Never raises."""
+    try:
+        return any((inp.get("type") == "bytes32[]")
+                  for inp in (fn_abi.get("inputs") or []))
+    except Exception:
+        return False
+
+
+def _parse_proof_flag(args):
+    """(v2.32.0) Parse --proof <0x..,0x..> from one-line args, same
+    shape and discipline as _parse_tip_flag. Returns (proof_list,
+    error); proof_list is None when --proof was not passed (no
+    proof -- fine for a function that does not need one, an error
+    later if it does). Each value must be a 0x + 64 hex char
+    bytes32; a bad one is an error, not a silent drop."""
+    if "--proof" not in args:
+        return None, None
+    i = args.index("--proof")
+    if i + 1 >= len(args):
+        return None, "--proof needs a comma-separated list of 0x.. values."
+    raw = args[i + 1]
+    values = [v.strip() for v in raw.split(",") if v.strip()]
+    if not values:
+        return None, "--proof needs at least one 0x.. value (or drop the flag)."
+    bad = [v for v in values if not re.fullmatch(r"0x[0-9a-fA-F]{64}", v)]
+    if bad:
+        return None, (f"--proof value '{bad[0]}' is not a bytes32 "
+                      f"(need 0x + 64 hex chars).")
+    return values, None
+
+
+def _parse_fn_flag(args):
+    """(v2.32.0) Parse --fn <name> from one-line args: picks a named
+    candidate when /mintcalldata's ABI auto-detect finds more than
+    one mint-like function (the one-line command's equivalent of the
+    guided flow's candidate buttons -- this command is flag-driven
+    for everything else too, --wallets/--stage/etc., so a flag here
+    instead of a button stays consistent with it). Returns
+    (fn_name, error); fn_name is None when --fn was not passed."""
+    if "--fn" not in args:
+        return None, None
+    i = args.index("--fn")
+    if i + 1 >= len(args):
+        return None, "--fn needs a function name."
+    return args[i + 1], None
+
+
+
 # ---------------------------------------------------------------- calldata mint (v2.20.0)
 # Mint any contract, not just SeaDrop, with calldata the owner
 # supplies himself. Reuses the existing fire path completely: a
@@ -12199,7 +13976,11 @@ def _cancel_kb():
 # same live-send-prep path any other non-SeaDrop job already takes),
 # or the SeaDrop/OpenSea read paths needed to change: they already
 # only ever run for mode "seadrop" / "opensea".
-_CALLDATA_VALUE_FLAGS = ("--wallets", "--max-fee", "--max-total", "--tip")
+_CALLDATA_VALUE_FLAGS = ("--wallets", "--max-fee", "--max-total", "--tip",
+                        # (v2.32.0) --gas (the named preset) and
+                        # --proof (the Merkle proof list) both take
+                        # a value too, same positional-skip rule.
+                        "--gas", "--proof", "--fn")
 _CALLDATA_BOOL_FLAGS = ("--wait-open", "--send")
 
 
@@ -12387,7 +14168,7 @@ async def _arm_calldata_job(app, job, chat_id):
 # NEVER the mint-build endpoint (opensea_build_mint /
 # opensea_check_eligibility), which is limited to 30 calls an hour
 # and is for firing a mint, not checking one. /wlcheck can be run
-# any time, as often as Will wants, without touching that budget.
+# any time, as often as the owner wants, without touching that budget.
 WLCHECK_ICONS = {"eligible": "✅", "ineligible": "❌",
                  "not_live": "⏳", "underfunded": "💸",
                  "unknown": "❓"}
@@ -12494,7 +14275,8 @@ async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = list(context.args or [])
     usage = ("Usage: /mintcalldata <chain> <contract> <calldata hex> "
              "[value_eth] [start] [--wallets 1,2] [--wait-open] [--send] "
-             "[--max-fee <eth>] [--max-total <eth>] [--tip <gwei>]\n"
+             "[--max-fee <eth>] [--max-total <eth>] [--tip <gwei>] "
+             "[--gas <auto|fast|turbo|ultra>] [--proof <0x..,0x..>]\n"
              "value_eth defaults to 0 (free); start defaults to firing right away.\n"
              "Example: /mintcalldata robinhood 0xABC... 0xa0712d6800...0001")
     positional = _split_calldata_positional(args)
@@ -12502,9 +14284,6 @@ async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(usage)
         return
     chain_key, contract, calldata_raw = positional[0].lower(), positional[1], positional[2]
-    value_s = positional[3] if len(positional) > 3 else "0"
-    start_s = positional[4] if len(positional) > 4 else None
-
     if chain_key not in CHAINS:
         await update.message.reply_text(
             f"Unknown chain '{chain_key}'. Available: {', '.join(CHAINS.keys())}")
@@ -12512,10 +14291,114 @@ async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
         await update.message.reply_text("Contract must be a 0x address (40 hex chars).")
         return
-    calldata, err = _validate_calldata_hex(calldata_raw)
-    if err:
-        await update.message.reply_text(err)
-        return
+    if calldata_raw.lower() in ("auto", "detect"):
+        # (v2.32.0) ABI auto-detect: "auto"/"detect" in the calldata
+        # slot is not valid calldata hex anyway (always an error
+        # before this release), so repurposing it as the trigger is
+        # fully additive -- every existing /mintcalldata call with
+        # real calldata hex is completely unaffected. Needs a qty in
+        # the next slot (raw calldata already embeds the quantity;
+        # auto-detect does not have any calldata yet to embed it
+        # in), so value_eth/start both shift one slot later.
+        if len(positional) < 4:
+            await update.message.reply_text(
+                "Usage: /mintcalldata <chain> <contract> auto <qty> "
+                "[value_eth] [start] [--fn <name>] [--proof <0x..,0x..>] "
+                "(plus the usual --wallets/--wait-open/--send/--max-fee/"
+                "--max-total/--tip/--gas)\n"
+                "Example: /mintcalldata robinhood 0xABC... auto 1")
+            return
+        try:
+            qty = int(positional[3])
+            if qty < 1:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Qty must be a whole number, at least 1.")
+            return
+        value_s = positional[4] if len(positional) > 4 else "0"
+        start_s = positional[5] if len(positional) > 5 else None
+        proof_values, proof_err = _parse_proof_flag(args)
+        if proof_err:
+            await update.message.reply_text(proof_err)
+            return
+        fn_name, fn_err = _parse_fn_flag(args)
+        if fn_err:
+            await update.message.reply_text(fn_err)
+            return
+        await update.message.reply_text(
+            f"Looking up {contract}'s ABI (Sourcify / the chain's explorer)...")
+        abi, abi_source = await _fetch_contract_abi(chain_key, contract)
+        candidates = _find_mint_like_functions(abi) if abi else []
+        if not candidates:
+            # (v2.32.0 spec) "If no ABI is found, fall back to
+            # today's /mintcalldata behaviour exactly, no error" --
+            # but there is no calldata to fall back to here (the
+            # user asked for "auto" specifically), so this says so
+            # plainly rather than guessing.
+            await update.message.reply_text(
+                "No verified ABI found (or none of its functions look "
+                "like a mint) for this contract -- auto-detect can't "
+                "help here. Use /mintcalldata with the exact calldata "
+                "hex instead.")
+            return
+        if fn_name:
+            matches = [c for c in candidates
+                      if (c.get("name") or "").lower() == fn_name.lower()]
+            if not matches:
+                names = ", ".join(sorted({c.get("name") or "?" for c in candidates}))
+                await update.message.reply_text(
+                    f"'{fn_name}' is not one of this contract's "
+                    f"mint-like functions ({abi_source}). "
+                    f"Candidates: {names}")
+                return
+            chosen = matches[0]
+        elif len(candidates) == 1:
+            chosen = candidates[0]
+        else:
+            names = ", ".join(sorted({c.get("name") or "?" for c in candidates}))
+            await update.message.reply_text(
+                f"Found {len(candidates)} mint-like functions on this "
+                f"contract ({abi_source}): {names}. Add --fn <name> to "
+                f"pick one.")
+            return
+        qty_idx, proof_idx, ok = _abi_classify_inputs(chosen)
+        if not ok:
+            await update.message.reply_text(
+                f"{_abi_fn_label(chosen)}'s parameters can't be "
+                f"auto-filled safely (e.g. a per-wallet address) -- "
+                f"use /mintcalldata with the exact calldata hex instead.")
+            return
+        if proof_idx is not None and not proof_values:
+            await update.message.reply_text(
+                f"{_abi_fn_label(chosen)} needs a Merkle proof -- add "
+                f"--proof <0x..,0x..> and try again.")
+            return
+        if proof_idx is None and proof_values:
+            await update.message.reply_text(
+                f"{_abi_fn_label(chosen)} does not take a proof "
+                f"parameter -- drop --proof and try again.")
+            return
+        try:
+            calldata = _abi_encode_mint_call(chosen, qty=qty, proof=proof_values)
+        except ValueError as e:
+            await update.message.reply_text(f"Could not build the call: {e}")
+            return
+        await update.message.reply_text(
+            f"Detected {_abi_fn_label(chosen)} via {abi_source}. Built "
+            f"calldata {calldata[:10]}... -- continuing exactly like a "
+            f"normal /mintcalldata job (same preview, same guards).")
+    else:
+        value_s = positional[3] if len(positional) > 3 else "0"
+        start_s = positional[4] if len(positional) > 4 else None
+        calldata, err = _validate_calldata_hex(calldata_raw)
+        if err:
+            await update.message.reply_text(err)
+            return
+        # (v2.32.0) The manual-calldata path has no separate qty of
+        # its own (the quantity is already baked into the calldata
+        # the owner supplied) -- unchanged from every release before
+        # this one.
+        qty = 1
     value_wei, err = _validate_calldata_value(value_s)
     if err:
         await update.message.reply_text(err)
@@ -12536,11 +14419,32 @@ async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if tip_err:
         await update.message.reply_text(tip_err)
         return
+    gas_mode, gas_err = _parse_gas_flag(args)
+    if gas_err:
+        await update.message.reply_text(gas_err)
+        return
+    if tip_wei is None and gas_mode is not None:
+        # (v2.32.0) --tip wins when both are given (checked above:
+        # tip_wei is already set from --tip if it was passed, so this
+        # branch only runs when --tip was absent). AUTO/no --gas never
+        # reaches here (_parse_gas_flag returns None for both).
+        tip_wei, gas_resolve_err = await _resolve_gas_preset(chain_key, gas_mode)
+        if gas_resolve_err:
+            await update.message.reply_text(gas_resolve_err)
+            return
     if _tip_exceeds_fee_cap(tip_wei, max_fee_wei):
+        # (v2.32.0) tip_wei may have come from --gas, not --tip, so
+        # args may not contain "--tip" at all -- describe whichever
+        # one actually produced this tip instead of indexing a flag
+        # that might not be there.
+        tip_desc = (f"--tip {args[args.index('--tip') + 1]}"
+                   if "--tip" in args
+                   else f"--gas {gas_mode} (resolved to "
+                        f"{Web3.from_wei(int(tip_wei), 'gwei'):.3f})")
         await update.message.reply_text(
-            f"--tip {args[args.index('--tip') + 1]} gwei would already be "
-            f"above --max-fee on its own (before any base fee is even "
-            f"added). NOT armed -- raise --max-fee or lower --tip.")
+            f"{tip_desc} gwei would already be above --max-fee on its "
+            f"own (before any base fee is even added). NOT armed -- "
+            f"raise --max-fee or lower --tip/--gas.")
         return
     # (v2.25.0) Auto-sell target price, with the required per-chain
     # support refusal -- Malfoid's spec requires a clear refusal
@@ -12580,7 +14484,11 @@ async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
     job = {
         "chain": chain_key,
         "contract": contract_cs,
-        "qty": 1,
+        # (v2.32.0) ABI auto-detect has a real, separate qty (the
+        # positional argument it was given, baked into the encoded
+        # call) -- the manual-calldata path keeps qty=1 exactly as
+        # every release before this one, see the branch above.
+        "qty": qty,
         "price_eth": float(Web3.from_wei(value_wei, "ether")),
         "price_wei": str(value_wei),
         "selector": DEFAULT_MINT_SELECTOR,
@@ -12596,6 +14504,11 @@ async def cmd_mintcalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "max_total_wei": max_total_wei,
         "tip_wei": tip_wei,
         "sell_target_wei": sell_target_wei,
+        # (v2.32.0) Informational only -- the fire path reads
+        # tip_wei, never this field. Recorded purely so the armed
+        # message / job views can say which preset (if any) produced
+        # the tip.
+        "gas_mode": gas_mode,
         "mode": "calldata",
     }
     # (v2.19.2) Hard block: refuse while a live job holds this
@@ -12671,6 +14584,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/lowcheck [chain]  wallets too low to pre-sign\n"
         "/stats [n]  speed of your last mints\n"
         "/winrate  wins vs attempts, overall and per chain\n"
+        "/pnl [name|contract]  profit & loss per collection\n"
         "/rename <n> <name>  nickname a wallet\n"
         "/status  bot and wallet status\n"
         "/probe [chain]  RPC latency\n"
@@ -12678,6 +14592,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/mintcalldata <chain> <contract> <calldata> [value] [start]  "
         "mint any contract with your own calldata\n"
         "/wlcheck <OpenSea link> [stage]  check wallets against an allowlist\n"
+        "/copy <wallet> [paid [max ETH]]  watch a wallet, copy its mints\n"
+        "/copylist  the watchlist, recent copies and recent skips\n"
+        "/uncopy <wallet>  stop watching a wallet\n"
         "/menu  button menu (or use the keyboard below)"
     )
 
@@ -13791,12 +15708,12 @@ async def cmd_newwallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_showkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show a GENERATED wallet's key once, so Will can back it up.
+    """Show a GENERATED wallet's key once, so the owner can back it up.
 
     Owner-only, and only for generated wallets: the primary / extra
     wallets' keys live in .env / the host panel, not in the bot, so
     those have to be copied from there. The key is sent only because
-    Will explicitly asked for it, with a warning to save it and
+    the owner explicitly asked for it, with a warning to save it and
     delete the message.
     """
     if not await _owner_only(update):
@@ -14126,6 +16043,9 @@ async def cmd_send(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Send failed: {_redact_urls_in_text(str(e))[:200]}")
         return
     if receipt is not None and receipt["status"] == 1:
+        # (v2.30.0) /pnl's "sent to main wallet" bookkeeping, after
+        # the transfer is already confirmed -- never before, never blocking.
+        _record_pnl_sent(chain_key, contract, token_id, tx_hash)
         await update.message.reply_text(
             f"Sent #{token_id} to your main wallet.\n"
             f"Tx: {tx_hash}\n"
@@ -14433,7 +16353,150 @@ async def contract_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _ask_qty(update, context, prefix=""):
     """How many to mint? Shared by the contract step and the
-    chain-pick step (v2.16)."""
+    chain-pick step (v2.16). (v2.32.0) First tries an ABI auto-detect
+    for a plain custom contract -- never for an OpenSea drop, which
+    has its own stage/price mechanism and reaches this function with
+    mode already set to "opensea". On a verified ABI with exactly one
+    mint-like candidate, auto-picks it (noted in the qty prompt); with
+    more than one, routes to ABIPICK instead of asking qty yet; with
+    none found (unverified contract, or the detection itself failing
+    for any reason -- network, timeout, malformed response), this
+    falls straight through to the qty buttons exactly as before
+    v2.32.0 -- no error, no new behaviour on failure, per the spec."""
+    d = _draft(context)
+    if (d.get("mode") != "opensea" and d.get("chain") in CHAINS
+            and d.get("contract") and not d.get("_abi_checked")):
+        d["_abi_checked"] = True
+        next_state = await _try_abi_auto_detect(update, context, prefix)
+        if next_state is not None:
+            return next_state
+    return await _ask_qty_buttons(update, context, prefix)
+
+
+async def _try_abi_auto_detect(update, context, prefix):
+    """(v2.32.0) Runs once per guided-flow draft (the CONTRACT-step
+    caller already set _abi_checked before calling this). Returns a
+    guided-flow state to switch to (ABIPICK) when the owner needs to
+    choose, or None to fall straight through to the qty buttons --
+    either nothing was found, or exactly one candidate was found and
+    already auto-picked (which may itself need the new PROOF state,
+    handled inside _abi_function_chosen). Never raises -- any
+    failure here is exactly the same as "no ABI found"."""
+    d = _draft(context)
+    try:
+        abi, source = await _fetch_contract_abi(d["chain"], d["contract"])
+    except Exception:
+        abi, source = None, None
+    candidates = _find_mint_like_functions(abi) if abi else []
+    if not candidates:
+        return None
+    d["_abi_candidates"] = candidates
+    d["_abi_source"] = source
+    if len(candidates) == 1:
+        return await _abi_function_chosen(update, context, 0, prefix)
+    kb = InlineKeyboardMarkup(
+        _grid([InlineKeyboardButton(_abi_fn_label(fn), callback_data=f"abipick:{i}")
+               for i, fn in enumerate(candidates)])
+        + [[InlineKeyboardButton("Skip, use raw calldata", callback_data="abipick:skip")],
+           [InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
+    )
+    await _flow_show(
+        update, context,
+        prefix + (f"Found a verified ABI ({source}) with "
+                 f"{len(candidates)} mint-like functions. Which one is "
+                 f"this mint?"),
+        reply_markup=kb,
+    )
+    return ABIPICK
+
+
+async def abi_candidate_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Button from the ABIPICK step: a candidate index, or "skip" to
+    drop ABI detection for this draft and fall back to the plain qty
+    buttons (today's /mintcalldata-equivalent guided-flow path)."""
+    query = update.callback_query
+    await query.answer()
+    if not await _owner_only(update):
+        return ConversationHandler.END
+    choice = query.data.split(":", 1)[1]
+    if choice == "skip":
+        _draft(context).pop("_abi_candidates", None)
+        return await _ask_qty_buttons(update, context)
+    try:
+        idx = int(choice)
+    except ValueError:
+        return await _ask_qty_buttons(update, context)
+    return await _abi_function_chosen(update, context, idx)
+
+
+async def _abi_function_chosen(update, context, idx, prefix=""):
+    """A mint-like function was picked (by button, or auto-picked
+    when it was the only candidate). If it needs a Merkle proof,
+    asks for it next (PROOF); otherwise goes straight to the qty
+    buttons, same as if no ABI had been involved at all."""
+    d = _draft(context)
+    candidates = d.get("_abi_candidates") or []
+    if idx < 0 or idx >= len(candidates):
+        return await _ask_qty_buttons(update, context, prefix)
+    fn = candidates[idx]
+    _qty_idx, _proof_idx, _ok = _abi_classify_inputs(fn)
+    if not _ok:
+        # (v2.32.0) Listed as a candidate (the owner should still see
+        # it exists), but its parameters can't be safely auto-filled
+        # (e.g. a per-wallet address this flow has no per-wallet
+        # input for) -- say so plainly and stay on the qty buttons
+        # with NO detected function attached, same as if ABI detect
+        # had found nothing at all. Never guess a value for it.
+        d.pop("_abi_fn", None)
+        return await _ask_qty_buttons(
+            update, context,
+            prefix + (f"{_abi_fn_label(fn)}'s parameters can't be "
+                      f"auto-filled safely (e.g. a per-wallet address) "
+                      f"-- continuing without it. Use /mintcalldata "
+                      f"with the exact calldata hex if you need this "
+                      f"exact function.\n\n"))
+    d["_abi_fn"] = fn
+    note = f"Using detected function {_abi_fn_label(fn)}.\n\n"
+    if _function_takes_proof(fn):
+        await _flow_show(
+            update, context,
+            note + "This function takes a Merkle proof. Paste the "
+            "proof values as comma-separated 0x hex (e.g. "
+            "0xabc...,0xdef...), or send \"none\" if there is no "
+            "proof to give (e.g. you're not on an allowlist):",
+            reply_markup=_cancel_kb(),
+        )
+        return PROOF
+    return await _ask_qty_buttons(update, context, prefix + note)
+
+
+async def proof_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Free-text reply at the PROOF step: comma-separated 0x hex
+    values, or "none"/"skip"/"-" for an empty proof."""
+    if not await _owner_only(update):
+        return ConversationHandler.END
+    text = (update.message.text or "").strip()
+    if text.lower() in ("none", "skip", "-", ""):
+        _draft(context)["abi_proof"] = []
+        return await _ask_qty_buttons(update, context)
+    values = [v.strip() for v in text.split(",") if v.strip()]
+    bad = [v for v in values if not re.fullmatch(r"0x[0-9a-fA-F]{64}", v)]
+    if bad:
+        await _flow_show(
+            update, context,
+            f"'{bad[0]}' is not a bytes32 (need 0x + 64 hex chars). "
+            f"Try again, or send \"none\":",
+            reply_markup=_cancel_kb(),
+        )
+        return PROOF
+    _draft(context)["abi_proof"] = values
+    return await _ask_qty_buttons(update, context)
+
+
+async def _ask_qty_buttons(update, context, prefix=""):
+    """The actual qty buttons -- unchanged from before v2.32.0,
+    just under a new name so _ask_qty could gain the ABI-detect
+    step in front of it without duplicating this part."""
     kb = InlineKeyboardMarkup(
         _grid([InlineKeyboardButton("1", callback_data="qty:1"),
                InlineKeyboardButton("2", callback_data="qty:2"),
@@ -14777,6 +16840,24 @@ async def wallets_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return await _ask_tip(update, context)
 
 
+def _tip_kb():
+    """(v2.32.0) Extracted from _ask_tip so the preset-resolution
+    error path in tip_picked can redraw the exact same keyboard
+    without duplicating it."""
+    return InlineKeyboardMarkup(
+        _grid([InlineKeyboardButton("Use the chain default", callback_data="tip:default"),
+               InlineKeyboardButton("Set a custom tip...", callback_data="tip:custom")])
+        # Named presets alongside the two original choices -- each
+        # resolves, at this step, to a tip read live off the chain's
+        # own current base fee (see GAS_MODE_MULTIPLIERS): never an
+        # invented flat number.
+        + _grid([InlineKeyboardButton("⚡ Fast", callback_data="tip:gas:fast"),
+                InlineKeyboardButton("🚀 Turbo", callback_data="tip:gas:turbo"),
+                InlineKeyboardButton("💎 Ultra", callback_data="tip:gas:ultra")])
+        + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
+    )
+
+
 async def _ask_tip(update, context):
     """(v2.24.0) Optional per-job priority-fee tip, overriding the
     chain's own default. Base orders transactions by priority fee
@@ -14784,11 +16865,7 @@ async def _ask_tip(update, context):
     Arbitrum Orbit ordering), so a job that needs to outbid other
     mints there sets its own tip instead of taking the flat chain
     default every job gets otherwise."""
-    kb = InlineKeyboardMarkup(
-        _grid([InlineKeyboardButton("Use the chain default", callback_data="tip:default"),
-               InlineKeyboardButton("Set a custom tip...", callback_data="tip:custom")])
-        + [[InlineKeyboardButton("❌ Cancel", callback_data="flow:cancel")]]
-    )
+    kb = _tip_kb()
     await _flow_show(
         update, context,
         "Want to set a custom priority-fee tip for this mint?\n\n"
@@ -14796,7 +16873,9 @@ async def _ask_tip(update, context):
         "Base orders transactions by priority fee within each block, "
         "so a higher tip there can win a race the default would lose. "
         "Leave it at default unless you know you need to outbid "
-        "someone.",
+        "someone. Fast/Turbo/Ultra set a tip read live off the "
+        "chain's current base fee (1x/2x/4x) instead of a flat "
+        "number.",
         reply_markup=kb,
     )
     return TIP
@@ -14810,6 +16889,28 @@ async def tip_picked(update: Update, context: ContextTypes.DEFAULT_TYPE):
     choice = query.data.split(":", 1)[1]
     if choice == "default":
         _draft(context)["tip_wei"] = None
+        _draft(context)["gas_mode"] = None
+        return await _ask_sell(update, context)
+    if choice.startswith("gas:"):
+        # (v2.32.0) A named preset button -- resolve it live right
+        # here (same helper the one-line commands use), same rule:
+        # a preset never overrides an explicit --tip because there
+        # is no --tip in the guided flow at all, so there is nothing
+        # for it to lose to here.
+        gas_mode = choice.split(":", 1)[1]
+        await _flow_show(
+            update, context,
+            f"Reading {CHAINS[_draft(context)['chain']]['name']}'s "
+            f"current fee market for {gas_mode.upper()}...",
+        )
+        tip_wei, err = await _resolve_gas_preset(_draft(context)["chain"], gas_mode)
+        if err:
+            await _flow_show(
+                update, context, err, reply_markup=_tip_kb(),
+            )
+            return TIP
+        _draft(context)["tip_wei"] = tip_wei
+        _draft(context)["gas_mode"] = gas_mode
         return await _ask_sell(update, context)
     await _flow_show(
         update, context,
@@ -14836,6 +16937,7 @@ async def tip_custom_received(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return TIP_CUSTOM
     _draft(context)["tip_wei"] = tip_wei
+    _draft(context)["gas_mode"] = None
     return await _ask_sell(update, context)
 
 
@@ -14972,8 +17074,42 @@ def _job_from_draft(d):
         "autosend": d.get("autosend", False),
         "result": "",
         "tip_wei": d.get("tip_wei"),
+        "gas_mode": d.get("gas_mode"),
         "sell_target_wei": d.get("sell_target_wei"),
     }
+    # (v2.32.0) An ABI-detected mint-like function was chosen at the
+    # contract step: build its calldata the same restricted-shape
+    # way /mintcalldata's own "auto" trigger does, and store it in
+    # the job's EXISTING mint_data/mint_to fields -- the exact same
+    # fields /mintcalldata already fills, read by the exact same
+    # _arm_calldata_job/_mint_tx_dict path a typed /mintcalldata job
+    # already takes. mode is set to "calldata" too -- NOT left
+    # unset/default -- because arm_job's own mode branch
+    # (job.get("mode") == "calldata" -> _arm_calldata_job) is the
+    # only arm path that actually reads mint_data/mint_to as given;
+    # the default direct-mint path calls preflight() and works out
+    # its own calldata from selector+qty, ignoring any mint_data
+    # already on the job -- leaving mode unset here would have built
+    # the right calldata and then silently thrown it away.
+    abi_fn = d.get("_abi_fn")
+    if abi_fn:
+        try:
+            job["mint_data"] = _abi_encode_mint_call(
+                abi_fn, qty=d["qty"], proof=d.get("abi_proof") or [])
+            job["mint_to"] = d["contract"]
+            job["mode"] = "calldata"
+            # (v2.32.0) _arm_calldata_job reads job["price_wei"]
+            # directly (int(job["price_wei"])), unlike the default
+            # direct-mint arm path, which recomputes price_wei from
+            # price_eth itself further down in preflight -- this
+            # job's own "price_wei" above is hardcoded "0" for that
+            # other path and was never meant to carry a real price
+            # for THIS one. Setting it correctly here is a free-only
+            # guard correctness fix, not a cosmetic one: a paid
+            # mint left at "0" would be misread as free.
+            job["price_wei"] = str(Web3.to_wei(d["price_eth"], "ether"))
+        except Exception:
+            pass
     if d.get("mode") == "opensea":
         job["mode"] = "opensea"
         job["slug"] = d.get("slug")
@@ -15304,6 +17440,7 @@ async def rearm_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "wallets": job.get("wallets"),
         "autosend": job.get("autosend", False),
         "tip_wei": job.get("tip_wei"),
+        "gas_mode": job.get("gas_mode"),
         "sell_target_wei": job.get("sell_target_wei"),
     })
     if job.get("mode") == "opensea":
@@ -15355,6 +17492,7 @@ async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return ConversationHandler.END
     context.user_data.pop("draft", None)
+    context.user_data.pop("awaiting", None)
     if context.args:
         await cmd_cancel(update, context)
     else:
@@ -15427,7 +17565,7 @@ async def cmd_mint_oneline_opensea(update: Update, context: ContextTypes.DEFAULT
 
     /mint opensea <link|slug|contract> <qty> <start>
         [--stage <label or uuid>] [--send] [--wallets 1,2] [--wait-open]
-        [--max-fee <eth>] [--max-total <eth>] [--tip <gwei>]
+        [--max-fee <eth>] [--max-total <eth>] [--tip <gwei>] [--gas <auto|fast|turbo|ultra>]
     The stage defaults to the live one, else the next one to open.
     Price comes from the stage, so there is no price argument.
     """
@@ -15435,7 +17573,8 @@ async def cmd_mint_oneline_opensea(update: Update, context: ContextTypes.DEFAULT
         await update.message.reply_text(
             "Usage: /mint opensea <OpenSea link, slug or contract> <qty> <start> "
             "[--stage <label>] [--wait-open] [--send] [--wallets 1,2] "
-            "[--max-fee <eth>] [--max-total <eth>] [--tip <gwei>]\n"
+            "[--max-fee <eth>] [--max-total <eth>] [--tip <gwei>] "
+            "[--gas <auto|fast|turbo|ultra>]\n"
             "Example: /mint opensea <OpenSea collection link> 1 "
             "2026-11-14T22:59 --stage public --wait-open"
         )
@@ -15464,12 +17603,16 @@ async def cmd_mint_oneline_opensea(update: Update, context: ContextTypes.DEFAULT
     if tip_err:
         await update.message.reply_text(tip_err)
         return ConversationHandler.END
-    if _tip_exceeds_fee_cap(tip_wei, max_fee_wei):
-        await update.message.reply_text(
-            f"--tip {args[args.index('--tip') + 1]} gwei would already be "
-            f"above --max-fee on its own (before any base fee is even "
-            f"added). NOT armed -- raise --max-fee or lower --tip.")
+    gas_mode, gas_err = _parse_gas_flag(args)
+    if gas_err:
+        await update.message.reply_text(gas_err)
         return ConversationHandler.END
+    # (v2.32.0) --gas needs a chain to read a live base fee from, and
+    # the chain for an OpenSea-ref one-line mint is only known once
+    # the drop resolves below -- so the preset resolution, and the
+    # --tip/--gas fee-cap check that depends on the final tip_wei,
+    # both move to right after chain_key is known instead of running
+    # here with no chain yet.
     sell_target_wei, sell_err = _parse_sell_target_flag(args)
     if sell_err:
         await update.message.reply_text(sell_err)
@@ -15485,6 +17628,24 @@ async def cmd_mint_oneline_opensea(update: Update, context: ContextTypes.DEFAULT
             f"This drop is on {drop.get('chain')}, which the bot does not "
             f"support yet. It only mints on: {', '.join(CHAINS.keys())}."
         )
+        return ConversationHandler.END
+    if tip_wei is None and gas_mode is not None:
+        # --tip wins when both are given (tip_wei is already set from
+        # --tip above if it was passed, so this only runs when --tip
+        # was absent).
+        tip_wei, gas_resolve_err = await _resolve_gas_preset(chain_key, gas_mode)
+        if gas_resolve_err:
+            await update.message.reply_text(gas_resolve_err)
+            return ConversationHandler.END
+    if _tip_exceeds_fee_cap(tip_wei, max_fee_wei):
+        tip_desc = (f"--tip {args[args.index('--tip') + 1]}"
+                   if "--tip" in args
+                   else f"--gas {gas_mode} (resolved to "
+                        f"{Web3.from_wei(int(tip_wei), 'gwei'):.3f})")
+        await update.message.reply_text(
+            f"{tip_desc} gwei would already be above --max-fee on its "
+            f"own (before any base fee is even added). NOT armed -- "
+            f"raise --max-fee or lower --tip/--gas.")
         return ConversationHandler.END
     # (v2.25.0) Chain_key is only known once the drop resolves, so
     # the auto-sell support check runs here instead of alongside
@@ -15557,6 +17718,7 @@ async def cmd_mint_oneline_opensea(update: Update, context: ContextTypes.DEFAULT
         "max_fee_wei": max_fee_wei,
         "max_total_wei": max_total_wei,
         "tip_wei": tip_wei,
+        "gas_mode": gas_mode,
         "sell_target_wei": sell_target_wei,
     }
     # (v2.19.2) Hard block: refuse while a live job holds this
@@ -15577,7 +17739,7 @@ async def cmd_mint_oneline(update: Update, context: ContextTypes.DEFAULT_TYPE, a
     # /mint opensea <link|slug|contract> <qty> <start> [--stage X] [--send] [--wallets 1,2] [--wait-open]
     if args and args[0].lower() == "opensea":
         return await cmd_mint_oneline_opensea(update, context, args)
-    # /mint <chain> <contract> <qty> <price> <start> [--selector 0x...] [--send] [--wallets 1,2] [--wait-open] [--max-fee <eth>] [--max-total <eth>]
+    # /mint <chain> <contract> <qty> <price> <start> [--selector 0x...] [--send] [--wallets 1,2] [--wait-open] [--max-fee <eth>] [--max-total <eth>] [--tip <gwei>] [--gas <auto|fast|turbo|ultra>]
     chain_key, contract, qty_s, price_s, start_s = args[:5]
     mint_selector = DEFAULT_MINT_SELECTOR
     autosend = False
@@ -15604,12 +17766,16 @@ async def cmd_mint_oneline(update: Update, context: ContextTypes.DEFAULT_TYPE, a
     if tip_err:
         await update.message.reply_text(tip_err)
         return ConversationHandler.END
-    if _tip_exceeds_fee_cap(tip_wei, max_fee_wei):
-        await update.message.reply_text(
-            f"--tip {args[args.index('--tip') + 1]} gwei would already be "
-            f"above --max-fee on its own (before any base fee is even "
-            f"added). NOT armed -- raise --max-fee or lower --tip.")
+    gas_mode, gas_err = _parse_gas_flag(args)
+    if gas_err:
+        await update.message.reply_text(gas_err)
         return ConversationHandler.END
+    # (v2.32.0) As with the OpenSea-ref path above, --gas needs a
+    # chain to read a live base fee from -- chain_key is already
+    # known here (it's args[0]), but is not yet confirmed to be a
+    # chain this bot supports, so the preset resolution and the
+    # fee-cap check both move past the "chain_key not in CHAINS"
+    # guard below instead of running on a possibly-unknown chain.
     sell_target_wei, sell_err = _parse_sell_target_flag(args)
     if sell_err:
         await update.message.reply_text(sell_err)
@@ -15629,6 +17795,23 @@ async def cmd_mint_oneline(update: Update, context: ContextTypes.DEFAULT_TYPE, a
         await update.message.reply_text(
             f"Unknown chain '{chain_key}'. Available: {', '.join(CHAINS.keys())}"
         )
+        return ConversationHandler.END
+    if tip_wei is None and gas_mode is not None:
+        # --tip wins when both are given, same rule as every other
+        # arm path in this release.
+        tip_wei, gas_resolve_err = await _resolve_gas_preset(chain_key, gas_mode)
+        if gas_resolve_err:
+            await update.message.reply_text(gas_resolve_err)
+            return ConversationHandler.END
+    if _tip_exceeds_fee_cap(tip_wei, max_fee_wei):
+        tip_desc = (f"--tip {args[args.index('--tip') + 1]}"
+                   if "--tip" in args
+                   else f"--gas {gas_mode} (resolved to "
+                        f"{Web3.from_wei(int(tip_wei), 'gwei'):.3f})")
+        await update.message.reply_text(
+            f"{tip_desc} gwei would already be above --max-fee on its "
+            f"own (before any base fee is even added). NOT armed -- "
+            f"raise --max-fee or lower --tip/--gas.")
         return ConversationHandler.END
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
         await update.message.reply_text("Contract must be a 0x address (40 hex chars).")
@@ -15669,6 +17852,7 @@ async def cmd_mint_oneline(update: Update, context: ContextTypes.DEFAULT_TYPE, a
         "max_fee_wei": max_fee_wei,
         "max_total_wei": max_total_wei,
         "tip_wei": tip_wei,
+        "gas_mode": gas_mode,
         "sell_target_wei": sell_target_wei,
     }
     # (v2.19.2) Hard block: refuse while a live job holds this
@@ -15699,6 +17883,24 @@ def main():
     except Exception as e:
         print(f"[winrate] startup load/backfill failed, continuing "
               f"with whatever stats are in memory: {e}", flush=True)
+    # (v2.30.0) Same reasoning as winrate just above: load the pnl
+    # ledger (local file, or the durable store on a fresh server),
+    # then backfill from jobs.json, once per process start, before
+    # the network loop -- /pnl itself never runs any of this.
+    try:
+        load_pnl_stats()
+        _backfill_pnl_from_jobs()
+    except Exception as e:
+        print(f"[pnl] startup load/backfill failed, continuing "
+              f"with whatever stats are in memory: {e}", flush=True)
+    # (v2.31.0) Load the copy-mint watchlist/log the same way
+    # (local file, or the durable store on a fresh server), once
+    # per process start, before the network loop.
+    try:
+        load_copy_stats()
+    except Exception as e:
+        print(f"[copy] startup load failed, continuing with an empty "
+              f"watchlist: {e}", flush=True)
     # Rebuild the app on every attempt: a fresh Application is the only
     # safe thing to re-run after a network crash. A lost connection to
     # Telegram (httpx.ConnectError / NetworkError) must not kill the bot
@@ -15707,7 +17909,7 @@ def main():
     while True:
         # python-telegram-bot CLOSES the event loop when run_polling()
         # exits, so a second run_polling() in the same process dies with
-        # "RuntimeError: Event loop is closed". That is the crash Will
+        # "RuntimeError: Event loop is closed". That is the crash the owner
         # hit on 2026-11-13 ~19:56 WAT after updating: the first drop
         # retried fine, the retry itself blew up. Give every attempt a
         # brand-new loop.
@@ -15912,7 +18114,8 @@ def _scr_home(notice=""):
                      f"{H(_job_when(j))}")
     rows = [[InlineKeyboardButton("➕ New mint", callback_data="new_mint"), _btn("📋 Jobs", "jobs")],
             [_btn("🕘 History", "hist"), _btn("👛 Wallets", "wallets")],
-            [_btn("📊 Status", "status"), _btn("⚙️ Settings", "settings")]]
+            [_btn("📊 Status", "status"), _btn("⚙️ Settings", "settings")],
+            [_btn("👯 Copy mint", "copy")]]
     return "\n".join(lines), rows
 
 
@@ -16151,7 +18354,7 @@ def _scr_wallets(notice=""):
                for i, w in enumerate(wallets, start=1)]
     rows = _grid(buttons, per_row=2)
     rows.append([_btn("🖼 NFTs held", "hold", "all"), _btn("💰 All balances", "wbals")])
-    rows.append([_btn("➕ New wallet", "wnew")])
+    rows.append([_btn("➕ New wallet", "wnew"), _btn("🔑 Add key info", "addkeyinfo")])
     rows.append(_nav())
     lines.append("")
     lines.append("<i>Already have a wallet? Use /addkey &lt;private key&gt; in a "
@@ -16242,6 +18445,7 @@ def _scr_wallet(i, w, balance_lines=None, notice=""):
     if w.get("source") == "generated":
         copy_row.append(_btn("🔑 Show key", "wkey", *parts))
     rows.append(copy_row)
+    rows.append([_btn("✏️ Rename", "wrename", *parts)])
     rows.append(_nav(back=("wallets",)))
     return "\n".join(lines), rows
 
@@ -16512,6 +18716,9 @@ def _hold_send(it):
                                 MAIN_WALLET, private_key=w["private_key"])
     url = f"{cfg['explorer']}/tx/{tx_hash}"
     if receipt is not None and receipt.get("status") == 1:
+        # (v2.30.0) /pnl's "sent to main wallet" bookkeeping, after
+        # the transfer is already confirmed -- never before, never blocking.
+        _record_pnl_sent(chain_key, it["contract"], it["token_id"], tx_hash)
         return True, f"{label} sent to your main wallet.", url
     return False, f"{label}: send tx did not confirm yet; check the explorer.", url
 
@@ -16553,7 +18760,71 @@ def _scr_settings(extra_title="", extra=""):
     if extra:
         lines += ["", f"<b>{H(extra_title)}</b>", f"<pre>{H(extra)}</pre>"]
     return "\n".join(lines), [[_btn("📈 Stats", "stats"), _btn("🔎 Balance check", "lowcheck")],
+                              [_btn("🏆 Winrate", "winrate"), _btn("💰 PnL", "pnl")],
+                              [_btn("📜 Listings", "listings")],
+                              [_btn("🧾 Raw calldata mint", "mcd"), _btn("✅ WL check", "wlc")],
                               _nav()]
+
+
+def _scr_copy(notice=""):
+    """The Copy mint hub screen (v2.31.0): the watchlist with
+    add/remove, same _btn/_scr_* style as the rest of the hub. Also
+    the screen /copylist's typed reply is modelled on (the typed
+    command stays plain text via _copylist_text(); this screen reads
+    the same _copy_stats, so the two never drift apart)."""
+    wl = _copy_stats.get("watchlist") or {}
+    lines = ["<b>👯 Copy mint</b>"]
+    if notice:
+        lines.append(f"<i>{H(notice)}</i>")
+    lines.append("")
+    if not wl:
+        lines.append("Not watching any wallet yet.")
+        lines.append("")
+        lines.append("Honest limit: a copy only finds out AFTER the watched "
+                     "wallet minted, so a fast sellout will usually be gone "
+                     "before the copy fires. Best for mints with supply "
+                     "left, allowlist stages and slower drops.")
+    else:
+        lines.append(f"Watching {len(wl)}/{COPY_WATCHLIST_MAX}:")
+        for low, entry in wl.items():
+            mode = entry.get("mode", "free")
+            if mode == "paid":
+                try:
+                    cap = Web3.from_wei(int(entry.get("max_price_wei") or 0), "ether")
+                except Exception:
+                    cap = "?"
+                mode_txt = f"paid up to {cap} ETH"
+            else:
+                mode_txt = "free only"
+            lines.append(f"- <code>{H(_short_addr(entry.get('address') or low))}</code>"
+                         f" · {H(mode_txt)}")
+    copied = list(reversed(_copy_stats.get("copied") or []))[:5]
+    if copied:
+        lines.append("")
+        lines.append("Recent copies:")
+        for c in copied:
+            lines.append(f"- job #{c.get('job_id')} · {H(_chain_name(c.get('chain')))} · "
+                         f"{H(_short_addr(c.get('contract')))}#{H(str(c.get('token_id')))}")
+    buttons = [_btn(f"❌ {_short_addr(entry.get('address') or low)}", "copyun", low[-6:])
+               for low, entry in wl.items()]
+    rows = _grid(buttons, per_row=2)
+    rows.append([_btn("➕ Add wallet", "copyadd")])
+    rows.append(_nav())
+    return "\n".join(lines), rows
+
+
+def _copy_wallet_by_suffix(suf):
+    """Resolve a short address suffix (from a copyun button's
+    callback_data, which has no room for a full address) back to
+    the real (low, entry) -- same idea as _wallet_from's suffix
+    check for wallets. None, None when stale (the watchlist changed
+    since the screen was drawn)."""
+    suf = str(suf or "").lower()
+    with _COPY_LOCK:
+        for low, entry in _copy_stats["watchlist"].items():
+            if low.endswith(suf):
+                return low, dict(entry)
+    return None, None
 
 
 def _probe_text(chain_key="robinhood"):
@@ -16853,7 +19124,109 @@ async def _ui_dispatch(update, context, query, a, p):
     if a == "lowcheck":
         text, _low = await asyncio.to_thread(_low_balance_report)
         return await _ui_edit(query, *_scr_settings("Balance check", text), must=True)
+    # ---- v2.31.0: copy minting + the button audit ----
+    if a == "winrate":
+        return await _ui_edit(query, *_scr_settings("Winrate", _winrate_text()), must=True)
+    if a == "pnl":
+        text = await asyncio.to_thread(_pnl_report, None)
+        return await _ui_edit(query, *_scr_settings("PnL", text), must=True)
+    if a == "listings":
+        return await _ui_edit(query, *_scr_settings("Listings", _listings_text()), must=True)
+    if a == "mcd":
+        context.user_data["awaiting"] = ("mintcalldata", None)
+        return await _ui_edit(
+            query,
+            "Send: <code>&lt;chain&gt; &lt;contract&gt; &lt;calldata hex&gt; "
+            "[value_eth] [start]</code>\n\nSame syntax as /mintcalldata. "
+            "Send /cancel to back out.",
+            [_nav(back=("settings",))])
+    if a == "wlc":
+        context.user_data["awaiting"] = ("wlcheck", None)
+        return await _ui_edit(
+            query,
+            "Send the OpenSea link (or slug/contract) to check, optionally "
+            "followed by a stage name.\n\nSend /cancel to back out.",
+            [_nav(back=("settings",))])
+    if a == "addkeyinfo":
+        return await _ui_edit(query, *_scr_wallets(
+            "To add a wallet you already own: open a PRIVATE chat with me "
+            "and send /addkey <private key>. Your message is deleted the "
+            "moment I read it, the key is never shown back, and it is "
+            "never typed here on this screen."))
+    if a == "wrename":
+        found = _wallet_from(p)
+        if found is None:
+            return await _ui_edit(query, *_scr_wallets("The wallet list changed. Pick again."))
+        i, w = found
+        context.user_data["awaiting"] = ("rename", i)
+        return await _ui_edit(
+            query,
+            f"Send the new nickname for wallet {i} (or send 'clear' to remove it).\n\n"
+            f"Send /cancel to back out.",
+            [_nav(back=("w", *_wallet_parts(i, w)))])
+    if a == "copy":
+        return await _ui_edit(query, *_scr_copy())
+    if a == "copyadd":
+        context.user_data["awaiting"] = ("copy_add", None)
+        return await _ui_edit(
+            query,
+            "Send the wallet address to watch.\n\n"
+            "Free mode: just the address.\n"
+            "Paid mode: <code>&lt;address&gt; paid &lt;max ETH&gt;</code>\n\n"
+            "Send /cancel to back out.",
+            [_nav(back=("copy",))])
+    if a == "copyun":
+        low, entry = _copy_wallet_by_suffix(p[0] if p else "")
+        if entry is None:
+            return await _ui_edit(query, *_scr_copy("That wallet is already off the watchlist."))
+        _ok, msg = _copy_remove_wallet(entry.get("address"))
+        return await _ui_edit(query, *_scr_copy(msg))
     return await _ui_edit(query, *_scr_home("That button is from an older version."))
+
+
+async def _awaiting_text_router(update, context):
+    """Captures the next free-text message after certain hub buttons
+    asked for one (Copy mint's Add wallet, a wallet's Rename, raw
+    calldata mint, WL check) and routes it into the SAME typed
+    command (v2.31.0 button audit): never a second implementation,
+    just context.args assembled from the typed-equivalent syntax,
+    then the real cmd_* coroutine, exactly as the owner would have
+    typed it. A no-op when nothing is pending, so this never
+    intercepts ordinary chat or the guided /mint flow's own text
+    steps (those are owned by the ConversationHandler and are never
+    reached with "awaiting" set at the same time in normal use)."""
+    pending = context.user_data.get("awaiting")
+    if not pending:
+        return
+    if not await _owner_only(update):
+        return
+    text = (update.message.text or "").strip()
+    context.user_data.pop("awaiting", None)
+    if text.lower() in ("/cancel", "cancel"):
+        await update.message.reply_text("Cancelled.")
+        return
+    kind, extra = pending
+    if kind == "copy_add":
+        context.args = text.split()
+        await cmd_copy(update, context)
+        return
+    if kind == "mintcalldata":
+        context.args = text.split()
+        await cmd_mintcalldata(update, context)
+        return
+    if kind == "wlcheck":
+        context.args = text.split()
+        await cmd_wlcheck(update, context)
+        return
+    if kind == "rename":
+        wallet_no = extra
+        low = text.lower()
+        if low in ("clear", "none", ""):
+            context.args = [str(wallet_no)]
+        else:
+            context.args = [str(wallet_no)] + text.split()
+        await cmd_rename(update, context)
+        return
 
 
 async def menu_text(update, context):
@@ -16917,7 +19290,7 @@ _SHORT_REASON_PATTERNS = (
 
 
 def _short_failure_reason(text):
-    """A short (few words), Will-readable reason for a failed wallet,
+    """A short (few words), the owner-readable reason for a failed wallet,
     in place of the raw error text (v2.21.2): "max fee per gas less
     than block base fee: address 0x..., maxFeePerGas: 20110000
     baseFee: 20230000" becomes "fee too low". Checked against a
@@ -16941,7 +19314,7 @@ def _short_failure_reason(text):
 def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_details=False):
     """The fire result as HTML: bold headline, one line per wallet
     (job number, project name, wallet, token id, tx hash, explorer
-    link -- Will's own list of what the quiet summary should show),
+    link -- the owner's own list of what the quiet summary should show),
     explorer buttons, and a Show/Hide details toggle for everything
     else (v2.21.2): the [fire-stages] / [rpc-result] log and the
     timing-facts line both move behind show_details, default False,
@@ -17103,9 +19476,15 @@ def _build_app():
     app.add_handler(CommandHandler("winrate", cmd_winrate))
     # (v2.25.0)
     app.add_handler(CommandHandler("listings", cmd_listings))
+    # (v2.30.0)
+    app.add_handler(CommandHandler("pnl", cmd_pnl))
     # (v2.20.0)
     app.add_handler(CommandHandler("mintcalldata", cmd_mintcalldata))
     app.add_handler(CommandHandler("wlcheck", cmd_wlcheck))
+    # (v2.31.0) Copy minting.
+    app.add_handler(CommandHandler("copy", cmd_copy))
+    app.add_handler(CommandHandler("copylist", cmd_copylist))
+    app.add_handler(CommandHandler("uncopy", cmd_uncopy))
 
     conv = ConversationHandler(
         entry_points=[
@@ -17136,6 +19515,8 @@ def _build_app():
             CONFIRM: [CallbackQueryHandler(confirm_picked, pattern="^confirm:")],
             DUPCHECK: [CallbackQueryHandler(dup_picked, pattern="^dup:")],
             ELIGCHECK: [CallbackQueryHandler(elig_picked, pattern="^elig:")],
+            ABIPICK: [CallbackQueryHandler(abi_candidate_picked, pattern="^abipick:")],
+            PROOF: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER, proof_received)],
         },
         fallbacks=[
             CallbackQueryHandler(flow_cancelled, pattern="^flow:cancel$"),
@@ -17158,6 +19539,13 @@ def _build_app():
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CallbackQueryHandler(ui_router, pattern="^ui:"))
     app.add_handler(MessageHandler(MENU_FILTER & ~filters.COMMAND, menu_text))
+    # (v2.31.0) Captures a free-text reply to a hub prompt (Add
+    # wallet, Rename, raw calldata mint, WL check); a separate
+    # group so it never competes with the conversation handler
+    # above for the same update, and no-ops when nothing is
+    # pending.
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
+                                   _awaiting_text_router), group=1)
 
     async def _rearm(app):
         # (v2.18.0) Daily low-balance check.
@@ -17165,6 +19553,14 @@ def _build_app():
             _dt = asyncio.create_task(_daily_balance_loop(app))
             _BACKGROUND_TASKS.add(_dt)
             _dt.add_done_callback(_BACKGROUND_TASKS.discard)
+        # (v2.31.0) Copy-minting poller: one lightweight task, always
+        # started, sleeps on its own whenever the watchlist is empty
+        # (see _copy_poll_loop) -- never touches the fire path, no
+        # shared lock with it, and chats only via the three no-spam
+        # messages inside it.
+        _ct = asyncio.create_task(_copy_poll_loop(app))
+        _BACKGROUND_TASKS.add(_ct)
+        _ct.add_done_callback(_BACKGROUND_TASKS.discard)
         # (v2.17.16) Tell the owner about any state file that could
         # not be read at startup, instead of starting silently empty.
         for _p, _keep in list(_UNREADABLE_STATE_FILES.items()):

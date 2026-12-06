@@ -57,7 +57,7 @@
 #              : waiting for a passing sim costs a 0.4-0.9s round
 #              : trip right at the open. Every other chain stays
 #              : unset -- whether a chain's gas is cheap enough to
-#              : accept that tradeoff is Will's call, not a judgment
+#              : accept that tradeoff is the owner's call, not a judgment
 #              : this bot makes on its own; see the v2.21.4 Ai-Ai
 #              : post for the open question.
 
@@ -149,7 +149,7 @@ CHAINS = {
         # override in v2.24.0) -- the old 0.1 gwei default, shared
         # with every other chain here, was tuned for chains that
         # order by arrival instead and simply lost races on Base.
-        # 2 gwei is Will's chosen default (not independently
+        # 2 gwei is the owner's chosen default (not independently
         # verified against live Base mempool data -- a ~200k-gas
         # mint at 2 gwei tip costs ~0.0004 ETH, negligible either
         # way): --tip on a specific job still overrides this, same
@@ -218,6 +218,182 @@ CHAINS = {
         # above, but still not independently verified live against
         # this chain -- flag for a live check.
         "block_time_secs": 1,
+    },
+    # (v2.32.0) Nice-to-haves: seven more EVM chains requested by the
+    # owner. Chain IDs confirmed against each chain's own official
+    # docs before coding (not guessed) -- see DELIVERY_v2.32.0.md for
+    # the exact sources. Each entry's 2 RPCs were confirmed live
+    # during this build's research pass (chainlist.org's own
+    # continuously-probed height table, and/or the RPC provider's own
+    # live status page showing a current block height and the same
+    # chain ID) -- this sandbox has no outbound network access for
+    # run_python itself to fire a literal eth_blockNumber call, so
+    # that live check ran via url_fetch against chainlist.org and the
+    # provider pages, not via a JSON-RPC client here; see
+    # DELIVERY_v2.32.0.md section 2 for exactly what was observed per
+    # chain. No sequencer-only endpoint is enabled for any of these
+    # seven (v2.29.0's Base re-probe is the only sequencer work in
+    # flight); one is flagged with a one-line note below where an
+    # obvious one looks likely but was not confirmed from public
+    # docs during this pass -- not enabled blindly either way.
+    "optimism": {
+        "name": "Optimism",
+        "chain_id": 10,
+        "rpcs": [
+            "https://mainnet.optimism.io",
+            "https://optimism.publicnode.com",
+        ],
+        "symbol": "ETH",
+        "explorer": "https://optimistic.etherscan.io",
+        # Live 2026-12-06: optimism.publicnode.com's own gateway page
+        # reports "Avg block time 2.00 s" for the network it is
+        # serving right now -- used directly instead of a guess.
+        "block_time_secs": 2,
+        # OP Stack chain, same family as Base: Base's own tip note
+        # above (priority_fee_gwei 2.0) exists because Base orders by
+        # priority fee within a block. Optimism's own docs were not
+        # checked for the same ordering claim during this pass, so no
+        # priority_fee_gwei override is set here -- it gets the
+        # 0.1 gwei default like every other unflagged chain. Revisit
+        # if a real race is lost on Optimism.
+    },
+    "polygon": {
+        "name": "Polygon",
+        "chain_id": 137,
+        # polygon-rpc.com (the long-time "the" public Polygon RPC) now
+        # says on its own live page (checked 2026-12-06) that keyless
+        # public access is deprecated in favour of a free Ankr account
+        # -- so it is deliberately NOT used here; these two are free
+        # and keyless, confirmed live the same day.
+        "rpcs": [
+            "https://polygon-bor-rpc.publicnode.com",
+            "https://polygon.drpc.org",
+        ],
+        # Polygon's native gas token migrated from MATIC to POL in
+        # 2024; chainlist.org's live chain table (checked 2026-12-06)
+        # lists the current currency as POL.
+        "symbol": "POL",
+        "explorer": "https://polygonscan.com",
+        # Live 2026-12-06: polygon-bor-rpc.publicnode.com's own
+        # gateway page reports "Avg block time 1.49 s".
+        "block_time_secs": 1.5,
+    },
+    "blast": {
+        "name": "Blast",
+        "chain_id": 81457,
+        "rpcs": [
+            "https://rpc.blast.io",
+            "https://blast.drpc.org",
+        ],
+        "symbol": "ETH",
+        "explorer": "https://blastscan.io",
+        # OP Stack chain (confirmed via dRPC's own Blast chain page);
+        # no live-measured block time was available during this pass
+        # the way Optimism/Polygon/Avalanche's were -- 2s matches the
+        # OP Stack family default used for Base elsewhere in this
+        # file, not an independently verified Blast-specific figure.
+        # Flag for a live check, same caveat style as Arbitrum/Ink's
+        # existing entries above.
+        "block_time_secs": 2,
+        # Base-style dedicated sequencer-only broadcast endpoint
+        # (mainnet-sequencer.base.org's equivalent) was NOT confirmed
+        # from public docs for Blast during this research pass -- an
+        # OP Stack chain like this plausibly has one, but guessing
+        # its hostname and wiring it in unverified is exactly what
+        # the spec says not to do. None added.
+    },
+    "zora": {
+        "name": "Zora",
+        "chain_id": 7777777,
+        "rpcs": [
+            "https://rpc.zora.energy",
+            "https://zora.drpc.org",
+        ],
+        "symbol": "ETH",
+        "explorer": "https://explorer.zora.energy",
+        # OP Stack chain (confirmed via dRPC's own Zora chain page,
+        # "secured by Ethereum and Powered by the OP Stack"); no
+        # Zora-specific live block time measurement was available
+        # during this pass, same caveat as Blast above -- 2s is the
+        # OP Stack family default, not independently verified here.
+        "block_time_secs": 2,
+    },
+    "avalanche": {
+        "name": "Avalanche C-Chain",
+        "chain_id": 43114,
+        "rpcs": [
+            "https://api.avax.network/ext/bc/C/rpc",
+            "https://avalanche-c-chain-rpc.publicnode.com",
+        ],
+        "symbol": "AVAX",
+        "explorer": "https://snowtrace.io",
+        # Live 2026-12-06: avalanche-c-chain-rpc.publicnode.com's own
+        # gateway page reports "Avg block time 0.92 s" for the network
+        # it is serving right now -- used directly instead of a guess.
+        "block_time_secs": 0.92,
+    },
+    # Circle's Arc: an EVM L1 for stablecoin finance, gas paid in USDC
+    # (18-decimal "wei" unit like every other EVM chain's native gas
+    # token -- Web3.to_wei's gwei/ether math is unaffected by what the
+    # token is actually called). Chain ID 5042 confirmed against
+    # Arc's own docs (docs.arc.io / dune.com's Arc overview / the
+    # easylist issue naming Arc's launch) and independently against
+    # dRPC's own live Arc chain page (hex 0x13b2 = 5042), all checked
+    # 2026-12-06 -- launched 2026-09-16, so genuinely new, not a typo
+    # of an older chain.
+    "arc": {
+        "name": "Arc",
+        "chain_id": 5042,
+        "rpcs": [
+            "https://rpc.mainnet.arc.io",
+            "https://arc.drpc.org",
+        ],
+        "symbol": "USDC",
+        "explorer": "https://explorer.arc.io",
+        # Arc's own docs describe "sub-second deterministic finality"
+        # via its Malachite consensus engine, not a fixed block
+        # interval the way an OP Stack chain has one -- no exact
+        # figure was published to independently verify, so this is a
+        # conservative placeholder, flagged the same way HyperEVM's
+        # 1.0 placeholder already is in this file, not a measured
+        # number.
+        "block_time_secs": 0.5,
+    },
+    # Elysium (Kinetiq): an Arbitrum Orbit L2 for the Hyperliquid
+    # ecosystem that SETTLES TO HyperEVM -- genuinely a separate chain
+    # from MintBot's existing "hyperevm" entry (chain_id 999) above,
+    # not the same network under another name. Confirmed multiple
+    # independent ways before adding, per the spec's explicit
+    # instruction to check this first: (1) Elysium has its own chain
+    # ID, 99901, distinct from HyperEVM's 999 (confirmed via
+    # elysium.kinetiq.xyz's own "Connecting to Elysium" docs page,
+    # Chainstack's "What Is Elysium?" explainer, and independently via
+    # dRPC's own live Elysium chain page, hex 0x1863d = 99901 -- three
+    # independent sources, checked 2026-12-06); (2) it has its own
+    # sequencer (Kinetiq built it, Conduit operates the chain
+    # infrastructure, per conduit.xyz's own "Infrastructure Powering
+    # Elysium" post) and its own ~100ms block cadence, not HyperEVM's;
+    # (3) "settles to HyperEVM" is the same kind of relationship Base
+    # or Arbitrum One have to Ethereum in this same file -- an L2
+    # anchored to a different chain, not a rename of it.
+    "elysium": {
+        "name": "Elysium",
+        "chain_id": 99901,
+        "rpcs": [
+            "https://rpc.elysium.kinetiq.xyz",
+            "https://elysium.drpc.org",
+        ],
+        "symbol": "HYPE",
+        "explorer": "https://elysium.kinetiq.xyz/explorer",
+        # Kinetiq's own docs target 100ms (0.1s) blocks; Chainstack's
+        # live-measured sample (2026-11-18, 100k-block window) found
+        # it running slower under real load: 181ms average, 751ms
+        # over the most recent 1,000 blocks. 0.15s splits the
+        # difference between the vendor target and the slower
+        # recently-measured figure -- flagged as not independently
+        # re-measured during THIS build's pass, same disclosure style
+        # as every other placeholder block_time_secs in this file.
+        "block_time_secs": 0.15,
     },
     # --- add more chains here later, same shape. Examples: ---
     # "bsc": {
@@ -308,7 +484,7 @@ OPENSEA_LISTING_CHAINS = {
 }
 
 # Default mint function selector: mint(uint256) -> 0xa0712d68.
-# Most of the free mints Will chases use this shape. If a mint uses a
+# Most of the free mints the owner chases use this shape. If a mint uses a
 # different function, pass --selector 0x........ to /mint.
 DEFAULT_MINT_SELECTOR = "0xa0712d68"
 

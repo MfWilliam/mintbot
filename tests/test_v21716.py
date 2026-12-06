@@ -59,7 +59,11 @@ exec("\n\n".join(ast.get_source_segment(SRC, FDEFS[n]) for n in (
     "_replacement_fees", "_hash0x", "_record_sent", "_late_receipt_check",
     "_poll_late_receipt", "_retry_nonce_plan", "_final_pending_check",
     "_presign_receipt_timeout", "_clock_offset_from_samples", "_atomic_write_json",
-    "_preserve_unreadable", "_refuse_if_unreadable", "_needs_retry")), ns)
+    "_preserve_unreadable", "_refuse_if_unreadable", "_needs_retry",
+    # (v2.30.0, disclosed fixture update -- assertions unchanged)
+    # _late_receipt_check now also calls this to capture the mint's
+    # gas cost for /pnl; lifted for real, not stubbed.
+    "_receipt_gas_cost_wei")), ns)
 
 RESULTS = []
 def check(name, cond): RESULTS.append((name, bool(cond)))

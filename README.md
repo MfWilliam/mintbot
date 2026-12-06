@@ -1,4 +1,4 @@
-# MintBot v2.29.0 — your personal FCFS minting bot
+# MintBot v2.32.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -211,11 +211,256 @@ while sleeping toward the start. A start already in the past still
 means poll at once. Nothing else changed: same 10-minute deadline,
 same price-rise guard, same RPC failover.
 
+## What's new in v2.30.0
+
+**`/pnl`: ZyPer-style profit & loss per collection.** The owner sent a
+ZyPer card for Dark Agents (minted 160, sold 160, cost 0.219 ETH, sold
+0.777 ETH, +254.3%, +0.558 ETH) and asked for the same view inside
+MintBot. `/pnl` is a new, read-only, owner-only command -- it never
+touches the fire path, pre-signing, fund movement, listings, or the
+double-mint guard, and it never polls in the background.
+
+- **`/pnl`** (no args): overall totals (minted, sold, holding, cost,
+  proceeds, profit), then the 10 most profitable collections
+  (profit descending), then how many more exist.
+- **`/pnl <name, contract address, or part of a name>`**: one
+  collection's full detail -- every minted token id with its status
+  (sold / holding / sent to main wallet), sale price and date per
+  sold token.
+- Numbers are shown in the chain's native token (ETH, HYPE on
+  HyperEVM) -- no fiat conversion in v1.
+
+**Where the numbers come from.** Minted tokens and gas cost are read
+from `jobs.json`'s own finished-job records (the mint receipt's
+Transfer logs, already parsed by `token_ids_from_receipt`). This
+release adds exactly one new capture at that same point: `gas_cost_wei
+= receipt.gasUsed x receipt.effectiveGasPrice`, split evenly across
+the tokens that wallet minted in that job. Jobs finished before this
+release have no recorded gas cost -- `/pnl` shows "n/a" for those,
+excludes them from the profit totals, and says exactly how many in a
+footnote; it never guesses a gas cost from the chain. Sale proceeds
+come from OpenSea's API v2 events (`event_type=sale`), fetched **only
+when `/pnl` runs** (no background job, no scheduler, no polling
+loop), through a 10-minute in-memory cache so a few taps in a row
+don't hammer the API. A sale is matched to a minted token strictly by
+(chain, contract, token id); a sale for a token id this bot never
+minted is ignored (logged, never counted, never a crash). A token
+moved to the main wallet with `/send` (or the NFTs-held "send"
+button) counts as **sent**, not sold and not holding. Only this bot's
+own mint wallets are watched -- a sale made straight from the owner's
+main wallet (like the Unicorn sale) is not included; `/pnl` says so
+in a permanent footnote. An OpenSea fetch failure fails the whole
+command with a plain line ("OpenSea sales check failed, try again"),
+never a half-filled table, never a crash.
+
+**Storage and sync: reuses what's already there, nothing new.** A new
+local file, `pnl.json` (next to `winrate.json`), holds the minted
+token ledger (gas cost, sent-to-main flag) per (chain, contract) --
+sale data itself is never written to disk, it is always re-fetched
+fresh (through the 10-minute cache) and joined against the ledger at
+report time. Synced through the **exact same** GitHub durable-store
+mechanism `/winrate` already uses -- `GITHUB_TOKEN` / `GITHUB_REPO` /
+`GITHUB_BRANCH`, no new environment variable, no second sync
+mechanism. `OPENSEA_API_KEY` (already set for auto-sell listings) is
+reused as-is; no new secret either. Unconfigured means local-only,
+same warning line `/winrate` already shows.
+
+**What did NOT change:** the fire path, pre-signing, the free-only
+guard, the double-mint guard, fund movement, and auto-sell listings
+are untouched -- `/pnl` only ever reads. The one new write path
+(`_record_pnl_sent`) runs strictly *after* a `/send` or NFTs-held
+"send" transfer is already confirmed; it can never block, slow, or
+undo a real send.
+
+Test result: `tests/test_v2300.py` (39 new checks) covers mint/sale
+matching by (chain, contract, token id), holding = minted - sold -
+sent, unknown-gas mints excluded from profit totals with the correct
+footnote count, a sale for a never-minted token id being ignored
+without crashing, an OpenSea failure failing clean, the gas-cost
+capture at the receipt, the hardcoded (no-new-env-var) durable-store
+path, the owner-only gate, and the version bump. Every other shipped
+test file passes unchanged in this build's own verification; see
+`DELIVERY.md` for the exact run (two small, disclosed, pre-existing
+sandbox-environment limitations are noted there, unrelated to this
+release's code, plus the three now-expected version-pin checks in
+`tests/test_v2290.py` that this release's version bump makes stale by
+design -- only the latest release's test file ever pins the literal
+version string).
+
+## What's new in v2.31.0
+
+**Copy minting: watch a wallet, copy its mints.** The owner asked for
+this, then added "make sure it's part of the no spam stuff" in the
+same breath. `/copy <wallet address>` watches a wallet and copies its
+mints -- free-only by default, same free-only guard as a typed
+`/mint`. `/copy <wallet address> paid <max ETH>` also copies paid
+mints from that wallet up to the cap (max is required; there is no
+global/default paid cap, and paid is opt-in per watched wallet, never
+on by default). `/copylist` shows the watchlist, recent copies and
+recent skips with a one-line reason each. `/uncopy <wallet address>`
+stops watching a wallet.
+
+- **Capped at 10 watched wallets** in v1.
+- **Free mode:** only mints priced 0 from that wallet are copied. A
+  paid mint found while watching in free mode is skipped quietly
+  (logged to `/copylist`, no Telegram message).
+- **Paid mode:** a paid mint at or under the cap parks as
+  needs-confirm with the exact on-chain price, exactly like a typed
+  paid mint -- it NEVER auto-fires. Arm it with `/confirm` or the
+  job's Confirm button. Over the cap: skipped quietly.
+- **A copy is a normal job.** It runs the SAME checks as any typed
+  job before anything fires -- preview/preflight, the free-only
+  guard, the double-mint guard (a live job already exists for this
+  contract: skipped), an already-held skip (this bot's wallets
+  already hold this collection: skipped), and the funding check --
+  then arms through the exact same `arm_job` + pre-sign + fire path
+  every typed job uses. An unsupported mint method (not a SeaDrop /
+  OpenSea-style public mint this bot can build) is skipped quietly.
+  The same mint is never copied twice (dedup forever, by chain +
+  contract + token id). A watched wallet that is also one of this
+  bot's own mint wallets is never copied from (loop guard, checked
+  both at `/copy` time and at every detection).
+- **Honest limit:** a copy only finds out AFTER the watched wallet
+  minted, so a drop that sells out in seconds will usually be gone
+  before the copy fires. This is for mints with supply left,
+  allowlist stages and slower drops -- not a speed tool. `/copylist`
+  says so when the watchlist is empty.
+
+**How a copy is found.** A single lightweight poller task checks each
+watched wallet roughly every 3 minutes, staggered so wallets are not
+all hit at once, and only while the watchlist is non-empty. It asks
+OpenSea's API v2 `GET /events/accounts/{address}` for `event_type`
+`transfer` AND `mint` together (verified live against OpenSea's
+current API reference during this build, Dec 2026 -- the account
+events endpoint now documents a dedicated `mint` event type as well
+as `transfer`; this release checks for both rather than assuming
+either shape from memory or carrying over `/pnl`'s sale-only call
+unchanged) and treats a dedicated `mint` event, or a `transfer` whose
+`from_address` is the zero address, to the watched wallet as a mint.
+Only the six supported chains are polled; nothing else exists to
+poll. A 429 backs off instead of retrying in a tight loop. The
+poller takes no lock the fire path needs and never chats during a
+firing window -- it is a separate task, same standing rule as the
+rest of the bot (a few threads, low CPU priority).
+
+**No-spam, exactly as asked.** The watcher sends a Telegram message
+for ONLY three things: (a) a copy fired -- the normal quiet
+fire-result message, same as a typed job; (b) a paid copy parked
+awaiting `/confirm` -- one message with the exact price and the
+Confirm button; (c) the watch itself breaks (OpenSea unreachable
+several tries running) -- one message, then quiet until it recovers
+or the owner acts. Nothing else: no poll messages, no per-skip
+message, no digest, no daily summary, no "still watching" message.
+Every skip (already held, mint closed, unsupported method, over the
+paid cap, wrong chain) goes to the copy log only, visible via
+`/copylist`.
+
+**Button audit.** Every hub button now runs the exact same handler
+as its typed command (never a copy of the logic): Copy mint gets a
+button from the start (home hub, with add/remove on its screen, plus
+an Uncopy button per watched wallet on that same screen) and so do
+the commands a review found missing one in v2.26.0 --
+`/mintcalldata`, `/wlcheck`, `/winrate`, `/listings`, `/rename` (now
+per wallet), `/addkey` (a button that opens the instructions; the
+key itself is still typed in a private chat and auto-deleted, exactly
+as before), and `/pnl` (v2.30.0, so it is not missed by this audit).
+The reply keyboard and the hub still agree: every hub entry has a
+matching typed command and vice versa.
+
+**Storage and sync: reuses what's already there, nothing new.** A
+new local file, `copy.json` (next to `winrate.json` and `pnl.json`),
+holds the watchlist, the copied-mints dedup log, and the last ~20
+skips. Synced through the exact same GitHub durable-store mechanism
+`/winrate` and `/pnl` already use -- `GITHUB_TOKEN` / `GITHUB_REPO` /
+`GITHUB_BRANCH`, no new environment variable, no second sync
+mechanism. `OPENSEA_API_KEY` is reused as-is; no new secret.
+Unconfigured means local-only, same warning line `/winrate` already
+shows.
+
+**What did NOT change:** the fire path, pre-signing, approvals, fund
+movement, listings, and the double-mint guard are untouched -- copy
+minting is a new SOURCE of jobs, not a new way to fire. Every copy
+goes through the same `arm_job` / `run_job_guarded` door a typed job
+already uses.
+
+## What's new in v2.32.0
+
+**Nice-to-haves: more chains, ABI auto-detect + Merkle proofs, gas
+presets, launchpad research.** After the Faction Sniper Bot
+comparison, the owner asked for the "nice to have, won't cost you
+mints" items too. This is the last of the three versions in this
+round (after `/pnl`, v2.30.0, and copy minting, v2.31.0).
+
+**Seven more EVM chains.** Optimism (10), Polygon (137), Blast
+(81457), Zora (7777777), Avalanche C-Chain (43114), Arc (5042, Circle's
+USDC-gas stablecoin L1) and Elysium (99901, Kinetiq's Hyperliquid L2
+that settles to HyperEVM -- confirmed genuinely separate from the
+bot's existing HyperEVM entry, chain_id 999, not a duplicate). Each
+got 2 free public RPCs, an explorer, a symbol and a block time in
+`chains.py`, the same shape the existing six already use, and
+appears automatically in the guided chain picker and the `/mint`
+chain list (both already iterate `CHAINS`, so no UI code needed to
+change). No sequencer endpoint was enabled for any of them. Solana
+and Sui stay out of scope -- see `DELIVERY_v2.32.0.md` for the
+scoping note on what a Solana/Sui build would need.
+
+**ABI auto-detect + Merkle proof input.** Paste a custom contract
+into the guided flow, or give one to `/mintcalldata auto <qty>`, and
+the bot tries to fetch its verified ABI (Sourcify first, then the
+chain's own explorer, both free, no new key) and lists its mint-like
+functions (`mint`, `claim`, `publicMint`, and similarly-named/shaped
+ones) -- auto-picking when exactly one fits, buttons (guided flow) or
+`--fn <name>` (`/mintcalldata`) when several do. A function whose
+parameters can't be safely auto-filled (e.g. a per-wallet address) is
+shown but refused at pick time rather than guessed. `--proof
+<0x..,0x..>` (`/mintcalldata`) and a new guided-flow step encode a
+Merkle proof into the call when the chosen function needs one. No
+ABI found falls back to today's `/mintcalldata` exactly, no error.
+The built call still goes through the same preview, free-only guard,
+double-mint guard and funding check every job already does -- a new
+way to build a call, never a new way to fire one.
+
+**Gas mode presets.** `--gas <auto|fast|turbo|ultra>` on `/mint` and
+`/mintcalldata`, plus matching buttons in the guided flow's tip step
+alongside "Use the chain default" / "Set a custom tip". FAST/TURBO/
+ULTRA resolve, at job-build time, to 1x/2x/4x the chain's own live
+base fee (never a flat number that ignores the chain), floored at the
+chain's existing default tip so a preset is never worse than AUTO.
+`--tip` wins when both are given. Resolves straight into the same
+`tip_wei` field a manual `--tip` already fills -- the fee-building
+functions, the pre-sign cap check and the free-only guard are all
+unchanged.
+
+**Launchpad research: FOMO4NFT, Otomate, Ohmies, Square Apes.**
+Researched first, per the spec, before writing any code. Ohmies mints
+through OpenSea on Robinhood Chain -- already fully covered by the
+existing OpenSea/SeaDrop flow, nothing to build. FOMO4NFT is a real,
+verified on-chain system but with a bespoke sliding-price/phase
+contract interface not published as one fixed ABI; Otomate is
+primarily a fungible-token launchpad with no documented standalone
+NFT mint schedule; both need a new flow this release did not build
+blindly, reported instead. Square Apes could not be verified from
+public sources under that exact name (similarly-named but different
+projects exist) -- skipped with a note, not guessed. See
+`DELIVERY_v2.32.0.md` for the sources.
+
+Test result: `tests/test_v2320.py` (102 new checks). Every other
+shipped test file passes unchanged in this build's own verification
+(one file's assertion needed a disclosed, mechanical update -- a
+running tally of guided-flow text-input states that this exact
+release's new Merkle-proof step adds an eighth one to; see
+`DELIVERY_v2.32.0.md`). `chains.py`'s new entries, the ABI/Merkle-proof
+helpers and the gas-preset resolver were verified by direct execution
+and by live research (chainlist.org / each RPC provider's own status
+page) rather than by a live `import mintbot` -- see `DELIVERY_v2.32.0.md`
+for exactly what that covered and did not.
+
+
 ## What's new in v2.29.0
 
-**Fire early if the stage opens early, plus the Base sequencer re-probe.** Two gaps Will picked from the Faction Sniper Bot comparison.
+**Fire early if the stage opens early, plus the Base sequencer re-probe.** Two gaps the owner picked from the Faction Sniper Bot comparison.
 
-1. **Fixed-time jobs now fire early.** Until now a fixed-time job ("At my time" + stage time, Will's winning setup) slept until the typed time with no polling: if the creator flipped the stage early, the job sat idle while the drop sold out. From T-60s before the typed start the job now polls the exact mint call at 1s cadence (the same sim polling wait-open jobs use); the moment any picked wallet's sim passes, it fires immediately through the existing pre-sign + fire sequence -- same guards (price-hike park, free-only, double-mint, funding), same single fire (the early path and the clock path share the one fire phase, the poll itself never signs or sends). The typed time stays the fire time and the deadline: if the stage never opens early, the job fires at the typed time exactly as before. The result message notes it in one line ("Fired 42s early — stage opened early"). SeaDrop jobs re-read the public drop every 15 ticks during the poll, on the wait-open schedule. Wait-open jobs are unchanged (they already did this).
+1. **Fixed-time jobs now fire early.** Until now a fixed-time job ("At my time" + stage time, the owner's winning setup) slept until the typed time with no polling: if the creator flipped the stage early, the job sat idle while the drop sold out. From T-60s before the typed start the job now polls the exact mint call at 1s cadence (the same sim polling wait-open jobs use); the moment any picked wallet's sim passes, it fires immediately through the existing pre-sign + fire sequence -- same guards (price-hike park, free-only, double-mint, funding), same single fire (the early path and the clock path share the one fire phase, the poll itself never signs or sends). The typed time stays the fire time and the deadline: if the stage never opens early, the job fires at the typed time exactly as before. The result message notes it in one line ("Fired 42s early — stage opened early"). SeaDrop jobs re-read the public drop every 15 ticks during the poll, on the wait-open schedule. Wait-open jobs are unchanged (they already did this).
 2. **Base sequencer re-probe, Phase A.** `base_sequencer_probe.py` + `BASE_SEQUENCER_REPROBE.md`: re-probe `https://mainnet-sequencer.base.org` FROM THE FRANCE BOX (the 2026-11-16 failure was probed from this VM and proves nothing about the France box). Read + connect behaviour only, no funds needed. Phase B (a send test, then flipping `send_only_enabled` True for Base behind Robinhood's same fallback logic) stays BLOCKED until a Base wallet is funded -- wallets 1/2/3 all hold 0 Base gas. Do NOT enable blindly.
 3. **The 8 cheap confirmed fixes from the Fable 5.2 review of v2.26.0:** `.env` now resolves from the script directory (same as `jobs.json`); an unparseable `OWNER_ID` counts as missing instead of raising a raw `ValueError`; `cheap_revert_ok` enabled on Robinhood only (a NotActive revert there costs ~0.0000015 ETH, waiting for a passing sim costs a 0.4-0.9s round trip); `opensea_find_slug_by_contract` now paginates the drops list via `next` (and logs explicitly when truncated); `_opensea_post_listing` retries only on 429/5xx/transport errors, never on a final 400/401/422; the `_busy_*` fail-closed except paths now log one line; the stale "Base has 3 working" comment fixed (2 since v2.21.6); the wait loop's other-wallet sims now run concurrently under a hard 400ms budget (first True wins, a slow sim just misses that tick and is retried next tick).
 
@@ -358,7 +603,7 @@ all, and was found only by going beyond this release's own checklist:
    comment says must never break. Fixed: each fee is now clamped to
    what is actually left of the price *before* it is applied, so the
    buyer's total always equals `sell_target` exactly, contrived fee
-   tables included. Caught in QA, not by Will or Malfoid.
+   tables included. Caught in QA, not by the owner or Malfoid.
 3. **Sending "0" to turn auto-sell off during the guided flow didn't
    work.** The custom-price prompt itself says "send 0 to turn
    auto-sell off" (matching `--sell 0`'s and the "Off" button's own
@@ -413,13 +658,13 @@ both refuse with a clear message instead of silently doing nothing.
 
 ## What's new in v2.24.1
 
-**Base's own default priority fee raised to 2 gwei** (was implicitly 0.1 gwei, the same flat fallback every chain used before an explicit value). Base orders transactions by priority fee within each ~200ms block -- the v2.24.0 release added a per-job `--tip` override for exactly this reason, and this release sets Will's chosen baseline so every Base job gets the higher tip automatically, with no `--tip` needed unless a specific drop calls for even more.
+**Base's own default priority fee raised to 2 gwei** (was implicitly 0.1 gwei, the same flat fallback every chain used before an explicit value). Base orders transactions by priority fee within each ~200ms block -- the v2.24.0 release added a per-job `--tip` override for exactly this reason, and this release sets the owner's chosen baseline so every Base job gets the higher tip automatically, with no `--tip` needed unless a specific drop calls for even more.
 
 - `chains.py`: Base's entry gains `"priority_fee_gwei": 2.0`. Every other chain's entry is untouched -- Robinhood correctly keeps relying on the 0.1 gwei fallback (it orders first-come-first-served, where the tip doesn't matter for ordering), and Ethereum's own existing 1.0 gwei stays as it was.
 - A `--tip` on a specific job still overrides this new default exactly as it overrode the old one -- nothing about how `--tip` works changed, only what Base's job gets when `--tip` is not set.
 - One stale docstring line in `_fee_fields` (which used to group "Robinhood/Base" together as "arrival-order, flat default is fine") corrected to reflect that Base no longer belongs in that group.
 
-Cost note: a ~200k-gas mint at a 2 gwei tip costs ~0.0004 ETH -- negligible either way, and not independently verified against live Base mempool data; it's Will's chosen number, not a measured optimum.
+Cost note: a ~200k-gas mint at a 2 gwei tip costs ~0.0004 ETH -- negligible either way, and not independently verified against live Base mempool data; it's the owner's chosen number, not a measured optimum.
 
 Test result: `tests/test_v2241.py` (8 new checks) confirms Base's new default end to end through the real `_fees_from_history` function (not just present in the data file), that no other chain picked up an unintended default, and that a per-job `--tip` still composes correctly on top of the new baseline. Every other shipped test file passes unchanged: 485 total, 0 failures.
 
@@ -538,7 +783,7 @@ Test result: `tests/test_v2215.py` (8 new checks) plus every earlier shipped tes
 **Stage 2c of Malfoid's review-fix build: the two remaining, riskier timing items from stage 2.** Both are more consequential than stage 2b's pure timing tweaks, so each got its own care:
 
 - **Overlapping sims across several ranked RPCs near the open, on chains with no sequencer feed.** A single RPC can lag a block behind the true chain head, so its simulation can still say "not open yet" for up to a block time after the drop genuinely opened. In the last 5 seconds around the known start, the wait loop now checks up to 3 ranked RPCs at once and fires the instant *any* of them agrees — a feed chain (which already wakes on the real block, not a timer) is untouched, and farther from the open the single-RPC check is unchanged.
-- **An opt-in "fire on the clock, not the sim" path for cheap-gas chains — shipped but inert.** Malfoid's spec described trading a possible wasted-gas revert (if the drop isn't actually open at the exact instant) for never missing the open by being one block late in the simulation. This is a real financial-risk tradeoff — which chains' gas is cheap enough to accept it is Will's call, not something this bot should decide on its own. The mechanism is built and fully tested (a new `cheap_revert_ok` field in `chains.py`, documented there), but it is **unset for every chain as of this release** — behavior is completely unchanged from v2.21.3 until Will says which chains, if any, should opt in. Even once a chain opts in, only that job's very first send skips the check; every retry afterward still re-simulates first, same as always.
+- **An opt-in "fire on the clock, not the sim" path for cheap-gas chains — shipped but inert.** Malfoid's spec described trading a possible wasted-gas revert (if the drop isn't actually open at the exact instant) for never missing the open by being one block late in the simulation. This is a real financial-risk tradeoff — which chains' gas is cheap enough to accept it is the owner's call, not something this bot should decide on its own. The mechanism is built and fully tested (a new `cheap_revert_ok` field in `chains.py`, documented there), but it is **unset for every chain as of this release** — behavior is completely unchanged from v2.21.3 until the owner says which chains, if any, should opt in. Even once a chain opts in, only that job's very first send skips the check; every retry afterward still re-simulates first, same as always.
 
 Nothing about the free-only guard, pre-signing, or the fire path's core safety checks changed.
 
@@ -559,7 +804,7 @@ Test result: `tests/test_v2213.py` (12 new checks, run against a fake controllab
 
 ## What's new in v2.21.2
 
-**Concise mint result messages, details behind a button.** The Telegram message after a mint used to show every retry's full diagnostic log by default — endpoint URLs, latencies, and verbose errors like "max fee per gas less than block base fee: address 0x..., maxFeePerGas: 20110000 baseFee: 20230000" — which buried the one thing Will actually needed to see: did it mint.
+**Concise mint result messages, details behind a button.** The Telegram message after a mint used to show every retry's full diagnostic log by default — endpoint URLs, latencies, and verbose errors like "max fee per gas less than block base fee: address 0x..., maxFeePerGas: 20110000 baseFee: 20230000" — which buried the one thing the owner actually needed to see: did it mint.
 
 Now the default message shows only: job number, project name, wallet, token id, tx hash, and the explorer link. A failed wallet gets one short reason ("fee too low", "reverted on-chain", "timed out waiting for an RPC", etc.) instead of the raw error text. A **📋 Show details** button under the message expands it in place to the full [fire-stages]/[rpc-result] log and timing facts; tapping it again (**🔼 Hide details**) collapses it back. Nothing is lost — the full detail stays in the job record and the server log exactly as before; the button just re-renders the same message from what's already saved, on demand.
 
@@ -577,7 +822,7 @@ Each sender also fires a little *before* the nominal open — half its own measu
 
 If a persistent sender is missing for any endpoint the job is configured to use (not warmed this round, or warming never ran), the whole broadcast falls back to the old thread-pool path rather than quietly narrowing the fan-out to fewer endpoints than configured.
 
-**Engineering note on scope, flagged for Will and Malfoid:** the spec described "one dedicated sender thread loops sock.sendall() over the warmed sockets." This release uses one persistent thread *per endpoint* (plural threads, each independent) rather than one thread looping over multiple sockets in sequence, and reuses the existing `conn.request()`/`getresponse()` machinery rather than hand-built raw socket bytes and a hand-rolled HTTP response parser. Both choices trade a small amount of theoretical latency for meaningfully lower regression risk on the bot's most safety-critical path: independent per-endpoint threads can never have one slow socket block another's send, and reusing proven request/response code avoids introducing new parsing edge cases (chunked encoding, keep-alive quirks) into a path whose whole job is firing exactly once per wallet.
+**Engineering note on scope, flagged for the owner and Malfoid:** the spec described "one dedicated sender thread loops sock.sendall() over the warmed sockets." This release uses one persistent thread *per endpoint* (plural threads, each independent) rather than one thread looping over multiple sockets in sequence, and reuses the existing `conn.request()`/`getresponse()` machinery rather than hand-built raw socket bytes and a hand-rolled HTTP response parser. Both choices trade a small amount of theoretical latency for meaningfully lower regression risk on the bot's most safety-critical path: independent per-endpoint threads can never have one slow socket block another's send, and reusing proven request/response code avoids introducing new parsing edge cases (chunked encoding, keep-alive quirks) into a path whose whole job is firing exactly once per wallet.
 
 Nothing on the free-only guard, pre-signing, simulation, or receipt handling changed.
 
@@ -602,7 +847,7 @@ Test result: `tests/test_v2210.py` (14 new checks, including the exact double-mi
 
 ## What's new in v2.20.2
 
-**One fix from Malfoid's report of the guided `/mint` flow.** Will reported the flow now sends a brand-new message at every step (chain question, then contract prompt, then each next step — each with its own Cancel button), instead of staying in one message block as before.
+**One fix from Malfoid's report of the guided `/mint` flow.** the owner reported the flow now sends a brand-new message at every step (chain question, then contract prompt, then each next step — each with its own Cancel button), instead of staying in one message block as before.
 
 The guided `/mint` flow — chain, contract, stage, quantity, price, start time, wait mode, wallets, and confirm — now edits a single message in place at every step, instead of sending a new one each time. Tapping a button edits the message it's attached to directly; pasting text (a contract address, a custom quantity/price/time, a wallet list) edits the bot's own last prompt message. The Cancel button stays on that one message the whole way through. The spinner from v2.20.0's "button feel" work animates that same single message too, instead of adding another one of its own.
 
@@ -760,11 +1005,11 @@ Check before trusting it in a race: run the host's NTP status (`timedatectl` / `
 
 ## What's new in v2.17.14
 
-**Changelog wording fixed, /feecheck off the event loop, pre-sign fee refusal now reaches Telegram.** Claude's v2.17.13 review found three small items. (1) The v2.17.13 changelog entry overclaimed: it said Claude's v2.17.12 review "verified the 3-param feeHistory fix live", but Claude ran the real fee functions against mocked fee calls, not live nodes. The entry now says what was actually tested and how, and cites the real live proof instead: Will's /feecheck on 2026-11-21 (cap 0.220 gwei, source batch-feeHistory, base fee 0.020 gwei). (2) `/feecheck` used to call `get_w3()` and `load_wallets()` directly on the event loop and only the fee snapshot ran via `asyncio.to_thread`; the whole blocking read (w3, wallets, snapshot) now runs in one thread, so the handler never blocks the loop, even briefly. (3) When the pre-sign path refuses to sign because the fees are unreadable or the cap guard fails closed, the owner now gets a Telegram message with the refusal reason at refusal time, so he knows the fast path is gone before the drop instead of finding out after it failed. Refusal only, no message on healthy jobs, and the send is fire-and-forget after the refusal decision, never on the fire path's critical section. Test result: 0 failures.
+**Changelog wording fixed, /feecheck off the event loop, pre-sign fee refusal now reaches Telegram.** Claude's v2.17.13 review found three small items. (1) The v2.17.13 changelog entry overclaimed: it said the v2.17.12 review "verified the 3-param feeHistory fix live", but the review ran the real fee functions against mocked fee calls, not live nodes. The entry now says what was actually tested and how, and cites the real live proof instead: a /feecheck run on 2026-11-21 (cap 0.220 gwei, source batch-feeHistory, base fee 0.020 gwei). (2) `/feecheck` used to call `get_w3()` and `load_wallets()` directly on the event loop and only the fee snapshot ran via `asyncio.to_thread`; the whole blocking read (w3, wallets, snapshot) now runs in one thread, so the handler never blocks the loop, even briefly. (3) When the pre-sign path refuses to sign because the fees are unreadable or the cap guard fails closed, the owner now gets a Telegram message with the refusal reason at refusal time, so he knows the fast path is gone before the drop instead of finding out after it failed. Refusal only, no message on healthy jobs, and the send is fire-and-forget after the refusal decision, never on the fire path's critical section. Test result: 0 failures.
 
 ## What's new in v2.17.13
 
-**On-demand /feecheck, pinned library versions, pre-sign cap guard fail-closed, no test counts in the changelog.** Claude's v2.17.12 review ran the real fee functions against mocked fee calls (fallback cap 0.221 gwei, re-sign cap 0.250 gwei at base fee 20,230,000 wei) -- not against live nodes -- and raised four items. The fix was proven live by Will's /feecheck on 2026-11-21 (cap 0.220 gwei, source batch-feeHistory, base fee 0.020 gwei). (1) A new `/feecheck [chain]` command (owner-only, robinhood default) runs the same fee snapshot a pre-sign would and prints the cap in gwei, its source (batch-feeHistory, batch-gasPrice, or sequential) and the base fee, so the fix can be verified live without arming anything -- on robinhood want cap ~0.22 gwei and source=batch-feeHistory. (2) `requirements.txt` pins the exact versions from the test venv (web3==8.0.0, eth-account==0.14.0, python-telegram-bot==22.8, tzdata==2026.6); eth-account is pinned explicitly because the tx decoder imports its private `eth_account._utils.legacy_transactions` module. (3) The pre-sign cap guard is fail-closed: when the batch fee call AND the sequential web3 fee call both fail, the job refuses to sign and logs why -- no 1.5x gasPrice fallback for pre-signed txs. The live-send path keeps its 1.5x fallback. The arm-time funding check signs nothing, so when fee_history fails it still estimates the pre-signed ceiling from the gas price (6x + 0.1 gwei, the same proxy the batch uses) instead of the flat 1 gwei fallback. (4) Test counts are dropped from the changelog (entries say "0 failures" only): the v2.17.12 count is removed because Claude's count by the same LAST FOOTER PER FILE method differs, so it is not reproducible across machines. Older entries keep their counts as history. Test result: 0 failures.
+**On-demand /feecheck, pinned library versions, pre-sign cap guard fail-closed, no test counts in the changelog.** Claude's v2.17.12 review ran the real fee functions against mocked fee calls (fallback cap 0.221 gwei, re-sign cap 0.250 gwei at base fee 20,230,000 wei) -- not against live nodes -- and raised four items. The fix was proven live by a /feecheck run on 2026-11-21 (cap 0.220 gwei, source batch-feeHistory, base fee 0.020 gwei). (1) A new `/feecheck [chain]` command (owner-only, robinhood default) runs the same fee snapshot a pre-sign would and prints the cap in gwei, its source (batch-feeHistory, batch-gasPrice, or sequential) and the base fee, so the fix can be verified live without arming anything -- on robinhood want cap ~0.22 gwei and source=batch-feeHistory. (2) `requirements.txt` pins the exact versions from the test venv (web3==8.0.0, eth-account==0.14.0, python-telegram-bot==22.8, tzdata==2026.6); eth-account is pinned explicitly because the tx decoder imports its private `eth_account._utils.legacy_transactions` module. (3) The pre-sign cap guard is fail-closed: when the batch fee call AND the sequential web3 fee call both fail, the job refuses to sign and logs why -- no 1.5x gasPrice fallback for pre-signed txs. The live-send path keeps its 1.5x fallback. The arm-time funding check signs nothing, so when fee_history fails it still estimates the pre-signed ceiling from the gas price (6x + 0.1 gwei, the same proxy the batch uses) instead of the flat 1 gwei fallback. (4) Test counts are dropped from the changelog (entries say "0 failures" only): the v2.17.12 count is removed because the count by the same LAST FOOTER PER FILE method differs, so it is not reproducible across machines. Older entries keep their counts as history. Test result: 0 failures.
 
 ## What's new in v2.17.12
 
@@ -865,7 +1110,7 @@ inclusion. The host's Germany location is not changed by this release.
 
 ## What's new in v2.17.3
 
-**The Claude v2.17.2 audit fixes.** Two changes from Claude's review of v2.17.2. Neither touches the fire path: no new RPC calls, no added delay at the open, and minting is not slower.
+**The v2.17.2 audit fixes.** Two changes from the review of v2.17.2. Neither touches the fire path: no new RPC calls, no added delay at the open, and minting is not slower.
 
 - **The key leak is fixed at the chokepoint, not one call site.** v2.17.2 redacted `/balance`, but a raw web3 exception could still reach Telegram and `jobs.json` from the fire path: `_mint_tx_dict` makes direct web3 calls (nonce, gas estimate) on the keyed connection, and a failure flows into `last_error` / `skip_reason`, then into the job result message and the saved job result. A real Alchemy 401 embeds the key at position 83, inside both `[:200]` and `[:120]`. The fix redacts once at the chokepoints: `say` redacts every job message before it is sent, and `_mark_finished` redacts the result before it is saved to `jobs.json`. The direct sends are covered too (`/send`'s reply, `arm_job`'s "could not reach" return), and the `[presign]` reason lines now use `_redact_urls_in_text` instead of `_redact_rpc_url` (which returned `"?"` for a whole sentence, losing the message). One finding on the way: `get_w3`'s own redaction was incomplete — its `.replace(url, ...)` only caught errors that embed the full URL (a 401); a requests-style connection error names the host and the `/v2/<key>` path separately, so the key survived. `get_w3` now uses `_redact_urls_in_text` too. The launch failure path and `_broadcast_raw_tx` were already safe and are unchanged.
 - **The tests are portable.** All 19 test files hardcoded `/home/hatch/workspace/mintbot/...`, so they only ran on one machine. They now resolve paths through a shared helper (`mintbot_test_paths.py`, next to the tests) that tries, in order: a `MINTBOT_DIR` env var, the release-zip layout (code at the zip root, tests in `tests/`), the workspace layout (code in `../mintbot/`), and the old hardcoded path as a last fallback only. `companions_drop.json` (the fixture `test_v2165` needs) now ships in the zip's `tests/` directory. No test assertions changed, only the path resolution.
@@ -874,7 +1119,7 @@ Nothing else changed: same pre-sign path, same wait loop, same allowlist route, 
 
 ## What's new in v2.17.2
 
-**The Claude v2.17 audit fixes.** Four small changes from Claude's review of v2.17. None of them touches the fire path: no new RPC calls, no added delay at the open, and minting is not slower.
+**The v2.17 audit fixes.** Four small changes from the review of v2.17. None of them touches the fire path: no new RPC calls, no added delay at the open, and minting is not slower.
 
 - **T-10 check is direction-aware.** `_t10_drop_check` used to abort the job on any start change. A start moved *later* still aborts, but a start moved *earlier* means the drop is already open, so the job proceeds instead of aborting. The end-time comparison is unchanged (any end change still aborts), and `_presign_gate` is untouched.
 - **/balance can no longer leak the RPC key.** The `/balance` handler interpolated a raw web3 exception into Telegram, and a failed balance read can embed the full keyed RPC URL. The exception now goes through `_redact_urls_in_text`, which replaces any embedded http(s) URL with its scheme+host form and blanks any `/v2/<key>` path. This only runs when the user sends `/balance`; it never runs during a mint.
@@ -920,7 +1165,7 @@ Nothing else changed: same pre-signed fire, same 5s window, same redaction, same
 
 ## What's new in v2.16.13
 
-**The second Claude-audit fix release.** Claude diffed v2.16.12 against v2.16.11 and tested the warmed-connection code; all five fixes checked out, and he found three new problems and one miss. What changed:
+**The second audit fix release.** A diff of v2.16.12 against v2.16.11 and a test of the warmed-connection code; all five fixes checked out, and three new problems and one miss were found. What changed:
 
 - **Security: RPC URLs are redacted everywhere they are printed.** A keyed RPC URL (Alchemy is `.../v2/<key>`) used to reach Telegram, `jobs.json`, and the host logs through error text and the `[fire] via` field. One `_redact_rpc_url` helper now reduces every printed URL to scheme+host. The key was checked on the host before this release and had not leaked anywhere, and this lands before the first successful pre-signed mint, which would have been the first leak.
 - **One warmed connection per wallet slot.** `http.client` is not thread-safe and the fire phase sends every wallet in its own thread, so one thread could close the socket under another. Each wallet slot now gets its own connection per URL, and a closed one is dropped from its pool instead of being reused.
@@ -935,7 +1180,7 @@ Honest expectation: the open second is now one send latency per wallet on the wa
 
 ## What's new in v2.16.12
 
-**The Claude-audit fix release.** Claude read v2.16.11 and named 9 things; 7 checked out against the live code, and this release is all of them. Its "no git or tests" line was wrong (the repo has 3 commits and 13 test files), and the Alchemy key it asked for was already set on the host. What changed:
+**The audit fix release.** A review of v2.16.11 named 9 things; 7 checked out against the live code, and this release is all of them. Its "no git or tests" line was wrong (the repo has 3 commits and 13 test files), and the Alchemy key it asked for was already set on the host. What changed:
 
 - **Fee clamp.** `_fee_fields` floors maxFeePerGas at tip + 0.05 gwei. At low base fees the old 2xbase + 0.05 gwei math built a cap below the tip, which nodes reject outright. Ethereum's base fee was ~0.126 gwei when this was found, so an Ethereum mint would have been rejected on all 3 attempts.
 - **/cancel no longer leaks the probe loop.** `run_job` is wrapped in try/finally that stops the probe on every exit. Before, cancelling a job left its probe hitting the RPCs every 5 seconds forever.
@@ -1032,8 +1277,7 @@ pre-signed fire.
 ## What's new in v2.16.9
 
 **Concurrent wallet firing, chain-clock alignment, multi-RPC
-broadcast, per-chain tip, and bug fixes.** Claude read the v2.16.6
-code as a second reviewer and found the bot still did its slowest
+broadcast, per-chain tip, and bug fixes.** A second review of the v2.16.6 code found the bot still did its slowest
 work one wallet at a time: wallet 2 fired only after wallet 1's
 mint receipt AND auto-send receipt were both in, which is 12 to 24
 seconds of dead time on Ethereum, and the blocking calls froze the

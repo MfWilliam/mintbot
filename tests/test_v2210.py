@@ -78,7 +78,11 @@ ns = {"Web3": FakeWeb3, "datetime": datetime, "timezone": timezone, "time": time
       "token_ids_from_receipt": token_ids_from_receipt,
       "TransactionNotFound": TransactionNotFound,
       "_FEE_KEYS": ("maxFeePerGas", "maxPriorityFeePerGas")}
-lift(ns, "_hash0x", "_record_sent", "_late_receipt_check")
+lift(ns, "_hash0x", "_record_sent", "_late_receipt_check",
+     # (v2.30.0, disclosed fixture update -- assertions unchanged)
+     # _late_receipt_check now also calls this to capture the mint's
+     # gas cost for /pnl; lifted for real, not stubbed.
+     "_receipt_gas_cost_wei")
 
 
 def mkstate(addr="0xAAA"):

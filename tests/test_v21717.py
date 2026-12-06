@@ -119,7 +119,11 @@ ns = {"Web3": FakeWeb3, "json": json, "time": FastTime, "asyncio": FastAsyncio,
 lift(ns, "_tg_chunks", "_hash0x", "_record_sent", "_late_receipt_check",
      "_final_pending_check", "_presign_receipt_timeout", "_record_presigned_on_job",
      "_sync_fire_record", "_seed_states_from_record", "_recover_firing_job",
-     "run_job_guarded")
+     "run_job_guarded",
+     # (v2.30.0, disclosed fixture update -- assertions unchanged)
+     # _late_receipt_check now also calls this to capture the mint's
+     # gas cost for /pnl; lifted for real, not stubbed.
+     "_receipt_gas_cost_wei")
 
 # ---- Telegram split
 ch = ns["_tg_chunks"]

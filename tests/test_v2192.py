@@ -62,7 +62,7 @@ def buttons(markup_or_rows):
     return [b for row in rows for b in row]
 
 
-W1 = "0x3cc3B44b2C09b9a1E435C2460fEEDb70c593EfAD"
+W1 = "0x1111111111111111111111111111111111111111"
 W2 = "0x" + "ab" * 20
 NFT = "0x" + "11" * 20
 now = datetime.now(timezone.utc)

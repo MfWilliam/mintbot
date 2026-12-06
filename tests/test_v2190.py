@@ -351,8 +351,14 @@ ba = ast.get_source_segment(SRC, FDEFS["_build_app"])
 # check was first written -- same pattern, one more state.
 # (v2.25.0) SELL_CUSTOM is a seventh: the optional custom auto-sell
 # price entry, same pattern again, one more state on top of TIP_CUSTOM.
+# (v2.32.0) PROOF is an eighth: the guided flow's new Merkle-proof
+# entry (ABI auto-detect), same pattern again, one more state on
+# top of SELL_CUSTOM -- disclosed in DELIVERY_v2.32.0.md as a
+# deliberate, mechanical update to this exact running tally, the
+# same way v2.24.0 and v2.25.0's own additions already updated it
+# before this release touched anything.
 check("flow text inputs ignore menu labels",
-      ba.count("filters.TEXT & ~filters.COMMAND & ~MENU_FILTER") == 7)
+      ba.count("filters.TEXT & ~filters.COMMAND & ~MENU_FILTER") == 8)
 check("menu tap mid-flow ends the flow", "MessageHandler(MENU_FILTER, menu_text)" in ba
       and "MessageHandler(MINT_FILTER, mint_menu_entry)" in ba)
 check("router and /menu registered", 'CallbackQueryHandler(ui_router, pattern="^ui:")' in ba
