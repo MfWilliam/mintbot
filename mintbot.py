@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.33.0 - a personal FCFS minting bot.
+MintBot v2.34.1 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2053,6 +2053,80 @@ async def _get_w3_async(chain_key):
     return await asyncio.to_thread(get_w3, chain_key)
 
 
+# ---------------------------------------------------------------- copy-log RPC fallback (v2.33.1)
+# Query-level rejection on a getLogs call (400/403/-32701/an
+# "address required" policy message) is NOT a dead connection --
+# get_w3's own is_connected()/chain_id check on that same endpoint
+# still passes, so get_w3 would just hand back the same cached
+# connection forever. This is the copy-log poller's own narrow
+# fallback: drop the cache and connect directly to the SINGLE next
+# RPC in the chain's existing ranked list (get_w3's own order, no
+# second ranking system). Used only by _copy_log_scan_chain_sync,
+# below; every other caller of get_w3 is unaffected.
+
+# NOTE: the getLogs error classifier itself is defined INSIDE
+# _copy_log_scan_chain_sync (nested), not here -- see that
+# function. It needs no module-level constant, which keeps it
+# fully self-contained wherever it is lifted out and exec'd.
+
+
+def _w3_endpoint_url(w3):
+    """Best-effort URL a Web3 instance is actually talking to (its
+    HTTPProvider's endpoint_uri), or None when that is not
+    available (a fake/test w3). Never raises."""
+    try:
+        return w3.provider.endpoint_uri
+    except Exception:
+        return None
+
+
+def _copy_log_fallback_w3(chain_key, failed_url):
+    """(v2.33.1) One fallback attempt after a query-level
+    rejection: drop the cached connection for this chain and
+    connect directly to the SINGLE next RPC in the chain's ranked
+    list (get_w3's existing order) after failed_url -- never the
+    one that just got rejected, never cascading through the rest
+    of the list in one cycle (the caller only calls this once per
+    poll). On success this becomes the new cached connection for
+    the chain (get_w3's own normal caching picks it up from here
+    on -- no second ranking system). Raises ConnectionError when
+    there is no next endpoint to try, or it fails at the transport
+    level too; a second QUERY-level rejection on that endpoint is
+    not raised here -- the caller's retried getLogs call surfaces
+    that itself, same as the first attempt."""
+    _web3_cache.pop(chain_key, None)
+    _web3_checked_at.pop(chain_key, None)
+    cfg = CHAINS[chain_key]
+    urls = _ranked_read_rpcs(chain_key)
+    if failed_url in urls:
+        idx = urls.index(failed_url)
+        nxt = urls[idx + 1] if idx + 1 < len(urls) else None
+    else:
+        # Unknown origin (e.g. a fake/test w3, or the URL moved in
+        # the ranked list between calls) -- fall back to the first
+        # ranked endpoint rather than giving up.
+        nxt = urls[0] if urls else None
+    if nxt is None:
+        raise ConnectionError(
+            f"no further ranked RPC for {cfg['name']} to fall back to")
+    try:
+        w3 = Web3(Web3.HTTPProvider(nxt, request_kwargs={"timeout": 10}))
+        if not w3.is_connected():
+            raise ConnectionError(f"{_redact_rpc_url(nxt)}: no connection")
+        if w3.eth.chain_id != cfg["chain_id"]:
+            raise ConnectionError(
+                f"{_redact_rpc_url(nxt)}: chain id {w3.eth.chain_id}, "
+                f"expected {cfg['chain_id']}")
+    except ConnectionError:
+        raise
+    except Exception as e:
+        raise ConnectionError(
+            f"{_redact_rpc_url(nxt)}: {_redact_urls_in_text(str(e))}")
+    _web3_cache[chain_key] = w3
+    _web3_checked_at[chain_key] = time.monotonic()
+    return w3
+
+
 # ---------------------------------------------------------------- RPC selection (v2.16.11)
 # Three lists per chain, kept apart on purpose:
 #   read RPCs    : public list, private keyed one first when set.
@@ -2261,7 +2335,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.33.0"
+MINTBOT_USER_AGENT = "MintBot/2.34.1"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -6929,12 +7003,17 @@ async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """(v2.30.0) /pnl [name|contract|part of a name] -- ZyPer-style
     profit & loss per collection. Owner-only, read-only, on-demand
     (no background polling) -- same shape as /winrate and /listings.
-    Run in a thread: it can make OpenSea HTTP calls, which must never
-    block the event loop other jobs rely on."""
+    Run in a thread (v2.34.1: the dedicated Telegram-command executor,
+    not the shared default pool -- see section 2 of
+    SPEC-v2.34.1-reliability-fix.txt): it can make OpenSea HTTP calls,
+    which must never block the event loop other jobs rely on."""
     if not await _owner_only(update):
         return
     query = " ".join(context.args) if context.args else None
-    text = await asyncio.to_thread(_pnl_report, query)
+    # (v2.34.1, section 2) Dedicated Telegram-command executor -- see
+    # _run_cmd_in_telegram_executor's docstring. Same call, same args,
+    # same result; only which executor runs it changed.
+    text = await _run_cmd_in_telegram_executor(_pnl_report, query)
     await update.message.reply_text(text)
 
 
@@ -6973,7 +7052,8 @@ async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # the six chains in OPENSEA_LISTING_CHAINS (== CHAINS) are polled;
 # any other chain is impossible here since nothing outside those six
 # can be watched in the first place.
-_copy_stats = {"watchlist": {}, "copied": [], "skips": [], "log_chains": {}}
+_copy_stats = {"watchlist": {}, "copied": [], "skips": [], "log_chains": {},
+               "log_range_blocks": {}}
 _COPY_LOCK = threading.Lock()
 COPY_STATS_FILE = os.path.join(_JOBS_DIR, "copy.json")
 # Deliberately NOT an env-configurable path (same reasoning as
@@ -6993,13 +7073,31 @@ COPY_BREAK_THRESHOLD = 3       # consecutive full failures before the one "watch
 # a plain Transfer from the zero address).
 COPY_LOG_POLL_SECS = 5          # per-chain log poll cadence (tunable)
 COPY_LOG_BACKOFF_MAX_SECS = 60  # exponential backoff cap on an RPC error/429
-COPY_LOG_MAX_RANGE_BLOCKS = 2000  # clamp: never scan more than this many
-                                  # blocks in one eth_getLogs call (first
-                                  # run after upgrade, or a long gap)
+COPY_LOG_MAX_RANGE_BLOCKS = 1000  # (v2.33.1, was 2000 -- 2026-12-06 live
+                                  # failures: avalanche/hyperevm/ink all
+                                  # rejected a 2,000-block eth_getLogs
+                                  # range) starting range for a chain's
+                                  # FIRST scan (no persisted working range
+                                  # yet). Avalanche and HyperEVM both
+                                  # document a 1,000-block cap, so this
+                                  # is not a guess; a chain that allows
+                                  # more loses nothing (the poller catches
+                                  # up in COPY_LOG_POLL_SECS-sized steps
+                                  # right after the first scan). NOT a
+                                  # hard ceiling once a per-chain working
+                                  # range is persisted in copy.json's
+                                  # log_range_blocks -- see
+                                  # _copy_log_range_blocks below.
+COPY_LOG_MIN_RANGE_BLOCKS = 100   # (v2.33.1) floor: a chain's adaptive
+                                  # range (see _copy_log_shrink_range)
+                                  # never shrinks below this.
 
 
 def _copy_default():
-    return {"watchlist": {}, "copied": [], "skips": [], "log_chains": {}}
+    # (v2.33.1) log_range_blocks added alongside log_chains: the
+    # per-chain adaptive scan range (see _copy_log_range_blocks).
+    return {"watchlist": {}, "copied": [], "skips": [], "log_chains": {},
+            "log_range_blocks": {}}
 
 
 def load_copy_stats():
@@ -7011,7 +7109,8 @@ def load_copy_stats():
         try:
             with open(COPY_STATS_FILE) as f:
                 loaded = json.load(f)
-            for k in ("watchlist", "copied", "skips", "log_chains"):
+            for k in ("watchlist", "copied", "skips", "log_chains",
+                      "log_range_blocks"):
                 loaded.setdefault(k, _copy_default()[k])
             _copy_stats = loaded
             return
@@ -7022,7 +7121,8 @@ def load_copy_stats():
     if remote is not None:
         _sha, data = remote
         if isinstance(data, dict):
-            for k in ("watchlist", "copied", "skips", "log_chains"):
+            for k in ("watchlist", "copied", "skips", "log_chains",
+                      "log_range_blocks"):
                 data.setdefault(k, _copy_default()[k])
             _copy_stats = data
             try:
@@ -7872,6 +7972,60 @@ def _copy_log_set_last_block(chain_key, block_num):
     _sync_copy_durable_background()
 
 
+def _copy_log_range_blocks(chain_key):
+    """(v2.33.1) Per-chain working eth_getLogs range, persisted in
+    copy.json next to log_chains. Defaults to
+    COPY_LOG_MAX_RANGE_BLOCKS (the first-scan cap) when this chain
+    has never been shrunk -- so a chain that has never rejected a
+    range just uses the normal starting point. Floored at
+    COPY_LOG_MIN_RANGE_BLOCKS even if copy.json somehow has a
+    smaller/garbage value (e.g. hand-edited). Never raises."""
+    try:
+        with _COPY_LOCK:
+            rb = (_copy_stats.get("log_range_blocks") or {}).get(chain_key)
+        if rb is None:
+            return COPY_LOG_MAX_RANGE_BLOCKS
+        return max(COPY_LOG_MIN_RANGE_BLOCKS, int(rb))
+    except Exception:
+        return COPY_LOG_MAX_RANGE_BLOCKS
+
+
+def _copy_log_set_range_blocks(chain_key, blocks):
+    """Persist this chain's working range, local file + durable
+    store, same discipline as _copy_log_set_last_block. Never
+    raises."""
+    try:
+        with _COPY_LOCK:
+            rb = _copy_stats.setdefault("log_range_blocks", {})
+            rb[chain_key] = int(blocks)
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copylog] could not persist working range for "
+              f"{chain_key}: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+def _copy_log_shrink_range(chain_key):
+    """(v2.33.1) Halve this chain's working range on a range
+    rejection (1000 -> 500 -> 250, floor COPY_LOG_MIN_RANGE_BLOCKS)
+    and persist it, so the chain's NEXT poll -- never this same
+    cycle, the rejected range is never retried -- uses the smaller
+    size even across a restart. Returns the new range. Never
+    raises."""
+    current = _copy_log_range_blocks(chain_key)
+    new = max(COPY_LOG_MIN_RANGE_BLOCKS, current // 2)
+    if new != current:
+        _copy_log_set_range_blocks(chain_key, new)
+        print(f"[copylog] {chain_key} range rejected at {current} "
+              f"blocks; shrinking to {new} for the next poll", flush=True)
+    else:
+        print(f"[copylog] {chain_key} range rejected at the "
+              f"{current}-block floor; backing off instead of "
+              f"shrinking further", flush=True)
+    return new
+
+
 _COPY_LOG_FAIL_STATE = {}  # chain_key -> {"fail_count": int}
 
 
@@ -7911,40 +8065,128 @@ def _copy_log_scan_chain_sync(chain_key, watched_lower, from_block, to_block):
     (so the caller backs off without ever retrying tight), or a
     short message for any other RPC problem (both trigger the same
     per-chain backoff + OpenSea-fallback-for-this-chain behaviour
-    upstream). Never raises."""
+    upstream).
+
+    (v2.33.1) Two new, narrowly-scoped error paths, both observed
+    live on the host console 2026-12-06 -- neither touches the
+    getLogs call construction itself (still no `address` filter,
+    ever):
+      - A range rejection (-32602 / "block range too large" /
+        "exceeds max block range") shrinks this chain's persisted
+        working range (_copy_log_shrink_range) and is reported back
+        as "range_too_large: ..." -- the caller backs this chain
+        off exactly like any other error; the SMALLER range is
+        picked up on the chain's NEXT poll (_copy_log_poll_chain_once
+        reads it fresh every call), never retried this same cycle.
+      - A query-level rejection (400 / 403 / -32701 / an
+        "address required" policy message) drops the cached
+        connection and retries this SAME scan once against the
+        single next RPC in the chain's ranked list
+        (_copy_log_fallback_w3). Exactly one fallback attempt --
+        if that also fails, it is reported back like any other
+        error and the caller backs off as today; no cascading
+        through the rest of the list in one cycle.
+      - A 429 is excluded from the fallback above on purpose: it is
+        still reported back as plain "429" so the caller backs off
+        exponentially, same as before this release.
+    Never raises."""
+    def _classify_getlogs_error(msg):
+        # (v2.33.1) Nested, not a module-level function: this way,
+        # lifting just THIS function's source (as every test file
+        # in this pack's style does, including the ones written
+        # before this release that lift _copy_log_scan_chain_sync
+        # alone) always carries its own classifier with it -- no
+        # extra name a caller has to separately provide. Sorts a
+        # getLogs failure message into one of four buckets so the
+        # two v2.33.1 fixes never fire on the wrong kind of error:
+        # "429" (rate limit -- EXCLUDED from the RPC fallback, back
+        # off as today), "range" (-32602 / a range-too-large
+        # message -- shrink this chain's working range), "query"
+        # (400/403/-32701 / an address-required policy message --
+        # one same-cycle RPC fallback attempt), or "other"
+        # (anything else -- today's plain backoff). 429 is checked
+        # first since the spec explicitly excludes it even if a
+        # message happened to also match another pattern. Never
+        # raises.
+        text = str(msg or "")
+        if re.search(r"\b429\b|too many requests", text, re.IGNORECASE):
+            return "429"
+        if re.search(r"-32602|block range too large|exceeds max block range",
+                     text, re.IGNORECASE):
+            return "range"
+        if re.search(r"-32701|specify an address|\bbad request\b"
+                     r"|\bforbidden\b|\b400\b|\b403\b", text, re.IGNORECASE):
+            return "query"
+        return "other"
+
     try:
         w3 = get_w3(chain_key)
     except Exception as e:
         return [], f"chain unreachable: {_redact_urls_in_text(str(e))[:100]}"
     to_topics = [_addr_to_topic(a) for a in watched_lower]
-    candidates = []
-    try:
-        raw721 = w3.eth.get_logs({
+
+    def _run_scan(w3obj):
+        # The three getLogs calls, byte-for-byte what v2.33.0 built
+        # -- no `address` key anywhere, on purpose: any contract can
+        # mint. Factored out so the v2.33.1 fallback attempt below
+        # can retry the EXACT same three calls against a different
+        # connection without duplicating them.
+        found = []
+        raw721 = w3obj.eth.get_logs({
             "fromBlock": from_block, "toBlock": to_block,
             "topics": [TRANSFER_TOPIC0, ZERO_ADDRESS_TOPIC, to_topics]})
         for log in raw721:
             parsed = _parse_erc721_mint_log(_normalize_log(log), watched_lower)
             if parsed:
-                candidates.append(parsed)
-        raw_single = w3.eth.get_logs({
+                found.append(parsed)
+        raw_single = w3obj.eth.get_logs({
             "fromBlock": from_block, "toBlock": to_block,
             "topics": [TRANSFER_SINGLE_TOPIC0, None, ZERO_ADDRESS_TOPIC, to_topics]})
         for log in raw_single:
             parsed = _parse_erc1155_single_mint_log(_normalize_log(log), watched_lower)
             if parsed:
-                candidates.append(parsed)
-        raw_batch = w3.eth.get_logs({
+                found.append(parsed)
+        raw_batch = w3obj.eth.get_logs({
             "fromBlock": from_block, "toBlock": to_block,
             "topics": [TRANSFER_BATCH_TOPIC0, None, ZERO_ADDRESS_TOPIC, to_topics]})
         for log in raw_batch:
-            candidates.extend(
+            found.extend(
                 _parse_erc1155_batch_mint_logs(_normalize_log(log), watched_lower))
+        return found
+
+    try:
+        return _run_scan(w3), None
     except Exception as e:
         msg = str(e)
-        if "429" in msg or "too many requests" in msg.lower():
+        kind = _classify_getlogs_error(msg)
+        if kind == "429":
             return [], "429"
+        if kind == "range":
+            _copy_log_shrink_range(chain_key)
+            return [], (f"range_too_large: "
+                        f"{_redact_urls_in_text(msg)[:150]}")
+        if kind == "query":
+            failed_url = _w3_endpoint_url(w3)
+            try:
+                w3b = _copy_log_fallback_w3(chain_key, failed_url)
+            except Exception as e2:
+                return [], (f"getLogs rejected, no fallback RPC "
+                            f"reachable: "
+                            f"{_redact_urls_in_text(str(e2))[:150]}")
+            try:
+                return _run_scan(w3b), None
+            except Exception as e3:
+                msg3 = str(e3)
+                kind3 = _classify_getlogs_error(msg3)
+                if kind3 == "429":
+                    return [], "429"
+                if kind3 == "range":
+                    _copy_log_shrink_range(chain_key)
+                    return [], (f"range_too_large (fallback RPC): "
+                                f"{_redact_urls_in_text(msg3)[:150]}")
+                return [], (f"getLogs failed after one RPC fallback: "
+                            f"{_redact_urls_in_text(msg3)[:150]}")
         return [], f"getLogs failed: {_redact_urls_in_text(msg)[:150]}"
-    return candidates, None
 
 
 async def _copy_log_poll_chain_once(app, chain_key):
@@ -7964,7 +8206,13 @@ async def _copy_log_poll_chain_once(app, chain_key):
     never sleeps and never retries. Never touches the fire path or
     a fire-path lock, only ever reaches it through
     _copy_consider_candidate -> arm_job, the same door every typed
-    job and the OpenSea poller already use."""
+    job and the OpenSea poller already use.
+
+    (v2.33.1) The scan range is this chain's own persisted working
+    range (_copy_log_range_blocks), not the fixed
+    COPY_LOG_MAX_RANGE_BLOCKS constant -- so a chain that has had
+    its range shrunk by a rejection uses the smaller size here on
+    every subsequent call, including after a restart."""
     with _COPY_LOCK:
         watched_lower = list(_copy_stats["watchlist"].keys())
     if not watched_lower:
@@ -7974,13 +8222,30 @@ async def _copy_log_poll_chain_once(app, chain_key):
         latest = await asyncio.to_thread(lambda: w3.eth.block_number)
     except Exception as e:
         return f"chain unreachable: {_redact_urls_in_text(str(e))[:100]}"
+    # (v2.33.1) Inlined rather than calling _copy_log_range_blocks
+    # directly: identical lookup, kept self-contained here (same
+    # reasoning as the nested classifier in _copy_log_scan_chain_sync
+    # above -- this function's own dependency list stays exactly
+    # what it always needed: _copy_stats/_COPY_LOCK/
+    # COPY_LOG_MAX_RANGE_BLOCKS, already required before this
+    # release, plus the floor constant only touched when a
+    # persisted range actually exists). _copy_log_range_blocks
+    # itself stays the one public reader other code (and
+    # _copy_log_shrink_range) calls.
+    try:
+        with _COPY_LOCK:
+            _rb = (_copy_stats.get("log_range_blocks") or {}).get(chain_key)
+        range_blocks = (COPY_LOG_MAX_RANGE_BLOCKS if _rb is None
+                       else max(COPY_LOG_MIN_RANGE_BLOCKS, int(_rb)))
+    except Exception:
+        range_blocks = COPY_LOG_MAX_RANGE_BLOCKS
     last = _copy_log_last_block(chain_key)
     if last is None:
-        from_block = max(0, latest - COPY_LOG_MAX_RANGE_BLOCKS)
+        from_block = max(0, latest - range_blocks)
     else:
         from_block = last + 1
-        if latest - from_block > COPY_LOG_MAX_RANGE_BLOCKS:
-            from_block = latest - COPY_LOG_MAX_RANGE_BLOCKS
+        if latest - from_block > range_blocks:
+            from_block = latest - range_blocks
     if from_block > latest:
         return None
     candidates, err = await asyncio.to_thread(
@@ -14616,7 +14881,8 @@ async def cmd_wlcheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ref = context.args[0]
     want_stage = context.args[1] if len(context.args) > 1 else None
     await update.message.reply_text("Reading the drop from OpenSea...")
-    drop, err = await asyncio.to_thread(_resolve_opensea_drop, ref)
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    drop, err = await _run_cmd_in_telegram_executor(_resolve_opensea_drop, ref)
     if err:
         await update.message.reply_text(
             f"{err} /wlcheck only works for OpenSea-hosted SeaDrop drops.")
@@ -15001,6 +15267,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/copy <wallet> [paid [max ETH]]  watch a wallet, copy its mints\n"
         "/copylist  the watchlist, recent copies and recent skips\n"
         "/uncopy <wallet>  stop watching a wallet\n"
+        "/leaders [chain]  top 5 free-mint wallets, last 7 days (default ethereum)\n"
+        "/gas  mint wallet balances vs their gas reserve, every chain\n"
+        "/watchfloor <contract> <price_eth> [chain]  ping when a floor crosses that price\n"
+        "/unwatchfloor <contract> [chain]  stop watching a floor\n"
+        "/watchlist  current floor watches and their live floors\n"
         "/menu  button menu (or use the keyboard below)"
     )
 
@@ -15043,7 +15314,8 @@ def _status_text():
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return
-    text = await asyncio.to_thread(_status_text)
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    text = await _run_cmd_in_telegram_executor(_status_text)
     await _reply_long(update.message, text)
 
 
@@ -15069,7 +15341,8 @@ async def cmd_probe(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(f"Probing {chain_key} RPCs...")
     try:
-        await asyncio.to_thread(_rpc_probe, chain_key)
+        # (v2.34.1, section 2) Dedicated Telegram-command executor.
+        await _run_cmd_in_telegram_executor(_rpc_probe, chain_key)
     except Exception as e:
         await update.message.reply_text(
             f"Probe failed: {_redact_urls_in_text(str(e))}")
@@ -15111,8 +15384,10 @@ async def cmd_feecheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
     so the 3-param feeHistory fix can be verified live without
     arming anything. Usage: /feecheck [chain], default robinhood.
     Owner-only. Never raises. (v2.17.14) The whole blocking read
-    runs via asyncio.to_thread, so the handler never blocks the
-    event loop, even briefly."""
+    runs off the event loop, so the handler never blocks it, even
+    briefly -- (v2.34.1) through the dedicated Telegram-command
+    executor (_run_cmd_in_telegram_executor) instead of the shared
+    default pool, per section 2 of SPEC-v2.34.1-reliability-fix.txt."""
     if not await _owner_only(update):
         return
     chain_key = "robinhood"
@@ -15127,7 +15402,8 @@ async def cmd_feecheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + ", ".join(sorted(CHAINS)))
         return
     try:
-        fees, fee_source, base_fee_wei = await asyncio.to_thread(
+        # (v2.34.1, section 2) Dedicated Telegram-command executor.
+        fees, fee_source, base_fee_wei = await _run_cmd_in_telegram_executor(
             _feecheck_snapshot, chain_key)
     except Exception as e:
         await update.message.reply_text(
@@ -15193,7 +15469,8 @@ def _balance_text():
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return
-    text = await asyncio.to_thread(_balance_text)
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    text = await _run_cmd_in_telegram_executor(_balance_text)
     await _reply_long(update.message, text)
 
 
@@ -15892,7 +16169,8 @@ async def cmd_lowcheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chains = [c for c in (context.args or []) if c in CHAINS] or None
     await update.message.reply_text("Checking balances...")
-    text, _low = await asyncio.to_thread(_low_balance_report, chains)
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    text, _low = await _run_cmd_in_telegram_executor(_low_balance_report, chains)
     await _reply_long(update.message, text)
 
 
@@ -16229,7 +16507,8 @@ async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     out[jid_] = None
             return out
         changed = False
-        for jid_, nm in (await asyncio.to_thread(_names)).items():
+        # (v2.34.1, section 2) Dedicated Telegram-command executor.
+        for jid_, nm in (await _run_cmd_in_telegram_executor(_names)).items():
             if nm:
                 waiting[jid_]["name"] = nm
                 changed = True
@@ -18307,6 +18586,16 @@ def main():
     except Exception as e:
         print(f"[copy] startup load failed, continuing with an empty "
               f"watchlist: {e}", flush=True)
+    # (v2.34.0) Five-tools bundle: gas guard / floor watcher / digest
+    # state, each local-only (no durable-store sync -- see each
+    # loader's own docstring), loaded once per process start.
+    try:
+        load_gas_guard_state()
+        load_floorwatch_stats()
+        load_digest_state()
+    except Exception as e:
+        print(f"[gasguard/floorwatch/digest] startup load failed, "
+              f"continuing with empty state: {e}", flush=True)
     # Rebuild the app on every attempt: a fresh Application is the only
     # safe thing to re-run after a network crash. A lost connection to
     # Telegram (httpx.ConnectError / NetworkError) must not kill the bot
@@ -19856,6 +20145,1146 @@ async def details_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
               f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
 
 
+# ---------------------------------------------------------------- five-tools bundle (v2.34.0)
+# /leaders, gas guard, floor watcher, tonight digest, and the separate
+# tracker's start verification (tracker-v1, documented in DELIVERY.md,
+# never merged here). Reuses the existing OpenSea client
+# (_opensea_request), the funding-check constants (PRESIGN_GAS_LIMIT,
+# _mint_cost_floor), get_w3 + its RPC ranking, the copy.json
+# atomic-write pattern (_atomic_write_json), the existing Telegram
+# send path (_send_owner_text) and OWNER_ID gate (_owner_only), and
+# the existing background-loop style (_daily_balance_loop /
+# _copy_poll_loop). No new OpenSea client, no new reserve table, no
+# new watchlist mechanism, no new RPC endpoints, no new secrets/env
+# vars. Background pings only at the cadence/suppression the spec
+# states; backoffs and fallbacks only ever `print` locally, never a
+# Telegram message. None of this touches the fire path, pre-signing,
+# the free-only guard, or the double-mint guard.
+
+
+def _any_job_firing(chain_key=None):
+    """True when a job is currently firing (optionally scoped to one
+    chain) -- the same cheap in-memory status=="firing" check every
+    other background loop in this file already makes (see
+    _source_busy, the daily-balance-check area), generalised so the
+    three new background loops below can skip a chain that is
+    mid-mint instead of inventing their own busy check. Never does
+    an RPC call; this is a read of the in-memory jobs dict only."""
+    for j in jobs.values():
+        if chain_key and j.get("chain") != chain_key:
+            continue
+        if j.get("status") == "firing":
+            return True
+    return False
+
+
+def _opensea_collection_slug_for_contract(opensea_api_chain, contract):
+    """Collection slug for a contract, via OpenSea's own contract
+    lookup -- the SAME first step _opensea_collection_fees (v2.25.0)
+    already uses to go from a contract to its collection, reused here
+    (not re-derived) for /leaders and the floor watcher. Returns None
+    on any failure. Never raises."""
+    try:
+        req = urllib.request.Request(
+            f"https://api.opensea.io/api/v2/chain/{opensea_api_chain}/contract/{contract}",
+            headers={"X-API-KEY": OPENSEA_API_KEY, "Accept": "application/json",
+                     "User-Agent": MINTBOT_USER_AGENT})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+        return data.get("collection")
+    except Exception:
+        return None
+
+
+def opensea_collection_floor_price(opensea_api_chain, contract):
+    """Current floor price (wei) for a contract's collection, via
+    OpenSea's GET /collections/{slug}/stats (the collection-stats
+    endpoint OpenSea's own Analytics Endpoints reference names --
+    {"total": {"floor_price": <float, native units>, ...}}). Used by
+    /leaders (rank wallets by floor value) and the floor watcher (its
+    one background read -- the same one /pnl's sibling helper,
+    _opensea_collection_fees, already resolves a contract to a slug
+    for). Built on the existing _opensea_request client; not a new
+    OpenSea client. Returns (floor_wei, slug): (None, None) when the
+    contract's collection could not be resolved, (None, slug) when
+    the slug resolved but the floor could not be read. A collection
+    with no floor yet reads the same as an unreachable one -- the
+    caller must never invent a floor. Never raises."""
+    slug = _opensea_collection_slug_for_contract(opensea_api_chain, contract)
+    if not slug:
+        return None, None
+    status, data, _raw = _opensea_request("GET", f"/collections/{slug}/stats")
+    if status != 200 or not isinstance(data, dict):
+        return None, slug
+    try:
+        floor = (data.get("total") or {}).get("floor_price")
+        if floor is None:
+            return None, slug
+        return int(Web3.to_wei(Decimal(str(floor)), "ether")), slug
+    except Exception:
+        return None, slug
+
+
+# ---------------------------------------------------------------- /leaders (v2.34.0)
+LEADERS_WINDOW_DAYS = 7     # per spec: look back 7 days
+LEADERS_TOP_N = 5           # per spec: top 5 wallets
+LEADERS_MAX_PAGES = 10      # events-list pagination cap, same discipline
+                            # as _opensea_events_for_account's max_pages
+
+
+def _parse_global_mint_event(ev):
+    """One OpenSea v2 /events item -> a mint dict ({contract (lower),
+    token_id, to (lower, the minter), price_wei, slug, ts}), or None
+    when it is not a mint. Same shape and the same defensive
+    key-name fallbacks as _parse_sale_event (v2.30.0) and
+    _parse_mint_transfer_event (v2.31.0): a dedicated event_type
+    "mint", or a "transfer" whose from_address is the zero address.
+    Never raises -- an unparseable event is just not a match, same
+    as its two siblings above."""
+    try:
+        if not isinstance(ev, dict):
+            return None
+        etype = ev.get("event_type")
+        if etype not in ("mint", "transfer"):
+            return None
+        frm = str(ev.get("from_address") or "").lower()
+        if etype == "transfer" and frm != ZERO_ADDRESS.lower():
+            return None
+        to = str(ev.get("to_address") or "").lower()
+        if not to:
+            return None
+        nft = ev.get("nft") or ev.get("asset") or {}
+        contract = (nft.get("contract") or nft.get("contract_address")
+                    or ev.get("contract_address") or "")
+        token_id = (nft.get("identifier") if nft.get("identifier") is not None
+                    else nft.get("token_id"))
+        if not contract or token_id is None:
+            return None
+        payment = ev.get("payment") or {}
+        price_raw = payment.get("quantity")
+        try:
+            price_wei = int(price_raw) if price_raw is not None else 0
+        except (TypeError, ValueError):
+            price_wei = 0
+        return {"contract": str(contract).lower(), "token_id": str(token_id),
+                "to": to, "price_wei": price_wei,
+                "slug": nft.get("collection"), "ts": ev.get("event_timestamp")}
+    except Exception:
+        return None
+
+
+def _opensea_mint_events_for_chain(opensea_api_chain, after_ts, max_pages=LEADERS_MAX_PAGES,
+                                   timeout=20):
+    """GET /events, filtered to event_type=mint for one chain since
+    after_ts (unix seconds) -- the global marketplace events feed
+    OpenSea's own Analytics Endpoints reference names ("List all
+    marketplace events ... filter by type and time range"), the same
+    family and the same _opensea_request transport
+    _opensea_events_for_account (v2.30.0) already uses for one
+    account. /leaders needs every wallet's free mints on one chain,
+    not one account's, so this calls the chain-wide feed instead of
+    the by-account one -- a different path on the SAME client, never
+    a new one. DISCLOSED ASSUMPTION (see DELIVERY.md): the live
+    response shape for this endpoint's chain filter was not
+    independently re-verified against a real API key during this
+    build (no live calls are made from this sandbox) -- same
+    disclosure discipline as the digest's own drops-list caveat
+    below. Returns (events, error); error is 'rate-limited' on a
+    429, else a plain string on any other non-200, else None. Never
+    raises."""
+    events = []
+    cursor = None
+    for _ in range(max_pages):
+        path = (f"/events?event_type=mint&chain={opensea_api_chain}"
+                f"&after={int(after_ts)}&limit=50")
+        if cursor:
+            path += f"&next={quote(str(cursor))}"
+        status, data, _raw = _opensea_request("GET", path, timeout=timeout)
+        if status == 429:
+            return events, "rate-limited"
+        if status != 200 or not isinstance(data, dict):
+            return events, f"OpenSea events lookup failed (status {status})"
+        events.extend(data.get("asset_events") or [])
+        cursor = data.get("next")
+        if not cursor:
+            break
+    return events, None
+
+
+def _leaders_rank_free_mints(events):
+    """Pure: parsed mint events -> {wallet_lower: {"count": n,
+    "colls": {coll_key: {"contract", "slug", "count"}}}}. A PAID
+    mint (price_wei != 0) is never counted toward any wallet's total
+    -- the free-only guard applies to this ranking too, per spec. An
+    unparseable event is skipped, never guessed. coll_key is the
+    collection slug when known, else the lowercase contract, so two
+    mints of the same collection always group together even when one
+    event happens to carry no slug."""
+    by_wallet = {}
+    for ev in events:
+        p = _parse_global_mint_event(ev)
+        if p is None or p["price_wei"] != 0:
+            continue
+        w = by_wallet.setdefault(p["to"], {"count": 0, "colls": {}})
+        w["count"] += 1
+        key = p["slug"] or p["contract"]
+        c = w["colls"].setdefault(key, {"contract": p["contract"],
+                                        "slug": p["slug"], "count": 0})
+        c["count"] += 1
+    return by_wallet
+
+
+def _leaders_report_text(chain_key, api_chain):
+    """Sync (OpenSea reads) -- /leaders' whole body, run in a thread.
+    ONE scan per invocation: no background job, no scheduler, no
+    polling loop, per spec. Never raises; any OpenSea failure
+    (other than a 429, which gets its own message and is never
+    retried tight in the same invocation) degrades to the same "no
+    free mints found" line a genuinely empty window gets, logged
+    once -- never an empty list presented as a real answer, never
+    invented data."""
+    cfg = CHAINS[chain_key]
+    after_ts = int((datetime.now(timezone.utc)
+                    - timedelta(days=LEADERS_WINDOW_DAYS)).timestamp())
+    events, err = _opensea_mint_events_for_chain(api_chain, after_ts)
+    if err == "rate-limited":
+        return "OpenSea is rate-limiting, try again in a bit."
+    if err:
+        print(f"[leaders] events lookup failed on {chain_key}: {err}", flush=True)
+    by_wallet = _leaders_rank_free_mints(events)
+    if not by_wallet:
+        return f"No free mints found on {cfg['name']} in the last {LEADERS_WINDOW_DAYS} days."
+    floor_cache = {}
+    for w in by_wallet.values():
+        for key, c in w["colls"].items():
+            if key in floor_cache:
+                continue
+            try:
+                floor_wei, _slug = opensea_collection_floor_price(api_chain, c["contract"])
+            except Exception as e:
+                print(f"[leaders] floor read failed for {c['contract']}: "
+                      f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+                floor_wei = None
+            floor_cache[key] = floor_wei or 0
+    rows = []
+    for addr, w in by_wallet.items():
+        coll_values = [(key, c, c["count"] * floor_cache.get(key, 0))
+                       for key, c in w["colls"].items()]
+        coll_values.sort(key=lambda t: t[2], reverse=True)
+        total = sum(v for _, _, v in coll_values)
+        rows.append({"addr": addr, "count": w["count"], "total_wei": total,
+                     "top_colls": coll_values[:2]})
+    rows.sort(key=lambda r: r["total_wei"], reverse=True)
+    lines = [f"Top free-mint wallets on {cfg['name']}, last {LEADERS_WINDOW_DAYS} days:",
+             "(ranked by current floor value of the free mints; gas is excluded -- "
+             "a per-tx receipt pass would need a second OpenSea/RPC call per mint, "
+             "so floor value is the honest cheap proxy)", ""]
+    for i, r in enumerate(rows[:LEADERS_TOP_N], start=1):
+        coll_txt = ", ".join(
+            f"{(c.get('slug') or c.get('contract') or '?')[:24]} "
+            f"({Web3.from_wei(v, 'ether')} {cfg['symbol']})"
+            for _, c, v in r["top_colls"]) or "n/a"
+        lines.append(f"{i}. {_short_addr(r['addr'])} -- {r['count']} free mint(s), "
+                     f"{Web3.from_wei(r['total_wei'], 'ether')} {cfg['symbol']} total "
+                     f"floor value. Top: {coll_txt}")
+        # (spec) "a /addcopy <address> hint -- use the existing add
+        # flow": the existing add flow's real command is /copy, not
+        # /addcopy (that name does not exist in this bot) -- the
+        # hint below uses the command that actually works. No new
+        # watchlist mechanism, no new button wiring (see
+        # DELIVERY.md for why this stays a plain hint in v1).
+        lines.append(f"   Copy this wallet: /copy {r['addr']}")
+    return "\n".join(lines)
+
+
+async def cmd_leaders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/leaders [chain] -- top 5 wallets by free-mint profit over the
+    last 7 days on one chain (default ethereum). Owner-only. One
+    scan per call: no background scanning, no scheduled job."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    chain_key = (args[0].lower() if args else "ethereum")
+    if chain_key not in CHAINS:
+        await update.message.reply_text(
+            f"Unknown chain '{chain_key}'. Chains: {', '.join(sorted(CHAINS))}.")
+        return
+    api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+    if not api_chain:
+        await update.message.reply_text(
+            f"No OpenSea chain mapping for {CHAINS[chain_key]['name']} yet. "
+            f"Supported for /leaders: {', '.join(sorted(OPENSEA_LISTING_CHAINS))}.")
+        return
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    text = await _run_cmd_in_telegram_executor(_leaders_report_text, chain_key, api_chain)
+    await _reply_long(update.message, text)
+
+
+# ---------------------------------------------------------------- gas guard (v2.34.0)
+GAS_GUARD_INTERVAL_SECS = 3600       # hourly, per spec
+GAS_GUARD_REPING_SECS = 24 * 3600    # re-ping at most once/24h while still below
+# Robinhood's known 2-mint reserve stays an explicit constant, per
+# spec ("stays explicit") -- every other chain derives its reserve
+# live from the SAME funding-check constants /fund's own reserve
+# already uses (_mint_cost_floor: 400,000 gas x the pre-signed fee
+# ceiling, 6x base + 0.1 gwei), 2x that floor. Never a second
+# hardcoded reserve table that can rot.
+GAS_GUARD_ROBINHOOD_RESERVE_WEI = int(Web3.to_wei(Decimal("0.000184"), "ether"))
+GAS_GUARD_FILE = os.path.join(_JOBS_DIR, "gasguard.json")
+_gas_guard_lock = threading.Lock()
+_gas_guard_state = {"state": {}}
+
+
+def load_gas_guard_state():
+    """Local file only -- unlike copy.json/pnl.json/winrate.json, no
+    durable-store sync for this one: a missed gas-guard ping after a
+    server wipe is low-stakes (the next hourly check catches it), and
+    the spec names no sync requirement for this file, so one is not
+    invented. Never raises."""
+    global _gas_guard_state
+    if not os.path.exists(GAS_GUARD_FILE):
+        return
+    try:
+        with open(GAS_GUARD_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        data.setdefault("state", {})
+        _gas_guard_state = data
+    except Exception as e:
+        _preserve_unreadable(GAS_GUARD_FILE, e)
+
+
+def save_gas_guard_state():
+    _atomic_write_json(GAS_GUARD_FILE, _gas_guard_state)
+
+
+def _gas_guard_reserve_wei(w3, chain_key):
+    """Per-chain gas reserve. Never raises (propagates
+    _mint_cost_floor's own never-raise contract)."""
+    if chain_key == "robinhood":
+        return GAS_GUARD_ROBINHOOD_RESERVE_WEI
+    return 2 * int(_mint_cost_floor(w3, chain_key))
+
+
+def _gas_guard_balances_for_chain(w3, chain_key, wallets):
+    """Balances for every wallet on one chain -- the same
+    batch-then-sequential-fallback shape _fund_balances /
+    _low_balance_report already use (_wallet_snapshot_batch first, a
+    direct eth.get_balance for any gap). Returns {address:
+    balance_wei_or_None}; None means the read failed for that one
+    wallet -- never treated as a zero balance, so a read failure can
+    never trigger a ping. Never raises."""
+    addrs = [w["address"] for w in wallets]
+    bals = {}
+    try:
+        snap = _wallet_snapshot_batch(w3, chain_key, addrs)
+        bals = dict((snap or {}).get("balances") or {})
+    except Exception:
+        bals = {}
+    for a in addrs:
+        if a not in bals or bals[a] is None:
+            try:
+                bals[a] = int(w3.eth.get_balance(Web3.to_checksum_address(a)))
+            except Exception:
+                bals[a] = None
+    return bals
+
+
+def _gas_guard_report_text():
+    """/gas's body: the SAME balance read and the SAME reserve
+    derivation the background check uses, per spec ("same check, no
+    new code path for the read itself"). Sync, run in a thread. A
+    chain whose RPC cannot be reached at all is reported as such and
+    skipped, never guessed."""
+    wallets = load_wallets()
+    if not wallets:
+        return "No mint wallets configured."
+    lines = []
+    for chain_key, cfg in CHAINS.items():
+        try:
+            w3 = get_w3(chain_key)
+            reserve = _gas_guard_reserve_wei(w3, chain_key)
+            bals = _gas_guard_balances_for_chain(w3, chain_key, wallets)
+        except Exception as e:
+            lines.append(f"{cfg['name']}: could not check "
+                         f"({_redact_urls_in_text(str(e))[:120]})")
+            continue
+        lines.append(f"{cfg['name']} (reserve {Web3.from_wei(reserve, 'ether')} {cfg['symbol']}):")
+        for w in wallets:
+            bal = bals.get(w["address"])
+            if bal is None:
+                lines.append(f"  {wallet_label(wallets, w)}: could not read balance")
+                continue
+            tag = " -- BELOW RESERVE" if int(bal) < int(reserve) else ""
+            lines.append(f"  {wallet_label(wallets, w)}: "
+                         f"{Web3.from_wei(bal, 'ether')} {cfg['symbol']}{tag}")
+    return "\n".join(lines)
+
+
+async def cmd_gas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/gas -- current balances vs reserves on demand, the same
+    check the background guard uses. Owner-only."""
+    if not await _owner_only(update):
+        return
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    text = await _run_cmd_in_telegram_executor(_gas_guard_report_text)
+    await _reply_long(update.message, text)
+
+
+async def _gas_guard_check_once(app):
+    """One hourly pass: ping once per crossing below a chain's
+    reserve, re-ping at most once per 24h while a wallet stays below.
+    Never pings about a chain whose balance could not be read, and
+    never does any work for a chain that is mid-mint right now (same
+    rule as every other background loop in this file)."""
+    wallets = load_wallets()
+    if not wallets:
+        return
+    to_ping, changed, now = [], False, time.time()
+    for chain_key, cfg in CHAINS.items():
+        if _any_job_firing(chain_key):
+            print(f"[gasguard] skipping {chain_key} -- a job is firing", flush=True)
+            continue
+        try:
+            w3 = await asyncio.to_thread(get_w3, chain_key)
+            reserve = await asyncio.to_thread(_gas_guard_reserve_wei, w3, chain_key)
+            bals = await asyncio.to_thread(_gas_guard_balances_for_chain, w3, chain_key, wallets)
+        except Exception as e:
+            print(f"[gasguard] {chain_key} balance read failed, skipped, "
+                 f"retried next hour: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+            continue
+        for w in wallets:
+            addr = w["address"]
+            bal = bals.get(addr)
+            if bal is None:
+                print(f"[gasguard] {chain_key} balance for {_short_addr(addr)} "
+                     f"unreadable, skipped, retried next hour", flush=True)
+                continue
+            key = f"{addr.lower()}|{chain_key}"
+            with _gas_guard_lock:
+                st = dict(_gas_guard_state["state"].get(key)
+                         or {"below": False, "last_ping": 0.0})
+            is_below = int(bal) < int(reserve)
+            if is_below:
+                if (not st["below"]) or (now - float(st.get("last_ping") or 0)
+                                         >= GAS_GUARD_REPING_SECS):
+                    to_ping.append((w, chain_key, bal, reserve))
+                    st = {"below": True, "last_ping": now}
+                    changed = True
+                # else: already below and inside the 24h suppression
+                # window -- no ping, no state change.
+            else:
+                if st.get("below"):
+                    changed = True
+                st = {"below": False, "last_ping": float(st.get("last_ping") or 0.0)}
+            with _gas_guard_lock:
+                _gas_guard_state["state"][key] = st
+    if changed:
+        try:
+            save_gas_guard_state()
+        except Exception as e:
+            print(f"[gasguard] could not save state: {e}", flush=True)
+    for w, chain_key, bal, reserve in to_ping:
+        cfg = CHAINS[chain_key]
+        text = (f"⛽ Gas guard: {wallet_label(wallets, w)} on {cfg['name']} holds "
+               f"{Web3.from_wei(bal, 'ether')} {cfg['symbol']}, under its reserve of "
+               f"{Web3.from_wei(reserve, 'ether')} {cfg['symbol']}. Top up before your next mint.")
+        await _send_owner_text(app, OWNER_ID, text)
+
+
+async def _gas_guard_loop(app):
+    """Hourly background check (v2.34.0). Low priority, lightweight:
+    each chain's balance read runs in a thread, never touches the
+    fire path, and never chats except through the one no-spam ping
+    path inside _gas_guard_check_once."""
+    while True:
+        try:
+            await asyncio.sleep(GAS_GUARD_INTERVAL_SECS)
+            await _gas_guard_check_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[gasguard] check failed: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+
+# ---------------------------------------------------------------- floor watcher (v2.34.0)
+FLOORWATCH_FILE = os.path.join(_JOBS_DIR, "floorwatch.json")
+FLOORWATCH_INTERVAL_SECS = 1800   # 30 minutes, per spec
+_floorwatch_lock = threading.Lock()
+_floorwatch_stats = {"watches": {}}
+
+
+def load_floorwatch_stats():
+    """Local file only -- same no-durable-sync reasoning as
+    gasguard.json (load_gas_guard_state): the spec names no sync
+    requirement for this file either. Never raises."""
+    global _floorwatch_stats
+    if not os.path.exists(FLOORWATCH_FILE):
+        return
+    try:
+        with open(FLOORWATCH_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        data.setdefault("watches", {})
+        _floorwatch_stats = data
+    except Exception as e:
+        _preserve_unreadable(FLOORWATCH_FILE, e)
+
+
+def save_floorwatch_stats():
+    _atomic_write_json(FLOORWATCH_FILE, _floorwatch_stats)
+
+
+def _floorwatch_key(chain_key, contract):
+    return f"{chain_key}|{(contract or '').lower()}"
+
+
+def _floorwatch_add(contract, chain_key, target_wei):
+    """Validate + store one watch, atomic write, same pattern as
+    copy.json. Returns (ok, message). Never raises; a write failure
+    is reported and the in-memory add is rolled back (new watch) or
+    left as it was (an existing watch whose price is being changed),
+    never left half-saved."""
+    key = _floorwatch_key(chain_key, contract)
+    cfg = CHAINS[chain_key]
+    with _floorwatch_lock:
+        previous = _floorwatch_stats["watches"].get(key)
+        _floorwatch_stats["watches"][key] = {
+            "contract": Web3.to_checksum_address(contract), "chain": chain_key,
+            "target_wei": str(int(target_wei)),
+            # Baseline assumed "below target" at creation -- the
+            # first real background check only establishes whether
+            # that is actually true; a ping only ever fires on a
+            # later, GENUINELY OBSERVED upward crossing, never
+            # retroactively for a floor that was already at/above
+            # target before the watch existed.
+            "below": True, "created_at": time.time()}
+        try:
+            save_floorwatch_stats()
+        except Exception as e:
+            if previous is not None:
+                _floorwatch_stats["watches"][key] = previous
+            else:
+                del _floorwatch_stats["watches"][key]
+            return False, f"Could not save the watch: {str(e)[:120]}"
+    return True, (f"Watching {_short_addr(contract)} on {cfg['name']} for a floor "
+                 f">= {Web3.from_wei(int(target_wei), 'ether')} {cfg['symbol']}.")
+
+
+def _floorwatch_remove(contract, chain_key):
+    """Returns (ok, message). Never raises."""
+    key = _floorwatch_key(chain_key, contract)
+    with _floorwatch_lock:
+        if key not in _floorwatch_stats["watches"]:
+            return False, "That contract/chain isn't being watched. See /watchlist."
+        removed = _floorwatch_stats["watches"].pop(key)
+        try:
+            save_floorwatch_stats()
+        except Exception as e:
+            _floorwatch_stats["watches"][key] = removed
+            return False, f"Could not save: {str(e)[:120]}"
+    cfg = CHAINS.get(chain_key, {})
+    return True, f"Stopped watching {_short_addr(removed['contract'])} on {cfg.get('name', chain_key)}."
+
+
+def _floorwatch_held_tokens(chain_key, contract):
+    """Best-effort, local-only: token ids this bot's own wallets
+    minted from this (chain, contract) and are recorded as done --
+    the SAME cheap job-history proxy _copy_already_held (v2.31.0)
+    already uses instead of a live on-chain holder check, for the
+    same reason (the background check stays RPC-light, per spec's
+    'short polls only' discipline elsewhere). Does not account for a
+    token later moved out with /send -- documented in DELIVERY.md,
+    the same disclosed limitation _copy_already_held already
+    carries. Never raises."""
+    want = (contract or "").lower()
+    out = []
+    for job in jobs.values():
+        if job.get("status") != "done" or job.get("chain") != chain_key:
+            continue
+        if (job.get("contract") or "").lower() != want:
+            continue
+        for rec in _job_minted_tokens(job):
+            for tid in rec.get("token_ids") or []:
+                if tid not in out:
+                    out.append(tid)
+    return out
+
+
+def _floorwatch_list_text():
+    """/watchlist's body: every watch with its current floor (a live
+    read, the same helper the background check uses). Sync, run in a
+    thread."""
+    with _floorwatch_lock:
+        watches = {k: dict(v) for k, v in _floorwatch_stats["watches"].items()}
+    if not watches:
+        return "No floor watches yet. /watchfloor <contract> <price_eth> [chain] to add one."
+    lines = ["Floor watches:"]
+    for w in watches.values():
+        chain_key = w["chain"]
+        cfg = CHAINS.get(chain_key, {})
+        api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+        floor_txt = "n/a"
+        if api_chain:
+            try:
+                floor_wei, _slug = opensea_collection_floor_price(api_chain, w["contract"])
+                if floor_wei is not None:
+                    floor_txt = f"{Web3.from_wei(floor_wei, 'ether')} {cfg.get('symbol', '')}"
+            except Exception:
+                pass
+        target_txt = f"{Web3.from_wei(int(w['target_wei']), 'ether')} {cfg.get('symbol', '')}"
+        state_txt = "armed (below target)" if w.get("below", True) else "crossed (re-arms if it drops back)"
+        lines.append(f"- {_short_addr(w['contract'])} on {cfg.get('name', chain_key)}: "
+                     f"floor {floor_txt}, target {target_txt}, {state_txt}")
+    return "\n".join(lines)
+
+
+def _floorwatch_parse_watch_args(args):
+    """Pure: /watchfloor's argument parsing (contract, price, chain)
+    -> (contract, chain_key, target_wei, error). Bad contract or bad
+    price input is rejected with a short usage message, never
+    stored -- same discipline every other command's argument parser
+    in this file already follows (_parse_wallet_picks,
+    _resolve_check_target-style). A chain with no OpenSea floor
+    mapping is refused here too, before anything is saved."""
+    usage = "Usage: /watchfloor <contract> <price_eth> [chain]  (default chain ethereum)"
+    if len(args) < 2:
+        return None, None, None, usage
+    contract = args[0]
+    if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
+        return None, None, None, "Bad contract address (need a 0x address, 40 hex chars).\n\n" + usage
+    try:
+        price_eth = Decimal(args[1])
+        if price_eth <= 0:
+            raise ValueError
+    except Exception:
+        return None, None, None, "Price must be a positive number.\n\n" + usage
+    chain_key = (args[2].lower() if len(args) > 2 else "ethereum")
+    if chain_key not in CHAINS:
+        return None, None, None, f"Unknown chain '{chain_key}'.\n\n" + usage
+    api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+    if not api_chain:
+        return None, None, None, (
+            f"OpenSea floor reads aren't available for {CHAINS[chain_key]['name']} yet. "
+            f"Supported: {', '.join(sorted(OPENSEA_LISTING_CHAINS))}.")
+    return contract, chain_key, int(Web3.to_wei(price_eth, "ether")), None
+
+
+async def cmd_watchfloor(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/watchfloor <contract> <price_eth> [chain] -- owner-only. Bad
+    input is rejected with a usage message, never stored."""
+    if not await _owner_only(update):
+        return
+    contract, chain_key, target_wei, err = _floorwatch_parse_watch_args(list(context.args or []))
+    if err:
+        await update.message.reply_text(err)
+        return
+    ok, msg = _floorwatch_add(contract, chain_key, target_wei)
+    await update.message.reply_text(msg)
+
+
+async def cmd_unwatchfloor(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/unwatchfloor <contract> [chain] -- owner-only."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    if not args:
+        await update.message.reply_text("Usage: /unwatchfloor <contract> [chain]  (see /watchlist)")
+        return
+    contract = args[0]
+    if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
+        await update.message.reply_text("Bad contract address (need a 0x address, 40 hex chars).")
+        return
+    chain_key = (args[1].lower() if len(args) > 1 else "ethereum")
+    if chain_key not in CHAINS:
+        await update.message.reply_text(f"Unknown chain '{chain_key}'.")
+        return
+    ok, msg = _floorwatch_remove(contract, chain_key)
+    await update.message.reply_text(msg)
+
+
+async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/watchlist -- every current floor watch with its live floor."""
+    if not await _owner_only(update):
+        return
+    # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    text = await _run_cmd_in_telegram_executor(_floorwatch_list_text)
+    await _reply_long(update.message, text)
+
+
+async def _floorwatch_check_once(app):
+    """One 30-minute pass. Ping when a watched floor crosses its
+    target UPWARD (floor >= target after being below); one ping per
+    crossing, re-arm only after the floor drops back below target. A
+    failed floor read is skipped and logged, retried next check. No
+    work for a chain that is mid-mint right now."""
+    with _floorwatch_lock:
+        watches = {k: dict(v) for k, v in _floorwatch_stats["watches"].items()}
+    if not watches:
+        return
+    changed, to_ping = False, []
+    for key, w in watches.items():
+        chain_key = w["chain"]
+        if _any_job_firing(chain_key):
+            print(f"[floorwatch] skipping {chain_key} -- a job is firing", flush=True)
+            continue
+        api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+        if not api_chain:
+            continue
+        try:
+            floor_wei, slug = await asyncio.to_thread(
+                opensea_collection_floor_price, api_chain, w["contract"])
+        except Exception as e:
+            print(f"[floorwatch] floor read failed for {w['contract']} on "
+                 f"{chain_key}, retried next check: "
+                 f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+            continue
+        if floor_wei is None:
+            print(f"[floorwatch] floor unreadable for {w['contract']} on "
+                 f"{chain_key}, retried next check", flush=True)
+            continue
+        target = int(w["target_wei"])
+        was_below = bool(w.get("below", True))
+        is_below = floor_wei < target
+        if is_below != was_below:
+            changed = True
+            with _floorwatch_lock:
+                if key in _floorwatch_stats["watches"]:
+                    _floorwatch_stats["watches"][key]["below"] = is_below
+            if was_below and not is_below:
+                to_ping.append((w, floor_wei, slug))
+    if changed:
+        try:
+            save_floorwatch_stats()
+        except Exception as e:
+            print(f"[floorwatch] could not save state: {e}", flush=True)
+    for w, floor_wei, slug in to_ping:
+        cfg = CHAINS[w["chain"]]
+        held = _floorwatch_held_tokens(w["chain"], w["contract"])
+        held_txt = (" You hold: " + ", ".join("#" + t for t in held) + "."
+                   if held else "")
+        link = f"https://opensea.io/collection/{slug}" if slug else "(no OpenSea link available)"
+        text = (f"📈 Floor watch: {_short_addr(w['contract'])} on {cfg['name']} crossed "
+               f"{Web3.from_wei(floor_wei, 'ether')} {cfg['symbol']} "
+               f"(target {Web3.from_wei(int(w['target_wei']), 'ether')} {cfg['symbol']})."
+               f"{held_txt} {link}")
+        await _send_owner_text(app, OWNER_ID, text)
+
+
+async def _floorwatch_loop(app):
+    """30-minute background check (v2.34.0). Same low-priority,
+    no-fire-path-lock shape as every other background loop here."""
+    while True:
+        try:
+            await asyncio.sleep(FLOORWATCH_INTERVAL_SECS)
+            await _floorwatch_check_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[floorwatch] check failed: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+
+# ---------------------------------------------------------------- tonight digest (v2.34.0)
+DIGEST_HOUR_WAT = 19            # 19:00 WAT, per spec
+DIGEST_WINDOW_END_HOUR_WAT = 6  # through 06:00 WAT next morning
+DIGEST_FILE = os.path.join(_JOBS_DIR, "digest.json")
+DIGEST_MAX_DROP_PAGES = 5        # drops-list pagination cap, same
+                                 # discipline as opensea_find_slug_by_contract
+DIGEST_MAX_DROPS_CHECKED = 150   # per-drop detail-read cap per run, so a
+                                 # large drops list can never turn into an
+                                 # unbounded OpenSea hammer
+_digest_lock = threading.Lock()
+_digest_state = {"last_sent_date": None}
+
+
+def load_digest_state():
+    """Local file only -- same no-durable-sync reasoning as
+    gasguard.json/floorwatch.json. Never raises."""
+    global _digest_state
+    if not os.path.exists(DIGEST_FILE):
+        return
+    try:
+        with open(DIGEST_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        data.setdefault("last_sent_date", None)
+        _digest_state = data
+    except Exception as e:
+        _preserve_unreadable(DIGEST_FILE, e)
+
+
+def save_digest_state():
+    _atomic_write_json(DIGEST_FILE, _digest_state)
+
+
+def _digest_window_utc(ref_wat):
+    """(start_utc, end_utc): ref_wat's own 19:00 WAT through 06:00
+    WAT the next morning. Only ref_wat's calendar date and tzinfo
+    are used (it must already be in WAT). Pure."""
+    start_wat = ref_wat.replace(hour=DIGEST_HOUR_WAT, minute=0, second=0, microsecond=0)
+    end_wat = (start_wat + timedelta(days=1)).replace(
+        hour=DIGEST_WINDOW_END_HOUR_WAT, minute=0, second=0, microsecond=0)
+    return start_wat.astimezone(timezone.utc), end_wat.astimezone(timezone.utc)
+
+
+def _digest_stage_in_window(start_time_raw, window_start_utc, window_end_utc):
+    """Pure: parse an OpenSea stage's start_time (ISO-8601, 'Z' or an
+    explicit offset) and say whether it falls in [window_start_utc,
+    window_end_utc). Returns (parsed_dt_or_None, in_window_bool). A
+    missing or unparseable time is never guessed into the window."""
+    if not start_time_raw:
+        return None, False
+    try:
+        dt = datetime.fromisoformat(str(start_time_raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None, False
+    return dt, (window_start_utc <= dt < window_end_utc)
+
+
+def _digest_stage_is_verified_free(stage):
+    """Pure: stage price wei == 0, via the SAME _stage_price_wei
+    helper the OpenSea allowlist flow already uses -- never a second
+    price parser. Skips anything labelled free that actually charges,
+    same rule as a typed mint."""
+    price_wei = _stage_price_wei(stage.get("price"))
+    return price_wei == 0
+
+
+def _digest_drop_sold_out(drop):
+    """Pure, best-effort: total_supply >= max_supply at the drop
+    level -- the same total_supply/max_supply shape preflight already
+    reads off a drop (see opensea_get_drop's own docstring)."""
+    try:
+        total, mx = drop.get("total_supply"), drop.get("max_supply")
+        return total is not None and mx is not None and int(mx) > 0 and int(total) >= int(mx)
+    except Exception:
+        return False
+
+
+def _digest_drop_already_held(drop):
+    """Best-effort, local-only: reuses _copy_already_held (v2.31.0),
+    the same cheap job-history proxy, instead of inventing a new
+    'does the bot already hold this' lookup."""
+    try:
+        return _copy_already_held(drop.get("chain") or "", drop.get("contract_address") or "")
+    except Exception:
+        return False
+
+
+def _digest_candidate_rows(drop, window_start_utc, window_end_utc):
+    """Pure: one opensea_get_drop() result -> a list of digest row
+    dicts ({chain, name, slug, start_utc}), one per stage that is
+    verified-free, inside tonight's window, and not sold out. Never
+    invents a stage -- an unparseable/missing start_time is skipped,
+    not guessed into the window, and a stage priced above 0 is never
+    listed even if OpenSea's own copy calls it free."""
+    if not isinstance(drop, dict):
+        return []
+    rows = []
+    for stage in drop.get("stages") or []:
+        if not isinstance(stage, dict):
+            continue
+        if not _digest_stage_is_verified_free(stage):
+            continue
+        if _digest_drop_sold_out(drop):
+            continue
+        dt, in_window = _digest_stage_in_window(
+            stage.get("start_time"), window_start_utc, window_end_utc)
+        if dt is None or not in_window:
+            continue
+        rows.append({"chain": drop.get("chain"),
+                    "name": drop.get("collection_name") or drop.get("collection_slug") or "?",
+                    "slug": drop.get("collection_slug"), "start_utc": dt})
+    return rows
+
+
+def _digest_fetch_rows(window_start_utc, window_end_utc):
+    """Sync: the drops list, then each drop's own stage detail,
+    filtered to tonight's window -- MintBot's own OpenSea drop reads
+    (the /drops list + /drops/{slug} stage reads), same pattern the
+    separate tracker's opensea_feed.py already ports from this file.
+    Bounded by DIGEST_MAX_DROP_PAGES / DIGEST_MAX_DROPS_CHECKED so a
+    large or slow drops list can never become an unbounded OpenSea
+    hammer. Returns (rows, truncated). DISCLOSED ASSUMPTION (see
+    DELIVERY.md): the /drops list's exact response shape is the same
+    "known unproven shape" the spec itself flags and the tracker
+    already carries the identical caveat for -- any OpenSea failure
+    here degrades to ([], False) and one log line, never a crash,
+    never an invented mint. Never raises."""
+    items = []
+    path = "/drops?limit=100"
+    try:
+        for _page in range(DIGEST_MAX_DROP_PAGES):
+            status, data, _raw = _opensea_request("GET", path)
+            if status != 200:
+                break
+            page_items, nxt = [], None
+            if isinstance(data, dict):
+                page_items = data.get("drops") or data.get("results") or []
+                nxt = data.get("next")
+            elif isinstance(data, list):
+                page_items = data
+            items.extend(page_items)
+            if not nxt:
+                break
+            if isinstance(nxt, str) and nxt.startswith(OPENSEA_API_BASE):
+                path = nxt[len(OPENSEA_API_BASE):]
+            elif isinstance(nxt, str) and nxt.startswith("/"):
+                path = nxt
+            else:
+                break
+    except Exception as e:
+        print(f"[digest] drops list fetch failed: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+        return [], False
+    truncated = len(items) >= DIGEST_MAX_DROPS_CHECKED
+    rows = []
+    for item in items[:DIGEST_MAX_DROPS_CHECKED]:
+        slug = (item or {}).get("collection_slug") if isinstance(item, dict) else None
+        if not slug:
+            continue
+        try:
+            drop = opensea_get_drop(slug)
+        except Exception as e:
+            print(f"[digest] drop fetch failed for {slug}: "
+                 f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+            continue
+        if drop is None:
+            continue
+        if _digest_drop_already_held(drop):
+            continue
+        rows.extend(_digest_candidate_rows(drop, window_start_utc, window_end_utc))
+    return rows, truncated
+
+
+def _digest_text(rows):
+    """Pure: rows -> the digest message. Empty night still sends one
+    line, per spec, so the owner knows the digest ran."""
+    if not rows:
+        return "No verified free mints tonight."
+    rows = sorted(rows, key=lambda r: r["start_utc"])
+    lines = ["Tonight's verified free mints:"]
+    for r in rows:
+        start_wat = r["start_utc"].astimezone(WAT)
+        cfg = CHAINS.get(r["chain"]) or {}
+        chain_name = cfg.get("name") or r.get("chain") or "?"
+        link = f" https://opensea.io/collection/{r['slug']}" if r.get("slug") else ""
+        lines.append(f"{start_wat.strftime('%H:%M')} WAT · {chain_name} · {r['name']}{link}")
+    return "\n".join(lines)
+
+
+async def _digest_run_once(app, now_wat=None):
+    """Build and send tonight's digest, unless it was already sent
+    today (persisted last-sent date, so a restart never double-sends
+    the same day). Never raises -- an OpenSea failure degrades to the
+    empty-night message instead of crashing the loop. No auto-arm,
+    no buttons in v1 -- this only tells the owner what opens tonight
+    so he can arm early, by design (see DELIVERY.md)."""
+    now_wat = now_wat or datetime.now(WAT)
+    today = now_wat.date().isoformat()
+    with _digest_lock:
+        if _digest_state.get("last_sent_date") == today:
+            return
+    window_start, window_end = _digest_window_utc(now_wat)
+    try:
+        rows, truncated = await asyncio.to_thread(_digest_fetch_rows, window_start, window_end)
+    except Exception as e:
+        print(f"[digest] fetch failed, sending the empty-night message: "
+             f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+        rows, truncated = [], False
+    if truncated:
+        print("[digest] drops list truncated at the scan cap -- some drops "
+             "may have been skipped tonight", flush=True)
+    text = _digest_text(rows)
+    await _send_owner_text(app, OWNER_ID, text)
+    with _digest_lock:
+        _digest_state["last_sent_date"] = today
+        try:
+            save_digest_state()
+        except Exception as e:
+            print(f"[digest] could not save last-sent date: {e}", flush=True)
+
+
+async def _digest_loop(app):
+    """Daily ping at DIGEST_HOUR_WAT WAT (v2.34.0). Same
+    sleep-to-next-occurrence shape as the daily balance check. The
+    separate tracker's own live pings are an independent process --
+    a tracker outage never blocks this digest, since the digest reads
+    OpenSea itself, not the tracker (see DELIVERY.md)."""
+    while True:
+        try:
+            now = datetime.now(WAT)
+            nxt = now.replace(hour=DIGEST_HOUR_WAT % 24, minute=0, second=0, microsecond=0)
+            if nxt <= now:
+                nxt += timedelta(days=1)
+            await asyncio.sleep((nxt - now).total_seconds())
+            await _digest_run_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[digest] loop error: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+            await asyncio.sleep(3600)
+
+
+# ---------------------------------------------------------------- v2.34.1 reliability fix: heartbeat + diagnostics (section 1)
+# Built per SPEC-v2.34.1-reliability-fix.txt. Ken reported "the bot
+# doesn't answer sometimes" on Telegram. A grep of this file shows 115
+# asyncio.to_thread call sites and NO loop.set_default_executor
+# anywhere -- every one of those calls (RPC probes, OpenSea reads,
+# wallet balance reads, w3 lookups, the 13-chain copy-log fan-out, the
+# fire path's own to_thread gathers) shares the ONE default
+# ThreadPoolExecutor Python itself creates lazily, sized
+# min(32, os.cpu_count() + 4). Malfoid's review corrected the original
+# hypothesis: the new v2.34.0 gas-guard and floor-watcher loops are
+# SEQUENTIAL (at most one pool worker each), so they are NOT the
+# saturator. The likely source, per that review, is the PRE-EXISTING
+# 13-chain copy-log fan-out plus the fire path's own to_thread gathers
+# (broadcast / receipt-wait / fee-check paths) -- a hypothesis, not a
+# confirmed live incident (no profiling data from a real hang exists
+# yet). This section is the cheap confirmation step the spec asks for
+# before changing any behaviour; see DELIVERY.md for the load-test
+# proxy this build ran in place of a live hang to reproduce, and what
+# it found (the basis for section 2 below).
+HEARTBEAT_INTERVAL_SECS = 60  # fixed, per spec -- not env-configurable
+
+
+def _default_executor_pool_stats(loop):
+    """Introspects the event loop's default ThreadPoolExecutor for a
+    rough busy/max worker reading, with no new dependency (the spec's
+    own words: "introspecting the default ThreadPoolExecutor... no
+    new dependency"). CPython's ThreadPoolExecutor keeps every worker
+    thread it has ever started in ._threads (an idle worker blocks
+    inside a queue.get() loop waiting for the next item -- it is
+    never removed from ._threads just for being idle) and tracks idle
+    workers via ._idle_semaphore's internal counter. Neither is
+    public API, but both are stable across the 3.x line this bot
+    targets, and this function only ever READS them, never writes.
+    Returns (busy, max_workers), or (None, None) if no default
+    executor exists yet (one is created lazily on the loop's first
+    run_in_executor(None, ...) / to_thread call) or if a future Python
+    release renames these attributes -- the heartbeat then prints the
+    loop-lag half only, rather than guessing or crashing."""
+    ex = getattr(loop, "_default_executor", None)
+    if ex is None:
+        return None, None
+    try:
+        max_workers = ex._max_workers
+        total_started = len(ex._threads)
+        idle = ex._idle_semaphore._value
+        busy = max(0, total_started - idle)
+        return busy, max_workers
+    except Exception:
+        return None, None
+
+
+async def _measure_loop_lag_ms():
+    """The event loop's own scheduling lag: the gap between when a
+    trivial callback was scheduled (loop.call_soon, right now) and
+    when it actually got to run, in milliseconds. A loop that is
+    merely waiting on I/O reports close to 0ms here; a loop stuck
+    running a long synchronous call (e.g. something accidentally left
+    off to_thread, on the event loop itself) reports a rising number
+    -- the "points elsewhere" signal the spec asks this heartbeat to
+    be able to show, as distinct from thread-pool saturation."""
+    loop = asyncio.get_running_loop()
+    scheduled_at = loop.time()
+    fut = loop.create_future()
+
+    def _fire():
+        if not fut.done():
+            fut.set_result(loop.time())
+
+    loop.call_soon(_fire)
+    fired_at = await fut
+    return (fired_at - scheduled_at) * 1000.0
+
+
+async def _heartbeat_loop(app):
+    """(v2.34.1, section 1) Diagnostic-only background loop, always
+    started in _rearm, never gated on anything else firing: every
+    HEARTBEAT_INTERVAL_SECS, FROM THE MAIN EVENT LOOP ITSELF (never
+    from a to_thread call -- running this inside a thread would only
+    measure that thread's own scheduling, not the loop's, and would
+    defeat the whole point), prints the default executor's busy/max
+    worker counts and the loop's own scheduling lag. Local print
+    only, same no-spam rule as every other background log line in
+    this file -- never a Telegram message, regardless of what the
+    pool or the lag number look like.
+
+    Because this loop runs on its own fixed 60s cadence, completely
+    independent of the copy-log pollers, the OpenSea poller, the gas
+    guard, the floor watcher or any mint job, it samples the pool
+    DURING whatever is actually happening at that moment -- including
+    an active 13-chain copy-log fan-out cycle (near-continuous: each
+    chain polls every COPY_LOG_POLL_SECS) or a live mint window --
+    rather than only "whenever gas guard or floor watcher fires", per
+    spec. The NEXT time Ken reports "it didn't answer", the France
+    box console will show whether the pool was saturated at that time
+    (confirms the hypothesis) or the loop itself was lagging for
+    another reason (points elsewhere)."""
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECS)
+            busy, max_workers = _default_executor_pool_stats(loop)
+            lag_ms = await _measure_loop_lag_ms()
+            pool_txt = (f"{busy}/{max_workers}" if busy is not None
+                        else "n/a (no default executor created yet)")
+            print(f"[heartbeat] alive, pool: {pool_txt} busy, "
+                  f"loop lag: {lag_ms:.1f}ms", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[heartbeat] loop error: "
+                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+
+# ---------------------------------------------------------------- v2.34.1 reliability fix: dedicated Telegram-command executor (section 2)
+# CONFIRMED via a load-test proxy in this build's own sandbox, in lieu
+# of a live hang to reproduce -- see DELIVERY.md for the full method
+# and numbers. A mocked simulation of the same to_thread call volume
+# the 13-chain copy-log fan-out plus a concurrent fire-path wallet
+# burst produce showed a quick command's own to_thread call queueing
+# for up to ~2s behind that load on the shared default pool (avg ~28x
+# its uncontended time), and showed ZERO such queueing once the same
+# call ran through a small, separate executor instead, at every pool
+# size tested. That result is this release's stand-in "confirmation"
+# for section 1's hypothesis, per the spec's own instruction, since no
+# live incident is available.
+#
+# Implements the spec's safer fix: Telegram command handlers get
+# their OWN small dedicated executor via loop.run_in_executor, so a
+# saturated background pool can never starve a user command. This
+# does NOT resize or otherwise touch the default executor the fire
+# path, the copy-log fan-out, the OpenSea poller, the gas guard, the
+# floor watcher, the daily balance check or the digest already use --
+# none of those change at all; arm_job and run_job are untouched.
+# Sized relative to the existing chain count, per spec (never a bare
+# magic number): 4 + len(CHAINS) // 2.
+_TELEGRAM_CMD_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4 + len(CHAINS) // 2, thread_name_prefix="tg-cmd")
+
+
+async def _run_cmd_in_telegram_executor(func, *args):
+    """loop.run_in_executor(_TELEGRAM_CMD_EXECUTOR, ...) wrapper -- the
+    direct analogue of asyncio.to_thread (which only ever uses the
+    loop's DEFAULT executor and has no parameter to pick another one)
+    for the small set of plain, read-only reporting command handlers
+    that call it below (see DELIVERY.md for exactly which ones, and
+    why the guided mint flow, fund-movement commands and job
+    arming/firing were deliberately left untouched). Same semantics
+    as asyncio.to_thread(func, *args): runs func(*args) in a worker
+    thread and awaits its result. This changes ONLY which executor
+    runs these specific, already-existing calls -- never what they
+    do, their arguments, or their return value."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_TELEGRAM_CMD_EXECUTOR, func, *args)
+
+
 def _build_app():
     # Re-arm jobs that were scheduled before a restart.
     app = Application.builder().token(BOT_TOKEN).build()
@@ -19894,6 +21323,12 @@ def _build_app():
     app.add_handler(CommandHandler("copy", cmd_copy))
     app.add_handler(CommandHandler("copylist", cmd_copylist))
     app.add_handler(CommandHandler("uncopy", cmd_uncopy))
+    # (v2.34.0) Five-tools bundle.
+    app.add_handler(CommandHandler("leaders", cmd_leaders))
+    app.add_handler(CommandHandler("gas", cmd_gas))
+    app.add_handler(CommandHandler("watchfloor", cmd_watchfloor))
+    app.add_handler(CommandHandler("unwatchfloor", cmd_unwatchfloor))
+    app.add_handler(CommandHandler("watchlist", cmd_watchlist))
 
     conv = ConversationHandler(
         entry_points=[
@@ -19985,6 +21420,26 @@ def _build_app():
                 _copy_log_poll_chain_loop(app, _lck, _lc_stagger))
             _BACKGROUND_TASKS.add(_lct)
             _lct.add_done_callback(_BACKGROUND_TASKS.discard)
+        # (v2.34.1) Diagnostic heartbeat (section 1 of
+        # SPEC-v2.34.1-reliability-fix.txt): always started,
+        # unconditional, never touches the fire path, never chats --
+        # local prints only. See _heartbeat_loop's own docstring.
+        _hbt = asyncio.create_task(_heartbeat_loop(app))
+        _BACKGROUND_TASKS.add(_hbt)
+        _hbt.add_done_callback(_BACKGROUND_TASKS.discard)
+        # (v2.34.0) Five-tools bundle: three more lightweight, always-
+        # started background tasks, same shape as the ones above --
+        # low priority, never touch the fire path, never chat except
+        # through their own documented no-spam ping path.
+        _ggt = asyncio.create_task(_gas_guard_loop(app))
+        _BACKGROUND_TASKS.add(_ggt)
+        _ggt.add_done_callback(_BACKGROUND_TASKS.discard)
+        _fwt = asyncio.create_task(_floorwatch_loop(app))
+        _BACKGROUND_TASKS.add(_fwt)
+        _fwt.add_done_callback(_BACKGROUND_TASKS.discard)
+        _dgt = asyncio.create_task(_digest_loop(app))
+        _BACKGROUND_TASKS.add(_dgt)
+        _dgt.add_done_callback(_BACKGROUND_TASKS.discard)
         # (v2.17.16) Tell the owner about any state file that could
         # not be read at startup, instead of starting silently empty.
         for _p, _keep in list(_UNREADABLE_STATE_FILES.items()):

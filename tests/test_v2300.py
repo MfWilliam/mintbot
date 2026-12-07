@@ -366,7 +366,11 @@ check("/pnl is registered as a CommandHandler",
       'CommandHandler("pnl", cmd_pnl)' in SRC)
 check("/pnl runs its report in a thread, never blocking the event "
       "loop other jobs rely on (OpenSea is a real HTTP call)",
-      "asyncio.to_thread(_pnl_report" in cmd_pnl_src)
+      # (v2.34.1) /pnl now runs through the dedicated Telegram-command
+      # executor instead of the shared default pool (section 2 of
+      # SPEC-v2.34.1-reliability-fix.txt) -- still off the event loop,
+      # just a different thread pool.
+      "_run_cmd_in_telegram_executor(_pnl_report" in cmd_pnl_src)
 pnl_block_names = ("_pnl_report", "_pnl_summary_text", "_pnl_detail_text",
                    "_pnl_collection_totals", "_pnl_fetch_sales_for_collections",
                    "_record_pnl_mint_for_job", "_record_pnl_sent", "cmd_pnl")
@@ -380,14 +384,14 @@ check("no /pnl function calls anything on the fire path, "
 # ---------------------------------------------------------------
 # Part 9: version bump
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.33.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.33.0"' in SRC)
+check("User-Agent is MintBot/2.34.1",
+      'MINTBOT_USER_AGENT = "MintBot/2.34.1"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.30.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.30.0",
       ns_v["_version"]() == "2.30.0")
-check("the header names v2.33.0",
-      "MintBot v2.33.0" in SRC)
+check("the header names v2.34.1",
+      "MintBot v2.34.1" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

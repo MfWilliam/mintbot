@@ -653,12 +653,12 @@ check("/copylist names a chain with no OpenSea fallback (added in "
 # =================================================================
 # PART 8 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.33.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.33.0"' in SRC)
+check("User-Agent is MintBot/2.34.1",
+      'MINTBOT_USER_AGENT = "MintBot/2.34.1"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.0", ns_v["_version"]() == "2.33.0")
-check("the header names v2.33.0", "MintBot v2.33.0" in SRC)
+check("the header names v2.34.1", "MintBot v2.34.1" in SRC)
 
 check("no new file: copy.json is still the one file this feature "
       "writes (COPY_STATS_FILE / GITHUB_COPY_PATH are unchanged "
@@ -741,9 +741,13 @@ check("the six OpenSea-indexed chains are a SUBSET of the 13 -- "
       and len(REAL_OPENSEA_LISTING_CHAINS) < len(REAL_CHAINS)
       and "elysium" in REAL_CHAINS and "elysium" not in REAL_OPENSEA_LISTING_CHAINS)
 
-check("copy.json's default shape grew by exactly one key "
-      "(log_chains) -- watchlist/copied/skips are unchanged",
-      '{"watchlist": {}, "copied": [], "skips": [], "log_chains": {}}' in SRC)
+check("copy.json's default shape grew by exactly two keys "
+      "(log_chains, log_range_blocks) -- watchlist/copied/skips are unchanged",
+      # The literal is split across two lines in mintbot.py
+      # (_copy_default's return), so match it in two fragments:
+      # the exact start and the exact end of the dict.
+      '{"watchlist": {}, "copied": [], "skips": [], "log_chains": {},' in SRC
+      and '"log_range_blocks": {}}' in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

@@ -1,4 +1,4 @@
-# MintBot v2.33.0 — your personal FCFS minting bot
+# MintBot v2.34.1 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -542,6 +542,252 @@ Telegram message on any skip. See `DELIVERY_v2.33.0.md` for the
 exact pass/fail counts, including the three EXPECTED
 `tests/test_v2190.py` scrub-artifact fails on this pack's scrubbed
 base (not a code defect -- see `AWS_BRIEF.md`).
+
+## What's new in v2.33.1
+
+**Two targeted fixes to the v2.33.0 chain-log copy poller**, both from
+failures Will observed live on the host console on 2026-12-06 (8 of
+13 chains failed their first scan). See `SPEC-v2.33.1-copylog-fix.txt`
+and `DELIVERY_v2.33.1.md` for the full root-cause writeup.
+
+1. **Adaptive scan range** (fixes avalanche / hyperevm / ink
+   "block range too large" / -32602 errors). The first-scan cap
+   drops from 2,000 to 1,000 blocks (`COPY_LOG_MAX_RANGE_BLOCKS`).
+   On a range rejection the chain's working range halves (1000 ->
+   500 -> 250, floor 100 at `COPY_LOG_MIN_RANGE_BLOCKS`) and is
+   persisted per chain in `copy.json`'s new `log_range_blocks` key,
+   next to `log_chains` -- so a restart does not re-probe 2,000/1,000
+   and re-fail from scratch, and the rejected range is never retried.
+   A range that succeeds stays until a future rejection shrinks it
+   again.
+2. **RPC fallback on a query-level rejection** (fixes ethereum /
+   polygon / robinhood / ink 400 / 403 / -32701 errors). A getLogs
+   call rejected at the query level (not a dead connection -- the
+   endpoint is up, it just refuses an address-less query) drops the
+   cached connection for that chain and retries the SAME scan once
+   against the next RPC in the chain's existing ranked list. Exactly
+   one fallback attempt per poll cycle. A 429 is explicitly excluded
+   from this path -- it still just backs off, as before.
+
+**What did NOT change:** no `address` filter was added to any
+getLogs call (ERC721 Transfer, ERC1155 TransferSingle/TransferBatch)
+-- any contract can mint, and that is the whole point of the log
+scan. No fire-path changes, no new secrets/env vars, no new RPC
+endpoints added to `chains.py`. Chain logs stay primary, the OpenSea
+180s poller stays fallback, exactly as in v2.33.0.
+
+Test result: `tests/test_v2331.py` (new checks) reproduces all four
+observed error codes (-32602, -32701, 400, 403) against a fake RPC
+and proves the range-halving, cross-restart persistence, the
+single-fallback-attempt behaviour, the 429 exclusion, and that no
+`address` key was added to any of the three getLogs call
+constructions. See `DELIVERY_v2.33.1.md` for the exact pass/fail
+counts, including the three EXPECTED `tests/test_v2190.py`
+scrub-artifact fails (unchanged, not a code defect) and the 8
+version-pin checks in `test_v2290.py`/`test_v2300.py`/
+`test_v2310.py`/`test_v2320.py` rolled forward to 2.33.1 as part of
+this bump.
+
+## What's new in v2.34.0
+
+**Five tools in one build, as the owner directed on 2026-12-07: `/leaders`, a
+gas guard, a floor watcher, a tonight digest, and the separate free-mint
+tracker's start verification.** This bundle also folds in the v2.33.1
+copy-log fixes, so installing it supersedes a standalone v2.33.1 install.
+
+**`/leaders [chain]` -- top 5 wallets by free-mint profit, on demand.**
+Owner-only, one scan per call, no background job. Looks back 7 days on the
+named chain (default Ethereum), finds wallets that minted free (price
+exactly 0) via OpenSea's own chain-wide events feed, and ranks them by the
+sum of each free mint's collection's CURRENT floor price (read through
+OpenSea's collection-stats endpoint). Gas is deliberately excluded from the
+ranking -- the reply says so -- since a per-tx receipt pass would need a
+second call per mint; floor value is the honest cheap proxy. A paid mint is
+parsed but never counted toward any wallet's total. Replies with wallet
+(shortened), free-mint count, total floor value, and the top 1-2
+collections by value, plus a `/copy <wallet>` hint per row (the spec's own
+example name, `/addcopy`, is not a real command here -- the hint uses the
+command that actually exists, the same add flow `/copy` already is; no new
+watchlist mechanism was invented). An empty window replies "No free mints
+found on \<chain\> in the last 7 days." -- never an invented list. A 429
+gets its own message and is never retried tight in the same call.
+
+**Gas guard -- hourly check, pings once when a mint wallet's gas crosses
+below its chain's reserve.** A lightweight background loop, same shape as
+the existing daily balance check, reads every mint wallet's native balance
+on all 13 chains via the existing `get_w3` + RPC ranking. Robinhood's
+known 2-mint reserve (0.000184 ETH) stays an explicit constant, per spec;
+every other chain's reserve is derived live -- 2x the existing
+funding-check floor (`_mint_cost_floor`: 400,000 gas x the pre-signed fee
+ceiling, 6x base + 0.1 gwei) -- never a second hardcoded table. Pings once
+on the crossing, re-pings at most once per 24h while it stays below. A
+failed balance read is skipped and logged, retried next hour, and never
+mistaken for a zero balance. Never does any work for a chain with a job
+firing right now, same rule as every other background loop in this file.
+New `/gas` shows the same check on demand.
+
+**Floor watcher -- `/watchfloor`, `/unwatchfloor`, `/watchlist`, 30-minute
+background check.** `/watchfloor <contract> <price_eth> [chain]` (default
+Ethereum) watches any contract -- held by this bot's wallets or not --
+for its floor crossing the given price upward; `/unwatchfloor` stops a
+watch; `/watchlist` lists every current watch with its live floor. Stored
+in `floorwatch.json`, atomic writes, the same pattern `copy.json` already
+uses. A background task checks every 30 minutes via the same
+OpenSea-floor-read helper `/leaders` uses (built on the existing OpenSea
+client, not a new one). Pings once per upward crossing (floor >= target
+after being below); re-arms silently once the floor drops back below
+target, so the next crossing pings again. A failed floor read is skipped
+and logged, retried next check. Bad input (a non-address, a non-positive
+price, an unsupported chain) is rejected with a usage message and never
+stored.
+
+**Tonight digest -- one ping at 19:00 WAT of verified-free mints opening
+that night.** A daily background task (same sleep-to-next-occurrence shape
+as the existing low-balance check) scans MintBot's own OpenSea drop reads
+(the `/drops` list, then each drop's own stage detail -- the exact pattern
+the separate tracker's `opensea_feed.py` already ports from this file) for
+stages priced exactly 0, opening between 19:00 WAT and 06:00 WAT the next
+morning, not sold out, and not already held by this bot (the existing
+`_copy_already_held` proxy). An empty night still sends one line ("No
+verified free mints tonight.") so Will knows the digest ran. The last-sent
+date is persisted so a restart never double-sends the same day. **No
+auto-arm, no buttons in v1** -- arming still goes through the normal flow;
+the digest's job is only to tell Will what opens tonight early enough to
+arm for it. The `/drops` list's exact response shape was not independently
+re-verified against a live API key during this build (no live calls were
+made) -- the spec itself calls this a "known unproven shape" the separate
+tracker already carries the identical caveat for; a wrong shape degrades to
+the empty-night message and one log line, never a crash, never an invented
+mint.
+
+**Free-mint tracker (tracker-v1): verified, not merged.** The tracker is a
+separate codebase (`tracker.py` + 6 support modules + its own test suite),
+shipped in this release's pack as `tracker-v1.zip`, and stays separate --
+it is NOT part of this zip and was NOT merged into `mintbot.py`. Its real
+entry point was checked for a start-blocking bug: none was found. The old
+suspicion that MintBot code was "mixed in" was confirmed wrong --
+`tracker.py` imports only its own modules, and `opensea_feed.py` COPIES
+(not imports) two already-proven helpers from `mintbot.py` v2.19.3.
+`DELIVERY.md` has the exact start command and process setup for the France
+box, and confirms the tracker's live pings are fully independent of the
+tonight digest above -- a tracker outage can never block the digest, since
+the digest reads OpenSea itself.
+
+**What did NOT change:** the fire path, pre-signing, the free-only guard,
+the double-mint guard, fund movement, auto-sell listings, and every
+existing background loop are untouched. All five tools above are either
+pure reads (`/leaders`, `/gas`, `/watchlist`) or a new, independent
+watchlist/state file with its own atomic writes (`floorwatch.json`,
+`gasguard.json`, `digest.json`) -- none of them is a new way to arm or fire
+a job. No new secrets or environment variables; no new RPC endpoints;
+owner-only gates on all five new commands; background pings only at the
+cadence and suppression named above; backoffs and fallbacks only ever
+`print` locally, never a Telegram message.
+
+Test result: `tests/test_v2340.py` (60 new checks, 69 when the separate
+tracker-v1 pack is alongside the run) covers `/leaders` ranking order,
+paid-mint exclusion, and the empty-window message; the gas guard's
+crossing, 24h re-ping suppression, no-ping-above-reserve, and
+no-ping-on-read-failure cases; the floor watcher's crossing, no-repeat,
+re-arm-after-drop-back, and bad-input-rejected cases; the digest's window
+filtering (18:00 excluded, 03:00 included, 07:00 excluded), price-0
+filter, empty-night message, and no-double-send-same-day guard; and the
+tracker's own modules starting cleanly against mocked feeds. See
+`DELIVERY.md` for the exact pass/fail counts, including the three EXPECTED
+`tests/test_v2190.py` scrub-artifact fails (unchanged, not a code defect)
+and the version-pin checks in `test_v2290.py`/`test_v2300.py`/
+`test_v2310.py`/`test_v2320.py`/`test_v2330.py`/`test_v2331.py` rolled
+forward to 2.34.0 as part of this bump.
+
+## What's new in v2.34.1
+
+**Telegram responsiveness fix, requested by Ken on 2026-12-07 after "my bot
+doesn't even answer sometimes."** Built per `SPEC-v2.34.1-reliability-fix.txt`
+(revised per Malfoid's review correction -- see that file for the full
+root-cause writeup). Three independent sections; see `DELIVERY.md` for the
+exact verification method and results.
+
+**1. Diagnostic heartbeat (ships regardless of outcome).** A grep of this
+file shows 115 `asyncio.to_thread` call sites in v2.34.0 and NO
+`loop.set_default_executor(...)` anywhere -- every one of those calls (RPC
+probes, OpenSea reads, wallet balance reads, w3 lookups, the 13-chain
+copy-log fan-out, the fire path's own `to_thread` gathers) shares the ONE
+default `ThreadPoolExecutor` Python creates lazily, sized
+`min(32, os.cpu_count() + 4)`. Malfoid's review corrected the original
+hypothesis: the new v2.34.0 gas-guard and floor-watcher loops are
+SEQUENTIAL (one worker each) and are NOT the saturator; the likely source
+is the PRE-EXISTING 13-chain copy-log fan-out plus the fire path's own
+`to_thread` gathers (broadcast / receipt-wait / fee-check paths). A new
+`[heartbeat] alive, pool: N/max busy, loop lag: Xms` line prints every 60s
+**from the main event loop itself**, never from a `to_thread` call (that
+would only show a worker thread's own scheduling, not the loop's) --
+introspecting the default executor's busy/max worker counts and the
+loop's own scheduling lag via a trivial scheduled callback. Local `print`
+only, same no-spam rule as every other background log line in this file --
+never a Telegram message. Runs on its own fixed cadence, independent of
+every other loop, so it samples the pool DURING whatever is actually
+happening -- including an active copy-log fan-out cycle or a live mint
+window -- not just "whenever gas guard or floor watcher fires."
+
+**2. Dedicated Telegram-command executor -- shipped, confirmed via a
+load-test proxy (no live incident was available).** A mocked simulation of
+the same `to_thread` call volume the copy-log fan-out plus a concurrent
+fire-path wallet burst produce showed a quick command's own call queueing
+for up to ~2 seconds behind that load on the shared default pool, and
+showed ZERO such queueing once the same call ran through a small, separate
+executor instead -- at every pool size tested. That result stands in for
+section 1's live confirmation, per the spec's own instruction. The 11
+plain, read-only reporting command handlers (`/status`, `/balance`,
+`/probe`, `/feecheck`, `/lowcheck`, `/jobs`, `/pnl`, `/wlcheck`, `/leaders`,
+`/gas`, `/watchlist`) now run their existing blocking read through
+`loop.run_in_executor` on a small, dedicated `ThreadPoolExecutor`
+(`_TELEGRAM_CMD_EXECUTOR`, sized `4 + len(CHAINS) // 2` -- relative to the
+existing chain count, never a bare magic number) instead of the shared
+default pool, so a saturated background pool can never starve a quick
+user command. This changes ONLY which executor runs those 11 already-
+existing calls -- same function, same arguments, same result. Fund-
+movement and wallet-mutation commands (`/send`, `/fund`, `/addkey`), the
+guided `/mint` flow, `arm_job`, `run_job`, and every background loop (copy
+poll, copy-log poll, gas guard, floor watcher, digest, daily balance, RPC
+probe) are deliberately left untouched, still on the default pool.
+
+**3. Avalanche / blast / polygon OpenSea-fallback coverage gap --
+investigated, NOT wired.** These three chains have no OpenSea fallback for
+copy detection today and fail every poll cycle when their RPC rejects a
+query. Malfoid confirmed OpenSea API v2 supports all three, but flagged
+that their Seaport conduit addresses need verification before wiring a
+fallback that assumes them. This build could not confidently verify those
+three conduit addresses against an authoritative source in this sandbox
+(see `DELIVERY.md`), so per the correctness-over-completeness rule, NO
+fallback was wired on an unverified address. `OPENSEA_LISTING_CHAINS` in
+`chains.py` is unchanged -- still exactly the six chains verified in
+v2.25.0.
+
+**What did NOT change:** no fire-path changes beyond section 2's
+executor reassignment (which changes only which executor runs an
+already-existing call, never its arguments or behaviour); no new secrets
+or environment variables; no new RPC endpoints; owner-only gates
+unchanged; backoffs/fallbacks are still local `print`s only, never a
+Telegram message. `arm_job`, `run_job`, every `_fire_*` function, and
+every pre-existing background loop are byte-for-byte unchanged.
+
+Test result: `tests/test_v2341.py` (30 new checks) covers the heartbeat's
+pool/loop-lag introspection against both faked and real executors/event
+loops, that it never calls `to_thread` and never sends a Telegram message,
+the dedicated executor's sizing and call-semantics parity with the 11
+handlers it now serves, that the fire path and every background loop
+still resolve their own calls through the unchanged default-pool path,
+and that avalanche/blast/polygon were deliberately NOT added to
+`OPENSEA_LISTING_CHAINS`. See `DELIVERY.md` for the exact pass/fail counts
+across the full existing suite, including the three EXPECTED
+`tests/test_v2190.py` scrub-artifact fails (unchanged, not a code defect),
+the two pre-existing sandbox-only gaps in `test_v21716.py`/`test_v2290.py`
+(unrelated to this release), the version-pin checks in
+`test_v2300.py`/`test_v2310.py`/`test_v2320.py`/`test_v2330.py`/
+`test_v2331.py`/`test_v2340.py` rolled forward to 2.34.1, and two older
+assertions in `test_v21717.py`/`test_v2300.py` updated to match section
+2's new executor (same intent -- "runs off the event loop" -- different
+mechanism).
 
 ## What's new in v2.29.0
 

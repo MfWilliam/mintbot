@@ -63,7 +63,7 @@ def fmt_time(dt):
     return dt.strftime("%d %b %H:%M")
 
 
-W1 = "0x3cc3B44b2C09b9a1E435C2460fEEDb70c593EfAD"
+W1 = "0x1111111111111111111111111111111111111111"
 W2 = "0x" + "ab" * 20
 WALLETS = [{"address": W1, "source": "primary", "alias": None, "private_key": "k1"},
            {"address": W2, "source": "generated", "alias": "spare", "private_key": "SECRET2"}]

@@ -447,6 +447,20 @@ SEAPORT_CONDUIT_CONTROLLER_ADDRESS = "0x00000000F9490004C11Cef243f5400493c00Ad63
 OPENSEA_SIGNED_ZONE_V2 = "0x000056f7000000ece9003ca63978907a00ffd100"
 OPENSEA_FEE_RECIPIENT = "0x0000a26b00c1f0df003000390027140000faa719"
 
+# (v2.34.1, SPEC-v2.34.1-reliability-fix.txt section 3) avalanche, blast
+# and polygon were investigated for addition here -- they have no
+# OpenSea fallback for copy detection today and fail every poll cycle
+# when their RPC rejects a query. Malfoid confirmed OpenSea API v2
+# supports all three (polygon as "matic"), so a fallback is possible in
+# principle, but their Seaport CONDUIT addresses could not be
+# confidently verified against an authoritative source in this
+# sandbox (no reachable copy of OpenSea's own opensea-js chain.ts, no
+# live RPC check against a deployed conduit). Per the correctness-
+# over-completeness rule this spec is explicit about, NO entry was
+# added for any of the three on a guessed/assumed conduit address --
+# see DELIVERY.md for exactly what was and was not checked. Do not add
+# avalanche/blast/polygon here without independently verifying their
+# conduit address first, the same way every entry below already is.
 OPENSEA_LISTING_CHAINS = {
     "ethereum": {
         "opensea_api_chain": "ethereum",

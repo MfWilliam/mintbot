@@ -255,8 +255,14 @@ check("every job task is guarded", "asyncio.create_task(run_job(" not in SRC)
 rearm = ast.get_source_segment(SRC, FDEFS["_rearm"])
 check("restart recovers firing jobs instead of re-firing", "_recover_firing_job" in rearm)
 for name in ("cmd_balance", "cmd_status"):
+    # (v2.34.1) cmd_balance/cmd_status now run their reads through the
+    # dedicated Telegram-command executor instead of the shared default
+    # pool (section 2 of SPEC-v2.34.1-reliability-fix.txt) -- still off
+    # the event loop, just a different thread pool.
+    fn_src = ast.get_source_segment(SRC, FDEFS[name])
     check(f"{name} runs its reads in a thread",
-          "asyncio.to_thread" in ast.get_source_segment(SRC, FDEFS[name]))
+          "asyncio.to_thread" in fn_src
+          or "_run_cmd_in_telegram_executor" in fn_src)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

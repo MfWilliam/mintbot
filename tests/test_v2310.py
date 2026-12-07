@@ -489,12 +489,12 @@ check("the poller takes no fire-path lock by name (only its own "
 # ---------------------------------------------------------------
 # Part 12: version bump everywhere v2.30.0 was named
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.33.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.33.0"' in SRC)
+check("User-Agent is MintBot/2.34.1",
+      'MINTBOT_USER_AGENT = "MintBot/2.34.1"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.31.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.31.0", ns_v["_version"]() == "2.31.0")
-check("the header names v2.33.0", "MintBot v2.33.0" in SRC)
+check("the header names v2.34.1", "MintBot v2.34.1" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:
