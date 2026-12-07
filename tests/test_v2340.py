@@ -566,12 +566,12 @@ check("a new day sends the digest again (the no-double-send guard is "
 # =================================================================
 # PART 5 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.34.1",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.1"' in SRC)
+check("User-Agent is MintBot/2.34.2",
+      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.34.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.34.0", ns_v["_version"]() == "2.34.0")
-check("the header names v2.34.1", "MintBot v2.34.1" in SRC)
+check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
 
 check("owner-only gate on every new command (/leaders, /gas, "
       "/watchfloor, /unwatchfloor, /watchlist)",

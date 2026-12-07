@@ -380,7 +380,7 @@ check("no new secret or environment variable was introduced by sections "
       and "os.environ" not in seg("_default_executor_pool_stats"))
 check("version bump landed in both places this file's own convention "
       "touches on every release: the module header and MINTBOT_USER_AGENT",
-      'MintBot v2.34.1' in SRC and 'MintBot/2.34.1' in SRC)
+      'MintBot v2.34.2' in SRC and 'MintBot/2.34.2' in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

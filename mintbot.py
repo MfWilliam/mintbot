@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.34.1 - a personal FCFS minting bot.
+MintBot v2.34.2 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2335,7 +2335,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.34.1"
+MINTBOT_USER_AGENT = "MintBot/2.34.2"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -18683,7 +18683,8 @@ UI_HANDLE_MAX = 400
 UI_HOLDINGS_SHOWN = 24
 UI_LIST_SHOWN = 10
 UI_SLOW = {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
-           "replace", "wnew", "wfund"}
+           "replace", "wnew", "wfund",
+           "leaders", "gas", "fwlist"}  # (v2.34.2) new network-bound hub buttons
 _UI_HANDLES = {}
 _ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{40}\b")
 
@@ -19424,6 +19425,7 @@ def _scr_status(text, extra_title="", extra=""):
         lines += [f"<b>{H(extra_title)}</b>", f"<pre>{H(extra)}</pre>"]
     return "\n".join(lines), [[_btn("🔄 Refresh", "status")],
                               [_btn("📡 Probe RPCs", "probe"), _btn("⛽ Fee check", "fee")],
+                              [_btn("🏆 Leaders", "leaders"), _btn("🛢️ Gas", "gas")],
                               _nav()]
 
 
@@ -19458,7 +19460,30 @@ def _scr_settings(extra_title="", extra=""):
                               [_btn("🏆 Winrate", "winrate"), _btn("💰 PnL", "pnl")],
                               [_btn("📜 Listings", "listings")],
                               [_btn("🧾 Raw calldata mint", "mcd"), _btn("✅ WL check", "wlc")],
+                              [_btn("👁 Floor watcher", "fw")],
                               _nav()]
+
+
+def _scr_floorwatch(extra_title="", extra=""):
+    """Floor watcher hub screen (v2.34.2 -- MintBot v2.34.2 -- buttons
+    for every command that lacks one). A small sub-menu over the three
+    /watchfloor-family commands: Watch, Unwatch, List. Each button
+    below delegates to the exact same handler its slash command uses
+    -- fwwatch/fwunwatch route the next typed message into
+    cmd_watchfloor/cmd_unwatchfloor themselves (see
+    _awaiting_text_router, same mechanism as the pre-existing mcd/wlc
+    buttons), and fwlist calls _floorwatch_list_text directly, the
+    same report function cmd_watchlist already calls (same house
+    style as the Settings screen's stats/winrate/pnl/listings
+    buttons). No duplicated logic anywhere on this screen."""
+    lines = ["<b>👁 Floor watcher</b>",
+             "Watch an OpenSea collection floor price; a background "
+             "check (every 30 min) pings once it crosses your target."]
+    if extra:
+        lines += ["", f"<b>{H(extra_title)}</b>", f"<pre>{H(extra)}</pre>"]
+    return "\n".join(lines), [[_btn("➕ Watch", "fwwatch"), _btn("➖ Unwatch", "fwunwatch")],
+                              [_btn("📜 List watches", "fwlist")],
+                              _nav(back=("settings",))]
 
 
 def _scr_copy(notice=""):
@@ -19539,6 +19564,21 @@ def _fee_text(chain_key="robinhood"):
     cap_txt = f"{Web3.from_wei(int(cap), 'gwei'):.3f} gwei" if cap is not None else "?"
     base_txt = f"{Web3.from_wei(int(base), 'gwei'):.3f} gwei" if base is not None else "?"
     return f"cap {cap_txt}\nsource {src or '?'}\nbase {base_txt}"
+
+
+def _leaders_text(chain_key="ethereum"):
+    """Thin default-chain wrapper for the Leaders hub button (v2.34.2),
+    same house style as _probe_text/_fee_text above: resolves the
+    chain exactly the way cmd_leaders does, then calls the exact same
+    report function cmd_leaders calls, _leaders_report_text -- no
+    duplicated logic, no near-copy of /leaders' own code."""
+    if chain_key not in CHAINS:
+        return f"Unknown chain: {chain_key}."
+    api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+    if not api_chain:
+        return (f"No OpenSea chain mapping for {CHAINS[chain_key]['name']} yet. "
+                f"Supported for /leaders: {', '.join(sorted(OPENSEA_LISTING_CHAINS))}.")
+    return _leaders_report_text(chain_key, api_chain)
 
 
 # ---- message plumbing ----------------------------------------------------------
@@ -19815,6 +19855,16 @@ async def _ui_dispatch(update, context, query, a, p):
         extra = await asyncio.to_thread(_probe_text if a == "probe" else _fee_text)
         title = "RPC latency (host to node)" if a == "probe" else "Fee check (robinhood)"
         return await _ui_edit(query, *_scr_status(text, title, extra), must=True)
+    if a in ("leaders", "gas"):
+        # (v2.34.2) MintBot v2.34.2 -- buttons for every command that
+        # lacks one. Same house pattern as probe/fee just above: call
+        # the exact function the slash command itself calls
+        # (_leaders_text -> _leaders_report_text for /leaders,
+        # _gas_guard_report_text for /gas directly), never a copy.
+        text = await asyncio.to_thread(_status_text)
+        extra = await asyncio.to_thread(_leaders_text if a == "leaders" else _gas_guard_report_text)
+        title = "Leaders (ethereum, last 7 days)" if a == "leaders" else "Gas (balances vs reserve)"
+        return await _ui_edit(query, *_scr_status(text, title, extra), must=True)
     if a == "settings":
         return await _ui_edit(query, *_scr_settings())
     if a == "stats":
@@ -19845,6 +19895,33 @@ async def _ui_dispatch(update, context, query, a, p):
             "Send the OpenSea link (or slug/contract) to check, optionally "
             "followed by a stage name.\n\nSend /cancel to back out.",
             [_nav(back=("settings",))])
+    # ---- v2.34.2: MintBot v2.34.2 -- buttons for every command that
+    # lacks one (floor watcher sub-menu over /watchfloor, /unwatchfloor,
+    # /watchlist) ----
+    if a == "fw":
+        return await _ui_edit(query, *_scr_floorwatch())
+    if a == "fwwatch":
+        context.user_data["awaiting"] = ("watchfloor", None)
+        return await _ui_edit(
+            query,
+            "Send: <code>&lt;contract&gt; &lt;price_eth&gt; [chain]</code>\n\n"
+            "Same syntax as /watchfloor (default chain ethereum). "
+            "Send /cancel to back out.",
+            [_nav(back=("fw",))])
+    if a == "fwunwatch":
+        context.user_data["awaiting"] = ("unwatchfloor", None)
+        return await _ui_edit(
+            query,
+            "Send: <code>&lt;contract&gt; [chain]</code>\n\n"
+            "Same syntax as /unwatchfloor (default chain ethereum). "
+            "Send /cancel to back out.",
+            [_nav(back=("fw",))])
+    if a == "fwlist":
+        # Calls the exact same report function /watchlist itself calls
+        # (_floorwatch_list_text) -- same house style as the "pnl" /
+        # "winrate" / "listings" branches above, no duplicated logic.
+        text = await asyncio.to_thread(_floorwatch_list_text)
+        return await _ui_edit(query, *_scr_floorwatch("Watchlist", text), must=True)
     if a == "addkeyinfo":
         return await _ui_edit(query, *_scr_wallets(
             "To add a wallet you already own: open a PRIVATE chat with me "
@@ -19885,8 +19962,9 @@ async def _ui_dispatch(update, context, query, a, p):
 async def _awaiting_text_router(update, context):
     """Captures the next free-text message after certain hub buttons
     asked for one (Copy mint's Add wallet, a wallet's Rename, raw
-    calldata mint, WL check) and routes it into the SAME typed
-    command (v2.31.0 button audit): never a second implementation,
+    calldata mint, WL check, and -- v2.34.2 -- Floor watcher's Watch
+    and Unwatch) and routes it into the SAME typed command (v2.31.0
+    button audit, extended in v2.34.2): never a second implementation,
     just context.args assembled from the typed-equivalent syntax,
     then the real cmd_* coroutine, exactly as the owner would have
     typed it. A no-op when nothing is pending, so this never
@@ -19915,6 +19993,17 @@ async def _awaiting_text_router(update, context):
     if kind == "wlcheck":
         context.args = text.split()
         await cmd_wlcheck(update, context)
+        return
+    if kind == "watchfloor":
+        # (v2.34.2) Floor watcher sub-menu's Watch button -- routes
+        # into the exact same cmd_watchfloor coroutine /watchfloor
+        # itself uses, same mechanism as mintcalldata/wlcheck above.
+        context.args = text.split()
+        await cmd_watchfloor(update, context)
+        return
+    if kind == "unwatchfloor":
+        context.args = text.split()
+        await cmd_unwatchfloor(update, context)
         return
     if kind == "rename":
         wallet_no = extra

@@ -1,4 +1,4 @@
-# MintBot v2.34.1 — your personal FCFS minting bot
+# MintBot v2.34.2 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -788,6 +788,34 @@ the two pre-existing sandbox-only gaps in `test_v21716.py`/`test_v2290.py`
 assertions in `test_v21717.py`/`test_v2300.py` updated to match section
 2's new executor (same intent -- "runs off the event loop" -- different
 mechanism).
+
+## What's new in v2.34.2
+
+**Buttons for every command that lacks one, requested by Will via Malfoid.**
+An earlier, smaller draft only named 3 commands; Will's follow-up email
+expanded the scope to "every command without a button needs one, all in
+the same build" and named 5: `/leaders`, `/gas`, `/watchfloor`,
+`/unwatchfloor`, `/watchlist`. All 5 were independently confirmed (not
+just trusted from the email) to have no hub button before this release;
+no other command was found missing one.
+
+1. **Leaders / Gas (Status screen).** Two new buttons next to the
+   existing Probe RPCs / Fee check row. Leaders defaults to chain
+   ethereum (the same default `/leaders` itself uses with no argument)
+   and calls `_leaders_text` -> `_leaders_report_text`, the exact report
+   function `cmd_leaders` calls. Gas calls `_gas_guard_report_text`
+   directly, the exact function `cmd_gas` calls.
+2. **Floor watcher (Settings screen).** A new entry button opens a small
+   sub-menu with Watch / Unwatch / List. Watch and Unwatch route the next
+   typed message into the exact `cmd_watchfloor`/`cmd_unwatchfloor`
+   coroutines (same `_awaiting_text_router` mechanism the pre-existing
+   raw-calldata-mint/WL-check/rename/copy-add buttons already use). List
+   calls `_floorwatch_list_text` directly, the exact function
+   `cmd_watchlist` calls.
+3. No fire-path change, no new secret or RPC endpoint, no existing
+   button's placement or behaviour changed. Every new button carries the
+   same owner-only gate its slash command already has. See `DELIVERY.md`
+   for the exact test results and the full placement rationale.
 
 ## What's new in v2.29.0
 
