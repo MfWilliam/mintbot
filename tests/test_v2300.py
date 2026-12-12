@@ -100,6 +100,8 @@ def make_pnl_ns(github_configured=False):
         "print": print,
         "CHAINS": FAKE_CHAINS,
         "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+        "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+        "MAIN_WALLET": None,
         "Web3": _FakeWeb3,
         "Decimal": __import__("decimal").Decimal,
         "quote": __import__("urllib.parse", fromlist=["quote"]).quote,
@@ -123,6 +125,14 @@ def make_pnl_ns(github_configured=False):
          "_pnl_collection_totals", "_pnl_collection_lines",
          "_pnl_token_sort_key", "_pnl_detail_text", "_pnl_footer_lines",
          "_pnl_summary_text", "_pnl_report")
+    # _PNL_TOKEN_DECIMALS is a module-level dict literal (not a
+    # function), so seg()/lift() cannot lift it -- evaluate the real
+    # literal from the AST so the test stays in sync with the module.
+    for _node in ast.walk(TREE):
+        if (isinstance(_node, ast.Assign)
+                and getattr(_node.targets[0], "id", "") == "_PNL_TOKEN_DECIMALS"):
+            ns["_PNL_TOKEN_DECIMALS"] = ast.literal_eval(_node.value)
+            break
     # PNL_STATS_FILE/GITHUB_PNL_PATH are only read by load/save, both
     # stubbed above -- no real file IO happens in this test file.
     ns["PNL_STATS_FILE"] = "/tmp/_unused_pnl_test.json"
@@ -273,28 +283,36 @@ check("sale matching: a non-'sale' event_type never reaches the "
       "by itself)",
       sales_by_key3.get(key3, {}).get("2") is None)
 check("fetching sales for real + bogus + malformed events never "
-      "raises -- the call returned normally with no error",
-      err3 is None)
+      "raises -- the call returned normally with no per-collection error",
+      err3 == {})
 
 # ---------------------------------------------------------------
-# Part 4: OpenSea failure fails the whole /pnl command cleanly --
-# a plain error line, never a half-filled table, never a crash
-# ---------------------------------------------------------------
+# Part 4 (v2.35.0): the SUMMARY path is now fail-soft per
+# collection -- an OpenSea failure for one collection renders the
+# report with a warning line for that collection, instead of
+# failing the whole /pnl command. A single-collection DETAIL query
+# still fails clean with the exact old error line, because it has
+# nothing honest to show without sales data.
 ns4 = make_pnl_ns()
 job5 = finished_job(5, "ethereum", "0xFAILCASE", [(["1"], 1_000_000_000_000_000)])
 ns4["_record_pnl_mint_for_job"](job5)
 ns4["_pnl_cached_sales_for_account"] = lambda addr, api_chain: ([], "OpenSea events lookup failed (status 500)")
 report = ns4["_pnl_report"](None)
-check("an OpenSea fetch failure returns the EXACT plain error line "
-      "the spec asks for",
-      report == "OpenSea sales check failed, try again")
-check("the failure response is a short plain string, never a "
-      "half-filled table (no 'Minted'/'Mint cost' leaking through)",
-      "Minted" not in report and "Mint cost" not in report)
+check("a summary /pnl with an OpenSea failure for one collection "
+      "still renders (fail-soft) -- the minted collection IS shown",
+      "Minted" in report and "Dark Agents" in report)
+check("the fail-soft summary carries the honest warning line for "
+      "the collection whose sales could not be fetched",
+      "Sales unavailable for:" in report and "Dark Agents" in report)
+check("the fail-soft summary invents no profit value for the "
+      "collection with no sales data -- the only 'Profit' mention "
+      "is the warning line saying its Sold/Profit lines are missing",
+      report.count("Profit") == 1
+      and "Sold/Profit lines are missing" in report)
 
 # Detail query (/pnl <name>) also fails clean on an OpenSea error.
 report_detail = ns4["_pnl_report"]("FailCase")
-check("a detail query (/pnl <name>) also fails clean on an OpenSea "
+check("a detail query (/pnl <name>) still fails clean on an OpenSea "
       "error, same exact line",
       report_detail == "OpenSea sales check failed, try again")
 
@@ -384,14 +402,14 @@ check("no /pnl function calls anything on the fire path, "
 # ---------------------------------------------------------------
 # Part 9: version bump
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.34.2",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
+check("User-Agent is MintBot/2.37.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.30.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.30.0",
       ns_v["_version"]() == "2.30.0")
-check("the header names v2.34.2",
-      "MintBot v2.34.2" in SRC)
+check("the header names v2.36.0",
+      "MintBot v2.37.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

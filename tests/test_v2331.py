@@ -205,6 +205,8 @@ def build_scan_ns(responses, ranked, call_log, get_w3_url="https://rpc-A",
         "_w3_endpoint_url", "_copy_log_fallback_w3",
         "_copy_default", "_copy_log_range_blocks", "_copy_log_set_range_blocks",
         "_copy_log_shrink_range", "COPY_LOG_MAX_RANGE_BLOCKS", "COPY_LOG_MIN_RANGE_BLOCKS",
+        "_copy_verify_transfer_ins", "COPY_TRANSFERIN_VERIFY_MAX",
+        "COPY_MINT_LOOKBACK_BLOCKS",
         "_copy_log_scan_chain_sync")
     # Log parsing itself (ERC721/1155 shape checks) is already
     # covered by test_v2330.py; every scenario here returns an
@@ -435,8 +437,9 @@ check("a mocked -32701 'please specify an address' on the cached "
       "succeeds (err is None) -- rpc-A is hit exactly once (the "
       "ERC721 call that gets rejected stops the first attempt "
       "right there) and every call that follows lands on rpc-B "
-      "(the retried scan's own three getLogs calls, all served by "
-      "the fallback connection)",
+      "(the retried scan's own five getLogs calls -- the three mint "
+      "passes plus the two v2.35.0 transfer-in passes -- all served "
+      "by the fallback connection)",
       err_q1 is None and cands_q1 == []
       and urls_tried_q1[0] == "https://rpc-A"
       and urls_tried_q1.count("https://rpc-A") == 1
@@ -521,11 +524,12 @@ ns_happy = build_scan_ns(responses_happy, ["https://rpc-A"], call_log_happy,
                          get_w3_url="https://rpc-A")
 cands_happy, err_happy = ns_happy["_copy_log_scan_chain_sync"](
     "ethereum", [WATCHED.lower()], 100, 200)
-check("a clean, no-error scan makes exactly the 3 getLogs calls "
-      "(ERC721 Transfer, ERC1155 TransferSingle, TransferBatch), "
-      "and inspecting each call's own parameter dict directly "
-      "confirms none of the three constructs an `address` key",
-      err_happy is None and len(call_log_happy) == 3
+check("a clean, no-error scan makes exactly the 5 getLogs calls "
+      "(ERC721 Transfer, ERC1155 TransferSingle, TransferBatch, "
+      "plus the two v2.35.0 transfer-in passes), and inspecting each "
+      "call's own parameter dict directly confirms none of the five "
+      "constructs an `address` key",
+      err_happy is None and len(call_log_happy) == 5
       and all("address" not in params for _url, params in call_log_happy)
       and {"fromBlock", "toBlock", "topics"} <= set(call_log_happy[0][1].keys()))
 
@@ -615,11 +619,11 @@ check("once a last-checked block exists, a normal (non-first) poll "
 # =================================================================
 # PART 8 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.34.2", 'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
+check("User-Agent is MintBot/2.37.0", 'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.1"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.1", ns_v["_version"]() == "2.33.1")
-check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
+check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
 
 check("no new secret or env var was introduced for either fix "
       "(no COPY_LOG_RPC_*, no new ENV/os.environ pattern tied to "
@@ -676,10 +680,10 @@ check("_copy_log_fallback_w3 never adds an address filter either -- "
 check("the v2.33.0 chain-log poller stays PRIMARY and the v2.31.0 "
       "OpenSea poller stays the fallback, exactly as before -- "
       "_copy_poll_loop, _copy_poll_one_wallet and "
-      "COPY_POLL_INTERVAL_SECS (180s) are all still present, "
+      "COPY_POLL_INTERVAL_SECS (30s, v2.34.8) are all still present, "
       "untouched by this release",
       "_copy_poll_loop" in F and "_copy_poll_one_wallet" in F
-      and "COPY_POLL_INTERVAL_SECS = 180" in SRC)
+      and "COPY_POLL_INTERVAL_SECS = 30" in SRC)
 check("the OpenSea Stream websocket was NOT built/revived this "
       "version either (still explicitly out of scope)",
       "OPENSEA_STREAM" not in SRC and "stream.openseabeta" not in SRC

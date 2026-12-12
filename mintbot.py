@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.34.2 - a personal FCFS minting bot.
+MintBot v2.37.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -1178,7 +1178,7 @@ import urllib.error
 import urllib.request
 import warnings
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlparse, quote
 from zoneinfo import ZoneInfo
 
@@ -1230,6 +1230,7 @@ except ImportError:
     websockets = None
 
 from chains import (CHAINS, DEFAULT_MINT_SELECTOR, OPENSEA_LISTING_CHAINS,
+                   OPENSEA_API_CHAINS,
                    SEAPORT_1_6_ADDRESS, SEAPORT_CONDUIT_CONTROLLER_ADDRESS,
                    OPENSEA_SIGNED_ZONE_V2, OPENSEA_FEE_RECIPIENT)
 
@@ -1468,6 +1469,15 @@ PRESIGN_LEAD_SECS = 5
 # open (it takes ~0.1-0.3s); below it, the live-send path is used.
 PRESIGN_MIN_LEAD_SECS = 1.5
 PRESIGN_GAS_LIMIT = 400000
+# (v2.35.1) Floor for the live-send gas estimate in _mint_tx_dict:
+# eth_estimateGas is trusted with no floor there, so a too-low
+# estimate goes straight into the signed tx and a node rejects it
+# with "intrinsic gas too low" (copy job #5, Optimism, 2026-12-09:
+# optimism.publicnode.com rejected every wallet). 300,000 matches
+# the exception fallback below, so the fallback value is unchanged.
+# Only the estimate branch is clamped; the fixed gas_limit path
+# (pre-signing) is untouched.
+LIVE_SEND_GAS_FLOOR = 300000
 PRESIGN_RECEIPT_TIMEOUT_SECS = 10
 # (v2.17.16) Same-nonce replacement bump: a retry replaces the
 # wallet's earlier tx at the SAME nonce, so it must outbid it. geth
@@ -1599,6 +1609,7 @@ RPC_PROBE_WINDOW_SECS = 600
 RPC_PROBE_TIMEOUT_SECS = 3
 RPC_HEALTH_EMA_ALPHA = 0.3
 RPC_HEALTH_FAIL_LIMIT = 5
+RPC_BLOCK_STALE_SECS = 600   # (v2.34.7) a probed block older than this is stale, never shown
 
 # Arm-time funding check (v2.16.3): a wallet is short on gas when its
 # balance is below the mint price plus this much gas at the fee ceiling
@@ -2335,7 +2346,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.34.2"
+MINTBOT_USER_AGENT = "MintBot/2.37.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -2894,7 +2905,39 @@ def _rpc_health_lines(chain_key):
     showed it: the host's real latency was only visible after a
     live mint, in the [fire] line. URLs are redacted (scheme+host
     only) — a keyed URL must never reach a log line or a Telegram
-    message. Empty when nothing has been probed yet. Never raises."""
+    message. Empty when nothing has been probed yet. Never raises.
+
+    (v2.34.3) An endpoint that HAS been probed but has never once
+    answered successfully (ema_ms stays None forever -- it is only
+    ever set on a successful probe in _rpc_probe) used to print the
+    exact same "read - send - block -" blank as an endpoint that
+    has simply never been probed yet, with no way to tell the two
+    apart from this line alone. That is the root cause of the
+    Robinhood /status report investigated in DELIVERY.md item 3:
+    both Robinhood read RPCs have been failing (one endpoint is the
+    documented robinhood-rpc.publicnode.com 403 also seen by the
+    copy-log poller; the cause is external to this bot either way --
+    see DELIVERY.md), so every probe sets "fails" without ever
+    setting "ema_ms", and the table stayed blank forever. Once an
+    endpoint has failed enough to already be flagged "failing"
+    (fails >= RPC_HEALTH_FAIL_LIMIT -- the exact, pre-existing
+    threshold this file already uses for that flag, not a new one),
+    this now says "unreachable" in place of the blank "-" for read,
+    send and block, instead of a result indistinguishable from "no
+    data yet". This is a display-only change: it never invents a
+    number, and it changes nothing about which RPC is probed,
+    ranked, or used for a real read or broadcast.
+
+    (v2.34.7) The block is age-gated on last_ok: a block from a
+    probe older than RPC_BLOCK_STALE_SECS is shown as no data
+    ("-"), never as a stale number -- /status renders this table
+    without probing, so the stored block used to be hours old while
+    the ms EMA still looked plausible (live 2026-12-08: both
+    Robinhood lines showed 132,525,204 vs a live tip of
+    ~133,254,793). _status_text now probes fresh before rendering,
+    so the common case shows a live block; the age-gate is the
+    backstop for any other caller. An entry with no last_ok keeps
+    the old display."""
     lines = []
     try:
         table = _rpc_health.get(chain_key, {}) or {}
@@ -2903,17 +2946,36 @@ def _rpc_health_lines(chain_key):
             ema = s.get("ema_ms")
             send = s.get("send_ema_ms")
             block = s.get("block")
+            # (v2.34.7) The block is only as fresh as the last
+            # successful probe that read it -- /status renders this
+            # table WITHOUT probing (the probe loop runs only while
+            # a job is armed, or on /probe), so the stored block can
+            # be hours old while the ms EMA still looks plausible:
+            # live 2026-12-08 both Robinhood lines showed block
+            # 132,525,204 against a live tip of ~133,254,793. A
+            # block from a probe older than RPC_BLOCK_STALE_SECS is
+            # shown as no data ("-"), never as a stale number -- the
+            # same never-invent-a-number discipline as the v2.34.3
+            # "unreachable" fix. last_ok is only ever set on a
+            # successful probe, so an entry with no last_ok (an
+            # older table, or a test fixture) keeps the old display.
+            last_ok = s.get("last_ok") or 0.0
+            if (block is not None and last_ok
+                    and time.time() - last_ok > RPC_BLOCK_STALE_SECS):
+                block = None
             flags = []
             if s.get("rejected"):
                 flags.append("rejected")
-            if int(s.get("fails", 0)) >= RPC_HEALTH_FAIL_LIMIT:
+            failing = int(s.get("fails", 0)) >= RPC_HEALTH_FAIL_LIMIT
+            if failing:
                 flags.append("failing")
+            na = "unreachable" if failing else "-"
             line = (f"{_redact_rpc_url(url)}: read "
                     f"{ema:.0f}ms" if ema is not None
-                    else f"{_redact_rpc_url(url)}: read -")
+                    else f"{_redact_rpc_url(url)}: read {na}")
             line += (f" send {send:.0f}ms" if send is not None
-                     else " send -")
-            line += f" block {block if block is not None else '-'}"
+                     else f" send {na}")
+            line += f" block {block if block is not None else na}"
             if flags:
                 line += f" ({', '.join(flags)})"
             lines.append(line)
@@ -4746,9 +4808,9 @@ def _mint_tx_dict(w3, chain_key, contract, qty, price_wei, mint_selector,
     else:
         try:
             gas = w3.eth.estimate_gas({**tx, "from": acct_address})
-            tx["gas"] = int(gas * 1.2)
+            tx["gas"] = max(int(gas * 1.2), LIVE_SEND_GAS_FLOOR)
         except Exception:
-            tx["gas"] = 300000
+            tx["gas"] = LIVE_SEND_GAS_FLOOR
     return tx
 
 
@@ -5945,6 +6007,11 @@ def _mark_finished(job, status, result):
     save_jobs()
     if status in ("done", "failed"):
         _record_winrate_for_job(job)
+        # (v2.35.0) Copy outcome bookkeeping (item 10): a done copy
+        # is marked done in /copylist; a FAILED copy's record is
+        # removed, so the token can be re-copied if the watched
+        # wallet mints it again.
+        _copy_record_outcome(job, status)
     if status == "done":
         # (v2.30.0) Same chokepoint, same reasoning: /pnl's minted-
         # token + gas-cost ledger is seeded from here instead of
@@ -6532,6 +6599,17 @@ def _record_pnl_mint_for_job(job):
                       "name": job.get("name"), "tokens": {}})
             if job.get("name") and not coll.get("name"):
                 coll["name"] = job["name"]
+            # (v2.35.0) Mint price per token: the job's price (set
+            # by arm_job, the highest per-wallet price) split evenly
+            # across every minted token, same shape as the gas split
+            # below. A free mint stores 0; a job recorded before
+            # this release (no price_wei) also stores 0, never a
+            # guess.
+            try:
+                _total_ids = sum(len(e.get("token_ids") or []) for e in minted)
+                mint_price_each = (int(job.get("price_wei") or 0) // _total_ids) if _total_ids else 0
+            except Exception:
+                mint_price_each = 0
             for entry in minted:
                 ids = entry.get("token_ids") or []
                 if not ids:
@@ -6549,6 +6627,7 @@ def _record_pnl_mint_for_job(job):
                         "job_id": jid,
                         "gas_cost_wei": per_token,
                         "gas_known": gas_known,
+                        "mint_price_wei": mint_price_each,
                         "sent_to_main": False,
                         "sent_tx": None,
                     }
@@ -6605,7 +6684,7 @@ _PNL_SALES_LOCK = threading.Lock()
 
 
 def _opensea_events_for_account(address, opensea_chain, event_type="sale",
-                                max_pages=6, timeout=20):
+                                max_pages=6, timeout=20, after_ts=None):
     """GET /events/accounts/{address} -- every event of event_type for
     one account on one chain (v2.30.0). Verified against OpenSea's
     live v2 API reference (Dec 2026, docs.opensea.io /
@@ -6623,6 +6702,8 @@ def _opensea_events_for_account(address, opensea_chain, event_type="sale",
     for _ in range(max_pages):
         path = (f"/events/accounts/{address}?event_type={event_type}"
                 f"&chain={opensea_chain}&limit=50")
+        if after_ts:
+            path += f"&after={int(after_ts)}"
         if cursor:
             path += f"&next={quote(str(cursor))}"
         status, data, _raw = _opensea_request("GET", path, timeout=timeout)
@@ -6710,11 +6791,14 @@ def _pnl_fetch_sales_for_collections(keys):
     from a background loop. Matches a sale to a minted token strictly
     by (chain, contract, token id); a sale whose token id is not in
     that contract's minted set is ignored (one debug print, never
-    counted, never a crash). Returns (sales_by_key, error); error is
-    a plain string on ANY OpenSea failure, so the caller fails the
-    whole command cleanly instead of rendering a half-filled table.
-    Never raises."""
+    counted, never a crash). Returns (sales_by_key, errors_by_key):
+    errors_by_key maps a collection key to the OpenSea error string
+    for the fetch covering it. (v2.35.0) A failure for one collection
+    (or one account) no longer fails the whole /pnl -- the caller
+    renders the collections it could fetch and names the ones it
+    could not. Never raises."""
     sales_by_key = {}
+    errors_by_key = {}
     collections = _pnl_stats["collections"]
     wanted = {}
     for key in keys:
@@ -6722,17 +6806,28 @@ def _pnl_fetch_sales_for_collections(keys):
         if not coll:
             continue
         chain = coll.get("chain")
-        api_chain = (OPENSEA_LISTING_CHAINS.get(chain) or {}).get("opensea_api_chain")
+        api_chain = (OPENSEA_API_CHAINS.get(chain) or {}).get("opensea_api_chain")
         if not api_chain:
             continue
         addrs = {(t.get("addr") or "").lower()
                  for t in (coll.get("tokens") or {}).values() if t.get("addr")}
+        # (v2.35.0) Main-wallet sales: a token sent to MAIN_WALLET
+        # and sold from there is still this bot's sale -- fetch the
+        # main wallet's events too when a collection has sent tokens.
+        # globals().get keeps this liftable in tests, where
+        # MAIN_WALLET is not always defined.
+        _main = globals().get("MAIN_WALLET")
+        if _main and any(t.get("sent_to_main")
+                         for t in (coll.get("tokens") or {}).values()):
+            addrs.add(str(_main).lower())
         for addr in addrs:
             wanted.setdefault((addr, api_chain), set()).add(key)
     for (addr, api_chain), rel_keys in wanted.items():
         events, err = _pnl_cached_sales_for_account(addr, api_chain)
         if err:
-            return {}, err
+            for key in rel_keys:
+                errors_by_key[key] = err
+            continue
         for ev in events:
             parsed = _parse_sale_event(ev)
             if parsed is None:
@@ -6747,7 +6842,7 @@ def _pnl_fetch_sales_for_collections(keys):
                           f"-- not in this bot's minted set", flush=True)
                     continue
                 sales_by_key.setdefault(key, {})[parsed["token_id"]] = parsed
-    return sales_by_key, None
+    return sales_by_key, errors_by_key
 
 
 # ---- aggregation + formatting ----
@@ -6756,9 +6851,20 @@ def _pnl_symbol_for_chain(chain):
     return CHAINS.get(chain, {}).get("symbol", "ETH")
 
 
+# (v2.35.0) Raw-amount decimals per payment symbol. A 6-decimal
+# stable (USDG/USDC/USDT) is NOT divided by 1e18: the old formatter
+# used from_wei for every symbol, which made a 0.03 USDG sale read
+# as 0.0000 USDG -- the same currency-mixing bug /leaders fixed in
+# v2.34.7, now fixed here for /pnl. Unknown symbols default to 18
+# (the ETH-family assumption the old code made for everything).
+_PNL_TOKEN_DECIMALS = {"ETH": 18, "WETH": 18, "USDG": 6, "USDC": 6,
+                       "USDT": 6, "DAI": 18, "HYPE": 18}
+
+
 def _pnl_fmt_eth(wei, symbol="ETH"):
     try:
-        amt = Web3.from_wei(int(round(wei)), "ether")
+        decimals = _PNL_TOKEN_DECIMALS.get((symbol or "ETH").upper(), 18)
+        amt = Decimal(int(wei)) / Decimal(10 ** decimals)
     except Exception:
         amt = Decimal(0)
     return f"{amt:.4f} {symbol}"
@@ -6784,38 +6890,56 @@ def _pnl_matches_query(coll, query):
 
 def _pnl_collection_totals(coll, sales_for_coll):
     """(minted, sold, sent, holding, unknown_gas, cost_wei,
-    proceeds_wei, profit_wei_or_None) for one collection.
-    sales_for_coll: {token_id_str: parsed_sale_dict}, already matched
-    by (chain, contract, token id). holding = minted - sold - sent,
-    exactly per spec. Cost/proceeds/profit are computed ONLY over
-    tokens with a KNOWN gas cost: a pre-v2.30.0 mint with no recorded
-    gas cost is excluded from profit totals entirely (both its cost
-    and, if it ever sold, its proceeds), so "Profit = Sold - Cost"
-    always holds over the exact same subset of tokens those two
-    lines describe -- never a number that mixes known and unknown
-    mints. profit_wei is None only when EVERY token's gas cost is
-    unknown (cost is then genuinely "n/a", not just small). Pure,
-    never raises on bad input (a missing/odd field just contributes
-    0)."""
+    proceeds_by_symbol, proceeds_wei, profit_wei_or_None) for one
+    collection. sales_for_coll: {token_id_str: parsed_sale_dict},
+    already matched by (chain, contract, token id). holding =
+    minted - sold - sent, exactly per spec. Cost/proceeds/profit
+    are computed ONLY over tokens with a KNOWN gas cost: a
+    pre-v2.30.0 mint with no recorded gas cost is excluded from
+    profit totals entirely (both its cost and, if it ever sold, its
+    proceeds), so "Profit = Sold - Cost" always holds over the
+    exact same subset of tokens those two lines describe -- never a
+    number that mixes known and unknown mints.
+
+    (v2.35.0) Cost is gas + mint price (a token recorded before
+    this release has no mint_price_wei and contributes 0). Proceeds
+    are grouped by sale symbol -- a sale in USDG is NOT added to a
+    sale in ETH (the v2.34.7 Leaders bug, fixed here for /pnl).
+    profit_wei is proceeds - cost ONLY when every sale is in the
+    chain's own symbol (the only case where the subtraction is in
+    one currency); otherwise None, and the lines render the
+    per-symbol proceeds with no profit line. proceeds_wei is kept
+    as a legacy key: the single-symbol total when all sales share
+    the chain symbol, else 0 -- never a mixed-currency sum. Pure,
+    never raises on bad input (a missing/odd field just
+    contributes 0)."""
     tokens = coll.get("tokens") or {}
     minted = len(tokens)
     sold = sum(1 for tid in tokens if tid in sales_for_coll)
     sent = sum(1 for t in tokens.values() if t.get("sent_to_main"))
     holding = minted - sold - sent
     unknown_gas = sum(1 for t in tokens.values() if not t.get("gas_known"))
+    chain_sym = _pnl_symbol_for_chain(coll.get("chain"))
     cost_wei = 0
-    proceeds_wei = 0
+    proceeds_by_symbol = {}
     for tid, t in tokens.items():
         if not t.get("gas_known"):
             continue
-        cost_wei += t.get("gas_cost_wei") or 0
+        cost_wei += (t.get("gas_cost_wei") or 0) + (t.get("mint_price_wei") or 0)
         sale = sales_for_coll.get(tid)
         if sale:
-            proceeds_wei += sale["price_wei"]
+            sym = sale.get("symbol") or chain_sym
+            proceeds_by_symbol[sym] = (proceeds_by_symbol.get(sym, 0)
+                                       + (sale["price_wei"] or 0))
     known_count = minted - unknown_gas
-    profit_wei = (proceeds_wei - cost_wei) if known_count else None
+    profit_wei = None
+    if known_count and len(proceeds_by_symbol) == 1 and chain_sym in proceeds_by_symbol:
+        profit_wei = proceeds_by_symbol[chain_sym] - cost_wei
+    proceeds_wei = (proceeds_by_symbol.get(chain_sym, 0)
+                    if len(proceeds_by_symbol) <= 1 else 0)
     return {"minted": minted, "sold": sold, "sent": sent, "holding": holding,
             "unknown_gas": unknown_gas, "cost_wei": cost_wei,
+            "proceeds_by_symbol": proceeds_by_symbol,
             "proceeds_wei": proceeds_wei, "profit_wei": profit_wei}
 
 
@@ -6835,11 +6959,20 @@ def _pnl_collection_lines(coll, totals):
         lines.append("Mint cost n/a (no recorded gas cost -- pre-v2.30.0 mints)")
         return lines
     lines.append(f"Mint cost {_pnl_fmt_eth(totals['cost_wei'], sym)} "
-                 f"(gas only, the mints were free)")
+                 f"(gas + mint price)")
     if totals["sold"] == 0:
         return lines
-    lines.append(f"Sold {_pnl_fmt_eth(totals['proceeds_wei'], sym)}")
-    profit = totals["profit_wei"] or 0
+    proceeds = totals.get("proceeds_by_symbol") or {}
+    if proceeds:
+        sold_txt = " + ".join(_pnl_fmt_eth(v, s)
+                             for s, v in sorted(proceeds.items()))
+    else:
+        sold_txt = _pnl_fmt_eth(0, sym)
+    lines.append(f"Sold {sold_txt}")
+    profit = totals["profit_wei"]
+    if profit is None:
+        lines.append("Profit n/a (sales in more than one currency)")
+        return lines
     sign = "+" if profit >= 0 else ""
     pct = (f"{(100 * profit / totals['cost_wei']):+.1f}%"
            if totals["cost_wei"] else "-")
@@ -6895,8 +7028,10 @@ def _pnl_footer_lines(unknown_total):
         lines.append(f"{unknown_total} mints have no recorded gas cost "
                      f"(pre-v2.30.0) and are "
                      f"excluded from profit.")
-    lines.append("Only this bot's own mint wallets are watched -- a sale "
-                 "made straight from your main wallet is not included.")
+    lines.append("Only this bot's own mint wallets are watched, plus your "
+                 "main wallet for tokens sent there -- a sale made straight "
+                 "from your main wallet of a token never sent there is not "
+                 "included.")
     lines.append("Synced to a durable store outside this server."
                  if _github_configured() else
                  "Local only -- set GITHUB_TOKEN/GITHUB_REPO to survive "
@@ -6904,10 +7039,13 @@ def _pnl_footer_lines(unknown_total):
     return lines
 
 
-def _pnl_summary_text(collections, sales_by_key):
+def _pnl_summary_text(collections, sales_by_key, errors_by_key=None):
     """/pnl with no args: overall totals, then up to the 10 most
     profitable collections (profit descending; collections with no
-    computable profit sort last), then how many more exist."""
+    computable profit sort last), then how many more exist.
+    (v2.35.0) errors_by_key names collections whose sales fetch
+    failed -- they render with their minted/holding counts and a
+    warning line, never as zeros."""
     rows = []
     total_minted = total_sold = total_sent = total_holding = 0
     total_unknown = 0
@@ -6922,11 +7060,10 @@ def _pnl_summary_text(collections, sales_by_key):
         total_holding += totals["holding"]
         total_unknown += totals["unknown_gas"]
         sym = _pnl_symbol_for_chain(coll.get("chain"))
-        agg = by_symbol.setdefault(sym, {"cost": 0, "proceeds": 0, "known": False})
+        agg = by_symbol.setdefault(sym, {"cost": 0, "proceeds": {}})
         agg["cost"] += totals["cost_wei"]
-        agg["proceeds"] += totals["proceeds_wei"]
-        if totals["profit_wei"] is not None:
-            agg["known"] = True
+        for s, v in (totals.get("proceeds_by_symbol") or {}).items():
+            agg["proceeds"][s] = agg["proceeds"].get(s, 0) + v
         rows.append((key, coll, totals))
     rows.sort(key=lambda r: (r[2]["profit_wei"] is None, -(r[2]["profit_wei"] or 0)))
 
@@ -6934,14 +7071,21 @@ def _pnl_summary_text(collections, sales_by_key):
              f"holding {total_holding}"
              + (f" \u00b7 sent {total_sent}" if total_sent else "")]
     for sym, agg in sorted(by_symbol.items()):
-        if not agg["known"]:
-            continue
-        profit = agg["proceeds"] - agg["cost"]
-        sign = "+" if profit >= 0 else ""
-        pct = f"{(100 * profit / agg['cost']):+.1f}%" if agg["cost"] else "-"
-        lines.append(f"Cost {_pnl_fmt_eth(agg['cost'], sym)} \u00b7 "
-                     f"Sold {_pnl_fmt_eth(agg['proceeds'], sym)} \u00b7 "
-                     f"Profit {sign}{_pnl_fmt_eth(profit, sym)} ({pct})")
+        proceeds = agg["proceeds"]
+        if len(proceeds) == 1 and sym in proceeds:
+            profit = proceeds[sym] - agg["cost"]
+            sign = "+" if profit >= 0 else ""
+            pct = f"{(100 * profit / agg['cost']):+.1f}%" if agg["cost"] else "-"
+            lines.append(f"Cost {_pnl_fmt_eth(agg['cost'], sym)} \u00b7 "
+                         f"Sold {_pnl_fmt_eth(proceeds[sym], sym)} \u00b7 "
+                         f"Profit {sign}{_pnl_fmt_eth(profit, sym)} ({pct})")
+        elif proceeds:
+            sold_txt = " + ".join(_pnl_fmt_eth(v, s)
+                                 for s, v in sorted(proceeds.items()))
+            lines.append(f"Cost {_pnl_fmt_eth(agg['cost'], sym)} \u00b7 "
+                         f"Sold {sold_txt} (profit n/a, mixed currencies)")
+        else:
+            lines.append(f"Cost {_pnl_fmt_eth(agg['cost'], sym)} \u00b7 Sold 0")
 
     shown = rows[:PNL_TOP_N]
     for _key, coll, totals in shown:
@@ -6952,6 +7096,13 @@ def _pnl_summary_text(collections, sales_by_key):
         lines.append("")
         lines.append(f"...and {extra} more collection{'s' if extra != 1 else ''} "
                      f"(use /pnl <name> for one)")
+    if errors_by_key:
+        failed = [collections[k] for k in errors_by_key if k in collections]
+        if failed:
+            names = ", ".join(_pnl_collection_label(c) for c in failed)
+            lines.append("")
+            lines.append(f"⚠️ Sales unavailable for: {names} (OpenSea error) -- "
+                         f"their Sold/Profit lines are missing, not zero.")
     lines.append("")
     lines.extend(_pnl_footer_lines(total_unknown))
     return "\n".join(lines)
@@ -6985,15 +7136,16 @@ def _pnl_report(query=None):
                 return (f"'{query}' matches {len(matches)} collections: "
                         f"{names}. Be more specific.")
             key, coll = matches[0]
-            sales_by_key, err = _pnl_fetch_sales_for_collections([key])
-            if err:
+            sales_by_key, errors = _pnl_fetch_sales_for_collections([key])
+            if errors.get(key):
+                # A single-collection query with no sales data has
+                # nothing honest to show -- keep the old exact error
+                # line for this case.
                 return "OpenSea sales check failed, try again"
             return _pnl_detail_text(coll, sales_by_key.get(key, {}))
 
-        sales_by_key, err = _pnl_fetch_sales_for_collections(list(collections))
-        if err:
-            return "OpenSea sales check failed, try again"
-        return _pnl_summary_text(collections, sales_by_key)
+        sales_by_key, errors = _pnl_fetch_sales_for_collections(list(collections))
+        return _pnl_summary_text(collections, sales_by_key, errors)
     except Exception as e:
         print(f"[pnl] /pnl failed to build a report: {e}", flush=True)
         return "OpenSea sales check failed, try again"
@@ -7049,11 +7201,12 @@ async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # chain: a dedicated event_type == "mint", or an event_type ==
 # "transfer" whose from_address is the zero address -- never assumed
 # from memory, and never just reusing /pnl's sale-only call. Only
-# the six chains in OPENSEA_LISTING_CHAINS (== CHAINS) are polled;
-# any other chain is impossible here since nothing outside those six
-# can be watched in the first place.
+# the twelve chains in OPENSEA_API_CHAINS are polled (v2.35.0:
+# the read-only slug map -- arc and elysium have no OpenSea slug,
+# so they have no OpenSea fallback; v2.36.0 added bsc); the
+# chain-log detector below covers all fourteen chains in CHAINS.
 _copy_stats = {"watchlist": {}, "copied": [], "skips": [], "log_chains": {},
-               "log_range_blocks": {}}
+               "log_range_blocks": {}, "alerts": [], "log_gaps": {}}
 _COPY_LOCK = threading.Lock()
 COPY_STATS_FILE = os.path.join(_JOBS_DIR, "copy.json")
 # Deliberately NOT an env-configurable path (same reasoning as
@@ -7061,13 +7214,13 @@ COPY_STATS_FILE = os.path.join(_JOBS_DIR, "copy.json")
 GITHUB_COPY_PATH = "mintbot_stats/copy.json"
 COPY_WATCHLIST_MAX = 10
 COPY_SKIPS_MAX = 20
-COPY_POLL_INTERVAL_SECS = 180  # ~3 minutes per watched wallet, per spec
-COPY_POLL_STAGGER_SECS = 15    # spread wallets out within one cycle
+COPY_POLL_INTERVAL_SECS = 30   # (v2.34.8) ~30 seconds per watched wallet; was 180s
+COPY_POLL_STAGGER_SECS = 5     # (v2.34.8) spread wallets out within one cycle; was 15s, must fit the 30s cycle
 COPY_429_BACKOFF_SECS = 120    # back off on a 429 instead of retrying tight
 COPY_BREAK_THRESHOLD = 3       # consecutive full failures before the one "watch broke" message
 # (v2.33.0) Chain-log poller: the new PRIMARY detector (eth_getLogs
 # for mint Transfers to a watched wallet), ~5s per chain instead of
-# OpenSea's ~3 minutes. The OpenSea poller above is UNCHANGED and
+# OpenSea's ~30 seconds. The OpenSea poller above is UNCHANGED and
 # stays running as a fallback (it also catches non-standard mint
 # events the log scan cannot see, e.g. a contract that never emits
 # a plain Transfer from the zero address).
@@ -7088,16 +7241,61 @@ COPY_LOG_MAX_RANGE_BLOCKS = 1000  # (v2.33.1, was 2000 -- 2026-12-06 live
                                   # range is persisted in copy.json's
                                   # log_range_blocks -- see
                                   # _copy_log_range_blocks below.
-COPY_LOG_MIN_RANGE_BLOCKS = 100   # (v2.33.1) floor: a chain's adaptive
-                                  # range (see _copy_log_shrink_range)
-                                  # never shrinks below this.
+COPY_LOG_MIN_RANGE_BLOCKS = 100
+# (v2.35.0) Copy hot-path constants. The preflight cache is the
+# item-1/6 fix: a detection preflight is valid only while it is
+# under two seconds old -- a SeaDrop stage can change in that time,
+# and a stale "free" read must never skip a fresh guard.
+COPY_PREFLIGHT_CACHE_MAX_AGE_SECS = 2.0
+# (v2.35.0) OpenSea copy-fallback pagination (item 7): three pages
+# per chain per poll, never more -- the fallback is a safety net,
+# not a harvester.
+COPY_OPENSEA_MAX_PAGES = 3
+# (v2.35.0) Transfer-in verification cap (item 3): at most ten
+# transfer-in mints are verified against the contract per chain
+# per log poll; anything beyond that waits for the next poll.
+COPY_TRANSFERIN_VERIFY_MAX = 10
+# (v2.35.0) How far back a transfer-in verification looks for the
+# mint that produced it (item 3): 500 blocks.
+COPY_MINT_LOOKBACK_BLOCKS = 500
+# (v2.35.0) Batch collapse cap (item 5): an ERC1155 batch of more
+# than ten token ids is still copied as a single job, but the job's
+# qty is capped at ten -- a huge batch must not become a huge tx.
+COPY_BATCH_MAX_QTY = 10
+# (v2.35.0) Trial mint selectors (item 8b). When the default
+# mint(uint256) does not exist on a contract, the copy path tries
+# these in order (preflight only, one wallet, first pass wins) before
+# falling back to the watched tx's calldata. Values are the 4-byte
+# keccak selectors of the signatures shown. mintPublic(uint256) is
+# SeaDrop's public mint; claim/purchase are the two other common
+# free-mint names; mint(address,uint256) is the allowlist-style
+# variant. The default selector is NOT in this list -- it was
+# already tried by the caller.
+COPY_TRIAL_SELECTORS = (
+    ("0xefd0cbf9", "mintPublic(uint256)"),
+    ("0x4e71d92d", "claim()"),
+    ("0x379607f5", "claim(uint256)"),
+    ("0xefef39a1", "purchase(uint256)"),
+    ("0x40c10f19", "mint(address,uint256)"),
+)
+# (v2.35.0) Per-(wallet, chain) OpenSea 429 backoff state (item 7):
+# a 429 for one wallet+chain no longer blocks every other wallet.
+# Entries are {"until": monotonic deadline, "count": int}; entries
+# are pruned lazily when a new 429 lands.
+_COPY_429_STATE = {}
+# (v2.35.0) Per-(chain, contract) asyncio locks (item 4): two
+# watched wallets minting the same drop in one scan must not both
+# arm -- arm_job's duplicate guard runs inside a thread and cannot
+# see a sibling arm in flight.
+_COPY_ARM_LOCKS = {}
+
 
 
 def _copy_default():
     # (v2.33.1) log_range_blocks added alongside log_chains: the
     # per-chain adaptive scan range (see _copy_log_range_blocks).
     return {"watchlist": {}, "copied": [], "skips": [], "log_chains": {},
-            "log_range_blocks": {}}
+            "log_range_blocks": {}, "alerts": [], "log_gaps": {}}
 
 
 def load_copy_stats():
@@ -7110,7 +7308,7 @@ def load_copy_stats():
             with open(COPY_STATS_FILE) as f:
                 loaded = json.load(f)
             for k in ("watchlist", "copied", "skips", "log_chains",
-                      "log_range_blocks"):
+                      "log_range_blocks", "alerts", "log_gaps"):
                 loaded.setdefault(k, _copy_default()[k])
             _copy_stats = loaded
             return
@@ -7122,7 +7320,7 @@ def load_copy_stats():
         _sha, data = remote
         if isinstance(data, dict):
             for k in ("watchlist", "copied", "skips", "log_chains",
-                      "log_range_blocks"):
+                      "log_range_blocks", "alerts", "log_gaps"):
                 data.setdefault(k, _copy_default()[k])
             _copy_stats = data
             try:
@@ -7211,12 +7409,22 @@ def _copy_is_bot_wallet(address):
         return False
 
 
-def _copy_add_wallet(address, mode="free", max_eth=None):
+def _copy_add_wallet(address, mode=None, max_eth=None, selector=None,
+                     chains=None, collections_allow=None,
+                     collections_block=None, max_fee_eth=None,
+                     max_total_eth=None, alert_only=None):
     """/copy's core logic: validate, loop-check, cap-check, then add
     or update the watchlist entry. Returns (ok, message). Shared by
     cmd_copy (typed) and nothing else needing a second implementation
     -- the button Add-wallet flow also calls cmd_copy itself (see
-    _awaiting_text_router), not a copy of this."""
+    _awaiting_text_router), not a copy of this.
+
+    (v2.35.0) Every per-wallet setting is optional and PRESERVED on
+    re-add when not specified: re-adding a wallet with plain
+    /copy <addr> keeps its selector, filters, caps and alert-only
+    flag, so a settings change never needs the whole line retyped
+    and a plain re-add never silently resets anything. mode=None
+    means the same (keep the old mode, default "free")."""
     try:
         addr_cs = Web3.to_checksum_address(address)
     except Exception:
@@ -7232,24 +7440,65 @@ def _copy_add_wallet(address, mode="free", max_eth=None):
         if is_new and len(wl) >= COPY_WATCHLIST_MAX:
             return False, (f"Watchlist is full ({COPY_WATCHLIST_MAX} wallets max "
                            f"in v1). /uncopy one first.")
+        old = wl.get(low, {})
+        if mode is None:
+            mode = old.get("mode", "free")
         entry = {
             "address": addr_cs,
             "mode": mode,
             "max_price_wei": None,
-            "added": wl.get(low, {}).get("added") or datetime.now(timezone.utc).isoformat(),
-            "last_polled_after": wl.get(low, {}).get("last_polled_after")
+            "added": old.get("added") or datetime.now(timezone.utc).isoformat(),
+            "last_polled_after": old.get("last_polled_after")
                                  or int(time.time()),
+            # (v2.35.0) Per-wallet copy settings. selector: a
+            # 0x-prefixed 4-byte selector used instead of the
+            # default mint(uint256) for this wallet's copies.
+            # chains: chain keys this wallet is copied on (None =
+            # every chain). collections_allow / collections_block:
+            # contract addresses, allowlist wins when both are set.
+            # max_fee_wei / max_total_wei: per-copy gas and
+            # total-cost caps, wired into arm_job's existing
+            # fields. alert_only: discover, don't fire.
+            "selector": selector if selector is not None else old.get("selector"),
+            "chains": [str(c).lower() for c in chains] if chains is not None else old.get("chains"),
+            "collections_allow": [str(c).lower() for c in collections_allow] if collections_allow is not None else old.get("collections_allow"),
+            "collections_block": [str(c).lower() for c in collections_block] if collections_block is not None else old.get("collections_block"),
+            "max_fee_wei": (str(int(Web3.to_wei(max_fee_eth, "ether"))) if max_fee_eth is not None else old.get("max_fee_wei")),
+            "max_total_wei": (str(int(Web3.to_wei(max_total_eth, "ether"))) if max_total_eth is not None else old.get("max_total_wei")),
+            "alert_only": bool(alert_only) if alert_only is not None else bool(old.get("alert_only")),
+            "last_mint_seen": old.get("last_mint_seen"),
+            "last_copy_at": old.get("last_copy_at"),
         }
         if mode == "paid":
-            entry["max_price_wei"] = str(int(Web3.to_wei(max_eth, "ether")))
+            if max_eth is not None:
+                entry["max_price_wei"] = str(int(Web3.to_wei(max_eth, "ether")))
+            elif old.get("max_price_wei"):
+                entry["max_price_wei"] = old.get("max_price_wei")
         wl[low] = entry
         save_copy_stats_local()
     _sync_copy_durable_background()
+    extra = []
+    if entry.get("alert_only"):
+        extra.append("alert-only (no auto-fire, messages only)")
+    if entry.get("selector"):
+        extra.append(f"selector {entry['selector']}")
+    if entry.get("chains"):
+        extra.append("chains: " + ", ".join(entry["chains"]))
+    if entry.get("collections_allow"):
+        extra.append(f"allowlist: {len(entry['collections_allow'])} collection(s)")
+    if entry.get("collections_block"):
+        extra.append(f"blocklist: {len(entry['collections_block'])} collection(s)")
+    if entry.get("max_fee_wei"):
+        extra.append(f"max gas {Web3.from_wei(int(entry['max_fee_wei']), 'ether')} ETH")
+    if entry.get("max_total_wei"):
+        extra.append(f"max total {Web3.from_wei(int(entry['max_total_wei']), 'ether')} ETH")
+    suffix = (" (" + "; ".join(extra) + ")") if extra else ""
     if mode == "paid":
+        cap = max_eth if max_eth is not None else Web3.from_wei(int(entry.get("max_price_wei") or 0), "ether")
         return True, (f"Watching {_short_addr(addr_cs)}: paid mode, up to "
-                      f"{max_eth} ETH per mint. Paid copies always park for "
-                      f"/confirm -- they never auto-fire.")
-    return True, f"Watching {_short_addr(addr_cs)}: free mints only."
+                      f"{cap} ETH per mint. Paid copies always park for "
+                      f"/confirm -- they never auto-fire.{suffix}")
+    return True, f"Watching {_short_addr(addr_cs)}: free mints only.{suffix}"
 
 
 def _copy_remove_wallet(address):
@@ -7268,6 +7517,21 @@ def _copy_remove_wallet(address):
     _COPY_FAIL_STATE.pop(low, None)
     _sync_copy_durable_background()
     return True, f"Stopped watching {_short_addr(removed.get('address') or address)}."
+
+
+def _copy_arm_lock(chain, contract):
+    """(v2.35.0) One asyncio lock per (chain, contract) so two
+    watched wallets minting the same drop in one scan serialize
+    around arm+record instead of both arming. Locks are never
+    removed: the set of (chain, contract) pairs is bounded by the
+    watched wallets' activity, and a removed lock could let a
+    racing candidate slip through."""
+    key = (chain, (contract or "").lower())
+    lock = _COPY_ARM_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _COPY_ARM_LOCKS[key] = lock
+    return lock
 
 
 def _copy_already_copied(chain, contract, token_id):
@@ -7338,9 +7602,187 @@ def _copy_record_skip(chain, contract, wallet, reason):
     _sync_copy_durable_background()
 
 
+def _copy_entry_allows(entry, chain, contract):
+    """(v2.35.0) Per-wallet chain filter + collection allow/block
+    list, checked BEFORE any RPC so a filtered-out candidate costs
+    nothing. chains=None means every chain. An allowlist, when set,
+    wins over a blocklist: a contract must be on it. A blocklist,
+    when set, excludes its contracts. All comparisons lowercase."""
+    try:
+        chains = entry.get("chains")
+        if chains and chain not in [str(c).lower() for c in chains]:
+            return False
+        c = (contract or "").lower()
+        allow = entry.get("collections_allow")
+        if allow:
+            # An allowlist, when set, wins over a blocklist: a
+            # contract on it is allowed even if it is also blocked.
+            return c in [str(a).lower() for a in allow]
+        block = entry.get("collections_block")
+        if block and c in [str(b).lower() for b in block]:
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def _copy_note_mint_seen(entry, chain, contract):
+    """(v2.35.0) Stamp the watchlist entry with the last mint the
+    pollers actually SAW from this wallet (chain + contract + time)
+    so /copylist can show when a wallet last did anything -- a
+    wallet that stopped minting months ago looks dead instead of
+    looking merely quiet. Called even when the candidate is skipped
+    below: the sighting is real whether or not the copy fires.
+    Never raises."""
+    try:
+        with _COPY_LOCK:
+            entry["last_mint_seen"] = {
+                "at": datetime.now(timezone.utc).isoformat(),
+                "chain": chain, "contract": contract}
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not note mint seen: {e}", flush=True)
+
+
+def _copy_note_copy_fired(entry):
+    """(v2.35.0) Stamp the watchlist entry with the last time a
+    copy actually fired for it. Never raises."""
+    try:
+        with _COPY_LOCK:
+            entry["last_copy_at"] = datetime.now(timezone.utc).isoformat()
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not note copy fired: {e}", flush=True)
+
+
+def _copy_already_alerted(chain, contract, token_id):
+    """(v2.35.0) Dedup for alert-only mode: one alert per watched
+    mint, even if both detectors see it."""
+    try:
+        want = (chain, (contract or "").lower(), str(token_id))
+        for a in _copy_stats.get("alerts") or []:
+            if (a.get("chain"), (a.get("contract") or "").lower(),
+                    str(a.get("token_id"))) == want:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _copy_record_alert(chain, contract, token_id, watched_wallet):
+    """(v2.35.0) Record an alert-only sighting. Capped at the last
+    COPY_SKIPS_MAX, oldest dropped first, same discipline as skips.
+    Never raises."""
+    try:
+        with _COPY_LOCK:
+            alerts = _copy_stats.setdefault("alerts", [])
+            alerts.append({"at": datetime.now(timezone.utc).isoformat(),
+                           "chain": chain, "contract": contract,
+                           "token_id": str(token_id),
+                           "watched_wallet": watched_wallet})
+            if len(alerts) > COPY_SKIPS_MAX:
+                del alerts[:len(alerts) - COPY_SKIPS_MAX]
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not record alert: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+def _copy_record_outcome(job, status):
+    """(v2.35.0) After a copy job finishes, update its copied
+    record so /copylist tells the truth about it: a done copy is
+    marked done; a FAILED copy's record is REMOVED, so the token
+    can be re-copied if the watched wallet mints it again (a
+    transient RPC failure must not permanently burn the copy).
+    A cancelled copy keeps its record -- the copy was deliberately
+    stopped, and re-copying it would be a surprise. Never raises."""
+    try:
+        if not job.get("copy_source") or not job.get("copy_token_id"):
+            return
+        if status not in ("done", "failed"):
+            return
+        with _COPY_LOCK:
+            recs = _copy_stats.get("copied") or []
+            want = (job.get("chain"), (job.get("contract") or "").lower(),
+                    str(job.get("copy_token_id")))
+            for i, c in enumerate(recs):
+                if (c.get("chain"), (c.get("contract") or "").lower(),
+                        str(c.get("token_id"))) == want:
+                    if status == "done":
+                        c["outcome"] = "done"
+                    else:
+                        del recs[i]
+                    break
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not record copy outcome: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+def _copy_preflight_cache_fresh(cached, job, forced_selector):
+    """(v2.35.0) Is a cached detection preflight still safe to
+    reuse inside arm_job? Only when it is under
+    COPY_PREFLIGHT_CACHE_MAX_AGE_SECS old, for the same contract
+    and qty, and probed with the same selector. A stale or
+    mismatched cache is ignored, never trusted -- arm_job then
+    preflights again, exactly as it did before this release. The
+    equivalence with arm_job's own preflight call holds for copy
+    jobs because the detection probe passes no start_utc (start is
+    now, never in the future) and no user price (price comes from
+    the on-chain read), which is exactly what arm_job would pass
+    for a copy job with start_utc=now and price_eth set from the
+    probe. Never raises."""
+    try:
+        if not isinstance(cached, dict):
+            return False
+        if time.monotonic() - float(cached.get("at") or 0) > COPY_PREFLIGHT_CACHE_MAX_AGE_SECS:
+            return False
+        if str(cached.get("contract") or "").lower() != str(job.get("contract") or "").lower():
+            return False
+        if int(cached.get("qty") or 0) != int(job.get("qty") or 0):
+            return False
+        if (cached.get("selector") or None) != (forced_selector or None):
+            return False
+        return isinstance(cached.get("check"), dict)
+    except Exception:
+        return False
+
+
+async def _copy_preflight_one(w3, wallet_addr, chain, contract, qty, sel):
+    """(v2.35.0) One preflight for one wallet, never raising: a
+    failed preflight returns a check dict with the failure as its
+    problem, so the caller can compare failure reasons across
+    wallets and selectors instead of catching exceptions."""
+    try:
+        check = await asyncio.to_thread(
+            preflight, w3, contract, wallet_addr, qty,
+            mint_selector=sel, chain_name=CHAINS[chain]["name"])
+        if not isinstance(check, dict):
+            raise ValueError("preflight returned a non-dict")
+        return check
+    except Exception as e:
+        return {"ok": False,
+                "problems": [f"preflight failed: {e}"],
+                "onchain_price_wei": 0}
+
+
+def _copy_problems_mean_no_selector(problems):
+    """(v2.35.0) True when a preflight failure is the 'this contract
+    has no <selector> function' shape -- the signal that trial
+    selectors (item 8b) and the calldata fallback (item 8a) are
+    worth trying. Any other failure (sold out, not open, RPC
+    error) means trying other selectors is pointless."""
+    s = " ".join(problems or []).lower()
+    return "has no " in s and "function" in s
+
+
 def _copylist_text():
-    """The /copylist reply: the watchlist, recent copies, recent
-    skips, and the honest speed limit when the watchlist is empty."""
+    """The /copylist reply: the watchlist (per-wallet stats and
+    settings, last mint seen, last copy fired), recent copies,
+    recent skips, restart-gap warnings, and the honest speed limit
+    when the watchlist is empty."""
     wl = _copy_stats.get("watchlist") or {}
     lines = []
     if not wl:
@@ -7349,7 +7791,7 @@ def _copylist_text():
         lines.append("")
         lines.append("Detection is seconds now, not minutes (v2.33.0): every "
                      "chain is polled directly for mint transfers every ~5s, "
-                     "with the OpenSea API poll (~3 min) kept as a fallback. "
+                     "with the OpenSea API poll (~30s) kept as a fallback. "
                      "Honest limit: a copy only finds out AFTER the watched "
                      "wallet minted, so a drop that sells out in seconds can "
                      "still be gone before the copy fires. Copy minting is "
@@ -7357,6 +7799,8 @@ def _copylist_text():
                      "drops, not a speed tool.")
     else:
         lines.append(f"Watching {len(wl)}/{COPY_WATCHLIST_MAX} wallet(s):")
+        copied_all = _copy_stats.get("copied") or []
+        skips_all = _copy_stats.get("skips") or []
         for low, entry in wl.items():
             mode = entry.get("mode", "free")
             added = str(entry.get("added") or "?")[:10]
@@ -7368,32 +7812,74 @@ def _copylist_text():
                 mode_txt = f"paid, up to {cap} ETH"
             else:
                 mode_txt = "free only"
-            lines.append(f"- {_short_addr(entry.get('address') or low)} · "
-                         f"{mode_txt} · added {added}")
+            addr = entry.get("address") or low
+            n_copied = sum(1 for c in copied_all
+                           if (c.get("watched_wallet") or "").lower() == low)
+            n_skipped = sum(1 for s in skips_all
+                            if (s.get("wallet") or "").lower() == low)
+            lines.append(f"- {_short_addr(addr)} · {mode_txt} · added {added}")
+            lines.append(f"  copies: {n_copied} · skips: {n_skipped}")
+            settings = []
+            if entry.get("alert_only"):
+                settings.append("alert-only")
+            if entry.get("selector"):
+                settings.append(f"selector {entry['selector']}")
+            if entry.get("chains"):
+                settings.append("chains: " + ", ".join(entry["chains"]))
+            if entry.get("collections_allow"):
+                settings.append(f"allowlist: {len(entry['collections_allow'])}")
+            if entry.get("collections_block"):
+                settings.append(f"blocklist: {len(entry['collections_block'])}")
+            if entry.get("max_fee_wei"):
+                settings.append(f"max gas {Web3.from_wei(int(entry['max_fee_wei']), 'ether')} ETH")
+            if entry.get("max_total_wei"):
+                settings.append(f"max total {Web3.from_wei(int(entry['max_total_wei']), 'ether')} ETH")
+            if settings:
+                lines.append("  settings: " + "; ".join(settings))
+            seen = entry.get("last_mint_seen") or {}
+            if seen:
+                lines.append(f"  last mint seen: {str(seen.get('at') or '?')[:16]} · "
+                             f"{_chain_name(seen.get('chain'))} {_short_addr(seen.get('contract') or '')}")
+            else:
+                lines.append("  last mint seen: never")
+            last_copy = entry.get("last_copy_at")
+            lines.append(f"  last copy fired: {str(last_copy)[:16] if last_copy else 'never'}")
     copied = list(reversed(_copy_stats.get("copied") or []))[:10]
     if copied:
         lines.append("")
         lines.append("Recent copies:")
         for c in copied:
+            outcome = c.get("outcome")
+            outcome_txt = f" · {outcome}" if outcome else ""
             lines.append(f"- job #{c.get('job_id')} · {_chain_name(c.get('chain'))} · "
                          f"{_short_addr(c.get('contract'))}#{c.get('token_id')} "
-                         f"(from {_short_addr(c.get('watched_wallet'))})")
+                         f"(from {_short_addr(c.get('watched_wallet'))}){outcome_txt}")
     log_fallback_chains = [c for c in CHAINS if _copy_log_fallback_active(c)]
     if log_fallback_chains:
         lines.append("")
         lines.append("Chain log polling degraded, using the fallback:")
         for c in log_fallback_chains:
-            if c in OPENSEA_LISTING_CHAINS:
-                lines.append(f"- {_chain_name(c)}: OpenSea poll (~3 min) only "
+            if c in OPENSEA_API_CHAINS:
+                lines.append(f"- {_chain_name(c)}: OpenSea poll (~30s) only "
                              f"until chain log polling recovers")
             else:
                 lines.append(f"- {_chain_name(c)}: chain log polling degraded, "
                              f"NO OpenSea fallback for this chain -- copies "
                              f"here are paused until it recovers")
+    # (v2.35.0) Restart-gap warning: blocks the log detector never
+    # scanned after a restart, so a mint in there is invisible to
+    # it (the OpenSea fallback is the only net, where it exists).
+    gaps = _copy_stats.get("log_gaps") or {}
+    if gaps:
+        lines.append("")
+        lines.append("⚠️ Restart gaps (blocks the log detector never scanned):")
+        for c, g in gaps.items():
+            lines.append(f"- {_chain_name(c)}: blocks {g.get('from_block')}–{g.get('to_block')} "
+                         f"(since {str(g.get('at') or '?')[:16]})")
     skips = list(reversed(_copy_stats.get("skips") or []))[:10]
     if skips:
         lines.append("")
-        lines.append("Recent skips:")
+        lines.append("Recent skips (see /copyskips for the full list):")
         for s in skips:
             lines.append(f"- {_chain_name(s.get('chain'))} "
                          f"{_short_addr(s.get('contract') or '')} "
@@ -7407,18 +7893,126 @@ def _copylist_text():
     return "\n".join(lines)
 
 
+def _copyskips_text():
+    """(v2.35.0) The skip digest on its own: the last COPY_SKIPS_MAX
+    skips, newest first, one line each. Pure."""
+    skips = list(reversed(_copy_stats.get("skips") or []))
+    if not skips:
+        return "No skips recorded yet -- every candidate so far was copied or never seen."
+    lines = [f"Recent skips ({len(skips)}):"]
+    for s in skips:
+        lines.append(f"- {_chain_name(s.get('chain'))} "
+                     f"{_short_addr(s.get('contract') or '')} "
+                     f"(from {_short_addr(s.get('wallet') or '')}): "
+                     f"{s.get('reason')}")
+    return "\n".join(lines)
+
+
+async def cmd_copyskips(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.35.0) /copyskips -- the skip digest on its own.
+    Owner-only, read-only, like /copylist."""
+    if not await _owner_only(update):
+        return
+    await update.message.reply_text(_copyskips_text())
+
+
+def _parse_copy_flags(args):
+    """(v2.35.0) Parse /copy's trailing arguments (everything after
+    the wallet address). Returns (opts, error): opts is a dict with
+    keys mode ("free"/"paid"), max_eth (Decimal|None), selector
+    (str|None), chains (list|None), collections_allow (list|None),
+    collections_block (list|None), max_fee_eth (Decimal|None),
+    max_total_eth (Decimal|None), alert_only (bool); error is None
+    on success or the exact reply text to send. Pure -- no state,
+    no Telegram. The old positional form keeps working:
+    /copy <addr> [paid [max ETH]], and flags may appear in any
+    order after the address (including before/after the paid pair)."""
+    opts = {"mode": "free", "max_eth": None, "selector": None,
+            "chains": None, "collections_allow": None,
+            "collections_block": None, "max_fee_eth": None,
+            "max_total_eth": None, "alert_only": False}
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        low = a.lower()
+        if low == "paid":
+            opts["mode"] = "paid"
+            if i + 1 < n and not args[i + 1].startswith("--"):
+                try:
+                    v = Decimal(args[i + 1])
+                    if v <= 0:
+                        raise ValueError
+                    opts["max_eth"] = v
+                except Exception:
+                    return None, "Max ETH must be a positive number."
+                i += 2
+                continue
+            i += 1
+            continue
+        if low == "--alert-only":
+            opts["alert_only"] = True
+            i += 1
+            continue
+        if low in ("--selector", "--chains", "--allow", "--block",
+                   "--max-fee", "--max-total"):
+            if i + 1 >= n:
+                return None, f"{a} needs a value."
+            val = args[i + 1]
+            if low == "--selector":
+                if not re.fullmatch(r"0x[a-fA-F0-9]{8}", val):
+                    return None, "Selector must be 0x + 8 hex chars (e.g. 0xa0712d68)."
+                opts["selector"] = val.lower()
+            elif low == "--chains":
+                chains = [c.strip().lower() for c in val.split(",") if c.strip()]
+                bad = [c for c in chains if c not in CHAINS]
+                if not chains or bad:
+                    return None, (f"Unknown chain(s): {', '.join(bad) or val}. "
+                                  f"Chains: {', '.join(sorted(CHAINS))}.")
+                opts["chains"] = chains
+            elif low in ("--allow", "--block"):
+                addrs = [x.strip() for x in val.split(",") if x.strip()]
+                bad = [x for x in addrs if not re.fullmatch(r"0x[a-fA-F0-9]{40}", x)]
+                if not addrs or bad:
+                    return None, (f"Bad collection address(es): {', '.join(bad) or val}. "
+                                  "Use 0x + 40 hex chars, comma-separated.")
+                key = "collections_allow" if low == "--allow" else "collections_block"
+                opts[key] = [x.lower() for x in addrs]
+            else:
+                try:
+                    v = Decimal(val)
+                    if v <= 0:
+                        raise ValueError
+                except Exception:
+                    return None, f"{a} must be a positive number (ETH)."
+                opts["max_fee_eth" if low == "--max-fee" else "max_total_eth"] = v
+            i += 2
+            continue
+        return None, f"Unknown argument: {a}."
+    return opts, None
+
+
 async def cmd_copy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/copy <wallet address> [paid [max ETH]] -- watch a wallet,
-    free-only by default. Paid mode is opt-in per wallet and needs a
-    max price; there is no global/default paid cap. Owner-only."""
+    """/copy <wallet address> [paid [max ETH]] [flags] -- watch a
+    wallet, free-only by default. Paid mode is opt-in per wallet and
+    needs a max price; there is no global/default paid cap. Flags:
+    --selector 0x........, --chains a,b, --allow 0x..,0x.. /
+    --block 0x..,0x.., --max-fee ETH, --max-total ETH, --alert-only.
+    Re-adding a wallet keeps any setting a flag does not change.
+    Owner-only."""
     if not await _owner_only(update):
         return
     args = list(context.args or [])
-    usage = ("Usage: /copy <wallet address> [paid [max ETH]]\n"
+    usage = ("Usage: /copy <wallet address> [paid [max ETH]] [flags]\n"
              "Free mode (default): only free mints from that wallet are copied.\n"
              "Paid mode: /copy <wallet> paid <max ETH> -- also copies paid mints "
              "up to that cap; a paid copy always parks for /confirm, never "
-             "auto-fires.")
+             "auto-fires.\n"
+             "Flags: --selector 0x........ (mint function for this wallet), "
+             "--chains a,b (only copy on these chains), --allow 0x..,0x.. / "
+             "--block 0x..,0x.. (collection allow/blocklist), --max-fee ETH / "
+             "--max-total ETH (per-copy gas/total caps), --alert-only "
+             "(message when the wallet mints, don't copy).")
     if not args:
         await update.message.reply_text(usage)
         return
@@ -7426,26 +8020,28 @@ async def cmd_copy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", addr):
         await update.message.reply_text("Wallet must be a 0x address (40 hex chars).\n\n" + usage)
         return
-    mode = "free"
-    max_eth = None
-    if len(args) > 1:
-        if args[1].lower() != "paid":
-            await update.message.reply_text(usage)
-            return
-        mode = "paid"
-        if len(args) < 3:
+    opts, err = _parse_copy_flags(args[1:])
+    if err is not None:
+        await update.message.reply_text(err + "\n\n" + usage)
+        return
+    if opts["mode"] == "paid" and opts["max_eth"] is None:
+        # A re-add in paid mode without a max keeps the old cap when
+        # there is one; a first-time paid add has no cap to keep, so
+        # it still needs one -- there is no global/default paid cap.
+        old = (_copy_stats.get("watchlist") or {}).get(addr.lower(), {})
+        if not old.get("max_price_wei"):
             await update.message.reply_text(
                 "Paid mode needs a max price: /copy <wallet> paid <max ETH>. "
                 "Max is required -- there is no global/default paid cap.")
             return
-        try:
-            max_eth = Decimal(args[2])
-            if max_eth <= 0:
-                raise ValueError
-        except Exception:
-            await update.message.reply_text("Max ETH must be a positive number.\n\n" + usage)
-            return
-    ok, msg = _copy_add_wallet(addr, mode, max_eth)
+    ok, msg = _copy_add_wallet(addr, opts["mode"], opts["max_eth"],
+                               selector=opts["selector"],
+                               chains=opts["chains"],
+                               collections_allow=opts["collections_allow"],
+                               collections_block=opts["collections_block"],
+                               max_fee_eth=opts["max_fee_eth"],
+                               max_total_eth=opts["max_total_eth"],
+                               alert_only=opts["alert_only"])
     await update.message.reply_text(msg)
 
 
@@ -7487,7 +8083,13 @@ def _parse_mint_transfer_event(ev, watched_address):
         frm = str(ev.get("from_address") or "").lower()
         to = str(ev.get("to_address") or "").lower()
         if etype == "transfer" and frm != ZERO_ADDRESS.lower():
-            return None
+            # (v2.35.0) Some OpenSea event shapes report a mint as
+            # event_type "transfer" with a non-zero from_address
+            # but transfer_type "mint" (a mint-to-contract that was
+            # then transferred on, or a relayed mint) -- trust the
+            # explicit transfer_type over the from-address check.
+            if str(ev.get("transfer_type") or "").lower() != "mint":
+                return None
         if not to or to != (watched_address or "").lower():
             return None
         nft = ev.get("nft") or ev.get("asset") or {}
@@ -7499,65 +8101,335 @@ def _parse_mint_transfer_event(ev, watched_address):
             return None
         ts = ev.get("event_timestamp")
         return {"contract": str(contract), "token_id": str(token_id),
-                "tx": ev.get("transaction"), "event_ts": ts}
+                "tx": ev.get("transaction"), "event_ts": ts,
+                # (v2.35.4) The collection slug, when the event
+                # carries it (same key _parse_global_mint_event
+                # reads): _copy_consider_candidate reuses
+                # _is_lp_position_collection for its tier-1
+                # liquidity-position check, and the slug is what
+                # catches per-pool position collections no contract
+                # list can know. Absent on the chain-log path.
+                "slug": nft.get("collection")}
     except Exception:
         return None
 
 
 def _copy_poll_one_wallet_sync(entry):
     """Sync, meant to run in a thread (asyncio.to_thread): one short
-    poll per watched wallet, across the six supported chains only.
-    Returns (candidates, newest_ts, any_ok, any_429). Never raises."""
+    poll per watched wallet, across the twelve chains in
+    OPENSEA_API_CHAINS. Returns (candidates, newest_ts, any_ok,
+    any_429). Never raises.
+
+    (v2.35.0, item 7) Two changes. The poll paginates up to
+    COPY_OPENSEA_MAX_PAGES pages per chain (the old limit=50 single
+    page silently dropped mints when a wallet had a busy minute).
+    And a 429 is recorded per (wallet, chain) in _COPY_429_STATE, so
+    one rate-limited chain no longer blocks every other wallet -- a
+    chain inside its backoff window is simply skipped this cycle
+    (its candidates wait for the next poll, they are not lost: the
+    `after` cursor does not advance past them)."""
     address = entry.get("address")
     after_ts = entry.get("last_polled_after")
     candidates = []
     newest = after_ts or 0
     any_ok = False
     any_429 = False
-    for chain_key, cfg in OPENSEA_LISTING_CHAINS.items():
+    now_mono = time.monotonic()
+    wallet_low = str(address or "").lower()
+    for chain_key, cfg in OPENSEA_API_CHAINS.items():
         if chain_key not in CHAINS:
             continue
         api_chain = cfg.get("opensea_api_chain")
         if not api_chain:
             continue
-        path = (f"/events/accounts/{address}?event_type=transfer&event_type=mint"
-                f"&chain={api_chain}&limit=50")
-        if after_ts:
-            path += f"&after={int(after_ts)}"
-        try:
-            status, data, _raw = _opensea_request("GET", path, timeout=20)
-        except Exception:
-            status, data = 0, None
-        if status == 429:
-            any_429 = True
+        # Per-(wallet, chain) backoff: skip this chain while its
+        # window is still open.
+        state_key = (wallet_low, chain_key)
+        if now_mono < _COPY_429_STATE.get(state_key, {}).get("until", 0):
             continue
-        if status != 200 or not isinstance(data, dict):
-            continue
-        any_ok = True
-        for ev in data.get("asset_events") or []:
-            parsed = _parse_mint_transfer_event(ev, address)
-            if parsed is None:
-                continue
-            parsed["chain"] = chain_key
-            candidates.append(parsed)
+        cursor = None
+        for _page in range(COPY_OPENSEA_MAX_PAGES):
+            path = (f"/events/accounts/{address}?event_type=transfer&event_type=mint"
+                    f"&chain={api_chain}&limit=50")
+            if after_ts:
+                path += f"&after={int(after_ts)}"
+            if cursor:
+                path += f"&next={quote(str(cursor))}"
             try:
-                newest = max(newest, int(parsed.get("event_ts") or 0))
+                status, data, _raw = _opensea_request("GET", path, timeout=20)
             except Exception:
-                pass
+                status, data = 0, None
+            if status == 429:
+                any_429 = True
+                _COPY_429_STATE[state_key] = {
+                    "until": now_mono + COPY_429_BACKOFF_SECS,
+                    "count": _COPY_429_STATE.get(state_key, {}).get("count", 0) + 1}
+                break
+            if status != 200 or not isinstance(data, dict):
+                break
+            any_ok = True
+            for ev in data.get("asset_events") or []:
+                parsed = _parse_mint_transfer_event(ev, address)
+                if parsed is None:
+                    continue
+                parsed["chain"] = chain_key
+                candidates.append(parsed)
+                try:
+                    newest = max(newest, int(parsed.get("event_ts") or 0))
+                except Exception:
+                    pass
+            cursor = data.get("next")
+            if not cursor:
+                break
     return candidates, newest, any_ok, any_429
 
 
-async def _copy_consider_candidate(app, entry, cand):
-    """Everything that happens between 'OpenSea says this wallet
-    minted something' and 'a job exists, or a reason it does not'.
-    Runs the SAME checks as a normal job (preflight, free-only
-    guard, double-mint guard via arm_job's own hard block,
-    already-held skip, funding check via arm_job) before anything
-    fires, and arms through the exact same arm_job + run_job_guarded
-    path every typed job uses. Never touches the fire path itself."""
+def _copy_opensea_collection_name(chain_key, contract):
+    """Collection name for a copy job's contract, from OpenSea data.
+
+    (v2.35.2) Copy job #6 (Ethereum, 2026-12-09) failed with no
+    identifying info -- the result only said "Copied from
+    0xBa61...4da1", so the owner could not tell which NFT the job
+    was for. The contract is known at detection time, and OpenSea
+    knows its collection name: contract -> slug (the same first
+    step _opensea_collection_fees already uses) -> GET
+    /collections/{slug} -> "name". Returns the name string, or None
+    when OpenSea has no name for the contract (no API chain, a 403,
+    an unknown contract, a timeout). Never raises; the caller falls
+    back to the on-chain name arm_job reads, and the result message
+    falls back further to "Unknown collection" with the contract
+    address -- a name is never invented. Sync: the copy paths call
+    it in a thread, never on the event loop. Short timeouts (5s per
+    call): a slow OpenSea must not stall the arm."""
+    try:
+        cfg = CHAINS.get(chain_key) or {}
+        api_chain = cfg.get("opensea_api_chain")
+        if not api_chain:
+            return None
+        status, data, _raw = _opensea_request(
+            "GET", f"/chain/{api_chain}/contract/{contract}", timeout=5)
+        if status != 200 or not isinstance(data, dict):
+            return None
+        slug = data.get("collection")
+        if not slug:
+            return None
+        status, data, _raw = _opensea_request(
+            "GET", f"/collections/{slug}", timeout=5)
+        if status != 200 or not isinstance(data, dict):
+            return None
+        name = (data.get("name") or "").strip()
+        return name or None
+    except Exception:
+        return None
+
+
+async def _copy_after_arm(app, entry, job, arm_text, chain, contract,
+                          token_ids, watched):
+    """(v2.35.0) Shared post-arm handling for the normal and
+    calldata-fallback copy paths. Records every token id in the
+    batch as copied, stamps the wallet's last-copy time, and deals
+    with a parked (needs-confirm) job. Returns True when the
+    candidate is resolved (armed, parked, or skipped with a reason
+    recorded)."""
+    jid = job.get("id")
+    if jid is None:
+        _copy_record_skip(chain, contract, watched,
+                          _redact_urls_in_text(str(arm_text))[:150])
+        return True
+    for tid in token_ids:
+        _copy_record_copied(chain, contract, tid, jid, watched)
+    _copy_note_copy_fired(entry)
+    if job.get("status") == "needs-confirm":
+        # The candidate-stage price probe can be wrong (allowlist
+        # pricing differs per wallet), so a parked paid copy gets a
+        # second, final check against the price arm_job actually
+        # found. In free mode, or over the paid cap, the parked job
+        # is CANCELLED, not messaged: a free-only watchlist must
+        # never leave a paid job sitting there asking to be
+        # confirmed, and a paid copy over its cap must never be
+        # one tap away from firing.
+        mode = entry.get("mode", "free")
+        final_price = int(job.get("price_wei") or 0)
+        cap_wei = int(entry.get("max_price_wei") or 0)
+        if mode != "paid" or final_price > cap_wei:
+            jobs.pop(jid, None)
+            try:
+                save_jobs()
+            except Exception:
+                pass
+            if mode != "paid":
+                reason = (f"paid mint ({Web3.from_wei(final_price, 'ether')} ETH) "
+                          f"skipped -- this wallet is watched free-only")
+            else:
+                reason = (f"paid mint ({Web3.from_wei(final_price, 'ether')} ETH) "
+                          f"is over the {Web3.from_wei(cap_wei, 'ether')} ETH cap, skipped")
+            _copy_record_skip(chain, contract, watched, reason)
+            return True
+        # No-spam rule (b): one message, the exact price, the
+        # Confirm button -- never auto-fired.
+        try:
+            price_txt = Web3.from_wei(final_price, "ether")
+            # (v2.35.2) Name the NFT and its contract here too, so a
+            # parked copy is identifiable without opening the job.
+            _cname = (job.get("copy_collection_name") or job.get("name")
+                      or "Unknown collection")
+            _caddr = job.get("contract") or contract
+            await app.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(f"👯 Copy from {_short_addr(watched)}: a PAID mint parked as "
+                      f"job #{jid} ({CHAINS[chain]['name']}), {price_txt} ETH. "
+                      f"{_cname} · {_caddr}. "
+                      f"/confirm {jid} to arm it, or /cancel {jid} to drop it."),
+                reply_markup=InlineKeyboardMarkup([[_btn("✅ Confirm", "confirm", jid)]]))
+        except Exception as e:
+            print(f"[copy] parked-copy message not sent: "
+                  f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+    # A free copy (status "scheduled") sends NOTHING here: run_job's
+    # own quiet fire-result message (no-spam rule (a)) is the only
+    # Telegram message for that case, exactly like a typed job --
+    # an extra "armed" notice here would be a second message the
+    # spec's no-spam rule does not allow.
+    return True
+
+
+async def _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
+    """(v2.35.0) Item 8a: copy a custom-function mint by reusing the
+    watched transaction's own input data. Fetches the watched tx
+    via eth_getTransactionByHash, sanitises its calldata per wallet
+    (the watched address, padded to a 32-byte word, is replaced
+    with each bot wallet's address -- the common shape is
+    mint(address, ...) or a per-address allowlist argument), and
+    arms it through _arm_calldata_job, which simulates it per
+    wallet before anything fires. The copy goes through verbatim:
+    same calldata, same value, same qty (1). Returns True when the
+    candidate was handled (armed, parked, or skipped with a reason
+    recorded) and False when it could not even be tried (no tx
+    hash, tx not fetchable) -- the caller then records its original
+    preflight skip."""
     chain = cand["chain"]
     contract = cand["contract"]
     token_id = cand["token_id"]
+    token_ids = cand.get("token_ids") or [token_id]
+    watched = entry.get("address")
+    tx_hash = cand.get("tx")
+    if not tx_hash:
+        return False
+    try:
+        tx = await asyncio.to_thread(w3.eth.get_transaction, tx_hash)
+    except Exception:
+        return False
+    if tx is None:
+        return False
+    try:
+        raw = tx["input"] if "input" in tx else tx.input
+        raw_hex = Web3.to_hex(raw)
+        value = int(tx.get("value") if tx.get("value") is not None else tx.value or 0)
+    except Exception:
+        return False
+    if not raw_hex or raw_hex == "0x":
+        return False
+    # The value IS the price for a calldata copy: the free-only
+    # guard and the paid cap both apply to it before arming.
+    mode = entry.get("mode", "free")
+    if value > 0:
+        if mode != "paid":
+            _copy_record_skip(chain, contract, watched,
+                              f"paid mint ({Web3.from_wei(value, 'ether')} ETH) skipped "
+                              f"-- this wallet is watched free-only")
+            return True
+        cap_wei = int(entry.get("max_price_wei") or 0)
+        if value > cap_wei:
+            _copy_record_skip(chain, contract, watched,
+                              f"paid mint ({Web3.from_wei(value, 'ether')} ETH) is over "
+                              f"the {Web3.from_wei(cap_wei, 'ether')} ETH cap, skipped")
+            return True
+    # Sanitise per wallet: replace every occurrence of the watched
+    # address's padded word with the bot wallet's padded word. The
+    # input hex is lowercased first (calldata hex case is
+    # meaningless), so the replacement cannot miss a mixed-case
+    # word. If the watched address never appears, the same calldata
+    # is correct for every wallet and per_wallet_calldata stays
+    # empty -- _arm_calldata_job then uses job["mint_data"] for all.
+    watched_word = (watched or "").lower().replace("0x", "").rjust(64, "0")
+    body = raw_hex[2:].lower()
+    per_wallet_calldata = {}
+    for w in wallets:
+        word = w["address"].lower().replace("0x", "").rjust(64, "0")
+        per_wallet_calldata[w["address"].lower()] = "0x" + body.replace(watched_word, word)
+    if watched_word not in body:
+        per_wallet_calldata = {}
+    job = {
+        "chain": chain,
+        "contract": Web3.to_checksum_address(contract),
+        "qty": 1,
+        "price_eth": float(Web3.from_wei(value, "ether")) if value else 0.0,
+        "price_wei": str(value),
+        "selector": DEFAULT_MINT_SELECTOR,
+        "mode": "calldata",
+        "mint_data": raw_hex,
+        "per_wallet_calldata": per_wallet_calldata,
+        "start_utc": datetime.now(timezone.utc).isoformat(),
+        "wait_open": False,
+        "wallets": None,
+        "status": "scheduled",
+        "autosend": False,
+        "result": "",
+        "max_fee_wei": entry.get("max_fee_wei"),
+        "max_total_wei": entry.get("max_total_wei"),
+        "tip_wei": None,
+        "sell_target_wei": None,
+        "copy_source": watched,
+        "copy_token_id": token_id,
+        "copy_token_ids": token_ids,
+    }
+    # (v2.35.2) Resolve the collection name from OpenSea now, while
+    # the job is still being built, so every message about it can
+    # name the NFT it copied. Best effort, short timeouts, in a
+    # thread -- a slow or failing OpenSea must never stall the arm.
+    # A miss leaves the key unset; the result message falls back to
+    # the on-chain name arm_job reads, then to "Unknown collection"
+    # with the contract address.
+    try:
+        _cname = await asyncio.to_thread(
+            _copy_opensea_collection_name, chain, contract)
+    except Exception:
+        _cname = None
+    if _cname:
+        job["copy_collection_name"] = _cname
+    lock = _copy_arm_lock(chain, contract)
+    async with lock:
+        if _copy_already_copied(chain, contract, token_id):
+            return True
+        try:
+            text = await arm_job(app, job, OWNER_ID)
+        except Exception as e:
+            _copy_record_skip(chain, contract, watched,
+                              f"calldata arm failed: {_redact_urls_in_text(str(e))[:120]}")
+            return True
+        return await _copy_after_arm(app, entry, job, text, chain,
+                                     contract, token_ids, watched)
+
+
+async def _copy_consider_candidate(app, entry, cand):
+    """Everything that happens between 'a watched wallet minted
+    something' and 'a job exists, or a reason it does not'. Runs
+    the SAME checks as a normal job (preflight, free-only guard,
+    double-mint guard via arm_job's own hard block, already-held
+    skip, funding check via arm_job) before anything fires, and
+    arms through the exact same arm_job + run_job_guarded path
+    every typed job uses. Never touches the fire path itself.
+
+    (v2.35.0) The hot path is now: filters first (no RPC), the
+    preflight loops wallets until one passes and caches the passing
+    check for arm_job (items 1+6), an ERC1155 batch is one job at
+    the batch qty (item 5), and a contract with no default mint()
+    falls through trial selectors and then the watched tx's own
+    calldata (item 8) before it is skipped."""
+    chain = cand["chain"]
+    contract = cand["contract"]
+    token_id = cand["token_id"]
+    token_ids = cand.get("token_ids") or [token_id]
+    qty = min(len(token_ids), COPY_BATCH_MAX_QTY) if len(token_ids) > 1 else 1
     watched = entry.get("address")
 
     if _copy_already_copied(chain, contract, token_id):
@@ -7574,6 +8446,61 @@ async def _copy_consider_candidate(app, entry, cand):
         _copy_record_skip(chain, contract, watched,
                           "this bot's wallets already hold this collection")
         return
+    # Per-wallet filters first: no RPC, no preflight, no cost.
+    if not _copy_entry_allows(entry, chain, contract):
+        _copy_record_skip(chain, contract, watched,
+                          "filtered out by this wallet's settings "
+                          "(chain / collection not allowed)")
+        return
+    # The sighting itself is recorded even when the candidate is
+    # skipped below -- /copylist shows when a wallet last minted.
+    _copy_note_mint_seen(entry, chain, contract)
+    # (v2.35.4) Liquidity-position mints are never copied: a
+    # NonfungiblePositionManager mint() needs the caller to deposit
+    # pool tokens, which a copy wallet never supplies (copy job #30
+    # reverted on-chain for exactly this). This runs BEFORE the
+    # alert branch, the preflight, and any signing -- and because
+    # both detectors funnel through this function, it covers the
+    # chain-log detector and the OpenSea poll alike. The check runs
+    # in a thread (it can make RPC calls); a chain that cannot be
+    # reached fails open to the normal flow, which skips on "chain
+    # unreachable" itself. The skip is recorded with the collection
+    # name and the full contract address, so /copyskips (and
+    # /copylist's recent-skips section) shows it was a deliberate
+    # skip, not a silent drop.
+    try:
+        _lp, _lp_name = await asyncio.to_thread(
+            _copy_lp_position_check_sync, chain, contract, token_id,
+            cand.get("slug"))
+    except Exception:
+        _lp, _lp_name = False, None
+    if _lp:
+        _copy_record_skip(
+            chain, contract, watched,
+            "liquidity position mint"
+            + (f" ({_lp_name})" if _lp_name else "")
+            + f" -- {Web3.to_checksum_address(contract)} -- not a "
+              f"collectible, skipped")
+        print(f"[copy] skip: liquidity position mint {contract} "
+              f"({_lp_name or '?'}) on {chain} -- not copied",
+              flush=True)
+        return
+    # Alert-only: a discovery feed, not a copy. No preflight, no
+    # arm, no job -- one message per watched mint, deduped across
+    # both detectors.
+    if entry.get("alert_only"):
+        if not _copy_already_alerted(chain, contract, token_id):
+            _copy_record_alert(chain, contract, token_id, watched)
+            try:
+                await app.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=(f"👀 {_short_addr(watched)} minted "
+                          f"{CHAINS[chain]['name']} {Web3.to_checksum_address(contract)[:10]}… "
+                          f"token #{token_id} (alert-only, not copied)."))
+            except Exception as e:
+                print(f"[copy] alert message not sent: "
+                      f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+        return
     try:
         w3 = await asyncio.to_thread(get_w3, chain)
     except Exception as e:
@@ -7584,20 +8511,76 @@ async def _copy_consider_candidate(app, entry, cand):
     if not wallets:
         _copy_record_skip(chain, contract, watched, "no mint wallets configured")
         return
-    try:
-        check = await asyncio.to_thread(
-            preflight, w3, contract, wallets[0]["address"], 1,
-            chain_name=CHAINS[chain]["name"])
-    except Exception as e:
-        _copy_record_skip(chain, contract, watched,
-                          f"preflight failed: {_redact_urls_in_text(str(e))[:100]}")
-        return
-    if check["problems"]:
+    forced_selector = entry.get("selector") or None
+    # Preflight loop (items 1+6): the first wallet whose preflight
+    # passes -- not wallet 1 only, as before. The passing check is
+    # cached (with its selector and qty) so arm_job reuses it
+    # instead of preflighting the same contract a second time.
+    passing_addr = None
+    passing_check = None
+    first_problems = None
+    preflight_cache = {}
+    for w in wallets:
+        check = await _copy_preflight_one(w3, w["address"], chain, contract, qty, forced_selector)
+        if not check["problems"]:
+            passing_addr = w["address"]
+            passing_check = check
+            preflight_cache[w["address"].lower()] = {
+                "check": check, "at": time.monotonic(),
+                "contract": contract, "qty": qty,
+                "selector": forced_selector}
+            break
+        if first_problems is None:
+            first_problems = "; ".join(check["problems"])[:150]
+    # Batch qty retry (item 5): if the batch preflight failed only
+    # on a per-wallet limit, one token is still copyable -- retry
+    # the whole probe at qty 1 instead of losing the copy.
+    if passing_addr is None and qty > 1 and first_problems and "per-wallet limit" in first_problems:
+        qty = 1
+        first_problems = None
+        for w in wallets:
+            check = await _copy_preflight_one(w3, w["address"], chain, contract, qty, forced_selector)
+            if not check["problems"]:
+                passing_addr = w["address"]
+                passing_check = check
+                preflight_cache[w["address"].lower()] = {
+                    "check": check, "at": time.monotonic(),
+                    "contract": contract, "qty": qty,
+                    "selector": forced_selector}
+                break
+            if first_problems is None:
+                first_problems = "; ".join(check["problems"])[:150]
+    selector_used = forced_selector or DEFAULT_MINT_SELECTOR
+    if passing_addr is None and _copy_problems_mean_no_selector([first_problems or ""]):
+        # Trial selectors (item 8b): one preflight each, first
+        # wallet only -- the winner's selector is what arm_job
+        # uses, and arm_job sorts out which wallets pass with it.
+        for trial_sel, _trial_sig in COPY_TRIAL_SELECTORS:
+            if forced_selector and trial_sel.lower() == forced_selector.lower():
+                continue
+            check = await _copy_preflight_one(w3, wallets[0]["address"], chain, contract, qty, trial_sel)
+            if not check["problems"]:
+                passing_addr = wallets[0]["address"]
+                passing_check = check
+                selector_used = trial_sel
+                preflight_cache[wallets[0]["address"].lower()] = {
+                    "check": check, "at": time.monotonic(),
+                    "contract": contract, "qty": qty,
+                    "selector": trial_sel}
+                break
+    if passing_addr is None:
+        # Calldata fallback (item 8a): copy the watched tx itself.
+        # It handles its own arm/record/message and returns True
+        # when it took responsibility; False means it could not
+        # even try, and the original preflight skip stands.
+        if _copy_problems_mean_no_selector([first_problems or ""]):
+            if await _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
+                return
         # Covers the unsupported-mint-method case too (no mint()
         # selector and no SeaDrop match): skipped quietly, per spec.
-        _copy_record_skip(chain, contract, watched, "; ".join(check["problems"])[:150])
+        _copy_record_skip(chain, contract, watched, first_problems or "preflight failed for every wallet")
         return
-    price_wei = check["onchain_price_wei"]
+    price_wei = passing_check["onchain_price_wei"]
     mode = entry.get("mode", "free")
     if price_wei > 0:
         if mode != "paid":
@@ -7616,22 +8599,38 @@ async def _copy_consider_candidate(app, entry, cand):
     job = {
         "chain": chain,
         "contract": Web3.to_checksum_address(contract),
-        "qty": 1,
+        "qty": qty,
         "price_eth": float(Web3.from_wei(price_wei, "ether")) if price_wei else 0.0,
         "price_wei": "0",
-        "selector": DEFAULT_MINT_SELECTOR,
+        "selector": selector_used,
         "start_utc": datetime.now(timezone.utc).isoformat(),
         "wait_open": False,
         "wallets": None,
         "status": "scheduled",
         "autosend": False,
         "result": "",
-        "max_fee_wei": None,
-        "max_total_wei": None,
+        "max_fee_wei": entry.get("max_fee_wei"),
+        "max_total_wei": entry.get("max_total_wei"),
         "tip_wei": None,
         "sell_target_wei": None,
         "copy_source": watched,
+        "copy_token_id": token_id,
+        "copy_token_ids": token_ids,
     }
+    # (v2.35.2) Resolve the collection name from OpenSea now, while
+    # the job is still being built, so every message about it can
+    # name the NFT it copied. Best effort, short timeouts, in a
+    # thread -- a slow or failing OpenSea must never stall the arm.
+    # A miss leaves the key unset; the result message falls back to
+    # the on-chain name arm_job reads, then to "Unknown collection"
+    # with the contract address.
+    try:
+        _cname = await asyncio.to_thread(
+            _copy_opensea_collection_name, chain, contract)
+    except Exception:
+        _cname = None
+    if _cname:
+        job["copy_collection_name"] = _cname
     # arm_job is the SAME entry point cmd_mint_oneline uses: its own
     # hard block (find_duplicate_jobs) is this feature's double-mint
     # guard, its own free-only guard parks any paid price, and its
@@ -7640,36 +8639,23 @@ async def _copy_consider_candidate(app, entry, cand):
     # reverting, no funds, or any other preflight problem found a
     # second time inside arm_job's own re-check) -- treated as a
     # quiet skip, never a Telegram message, per the no-spam rule.
-    try:
-        text = await arm_job(app, job, OWNER_ID)
-    except Exception as e:
-        _copy_record_skip(chain, contract, watched,
-                          f"arm failed: {_redact_urls_in_text(str(e))[:120]}")
-        return
-    jid = job.get("id")
-    if jid is None:
-        _copy_record_skip(chain, contract, watched, _redact_urls_in_text(str(text))[:150])
-        return
-    _copy_record_copied(chain, contract, token_id, jid, watched)
-    if job.get("status") == "needs-confirm":
-        # No-spam rule (b): one message, the exact price, the
-        # Confirm button -- never auto-fired.
+    # (v2.35.0) The arm+record step runs under the per-(chain,
+    # contract) lock (item 4): two watched wallets minting the same
+    # drop in one scan must not both arm. The passing detection
+    # preflight rides along in preflight_cache so arm_job does not
+    # preflight the same contract a second time (items 1+6).
+    lock = _copy_arm_lock(chain, contract)
+    async with lock:
+        if _copy_already_copied(chain, contract, token_id):
+            return
         try:
-            price_txt = Web3.from_wei(int(job.get("price_wei") or 0), "ether")
-            await app.bot.send_message(
-                chat_id=OWNER_ID,
-                text=(f"👯 Copy from {_short_addr(watched)}: a PAID mint parked as "
-                      f"job #{jid} ({CHAINS[chain]['name']}), {price_txt} ETH. "
-                      f"/confirm {jid} to arm it, or /cancel {jid} to drop it."),
-                reply_markup=InlineKeyboardMarkup([[_btn("✅ Confirm", "confirm", jid)]]))
+            text = await arm_job(app, job, OWNER_ID, preflight_cache=preflight_cache)
         except Exception as e:
-            print(f"[copy] parked-copy message not sent: "
-                  f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
-    # A free copy (status "scheduled") sends NOTHING here: run_job's
-    # own quiet fire-result message (no-spam rule (a)) is the only
-    # Telegram message for that case, exactly like a typed job --
-    # an extra "armed" notice here would be a second message the
-    # spec's no-spam rule does not allow.
+            _copy_record_skip(chain, contract, watched,
+                              f"arm failed: {_redact_urls_in_text(str(e))[:120]}")
+            return
+        await _copy_after_arm(app, entry, job, text, chain, contract,
+                              token_ids, watched)
 
 
 _COPY_FAIL_STATE = {}
@@ -7712,27 +8698,41 @@ async def _copy_poll_one_wallet(app, low, entry):
             except Exception as e:
                 print(f"[copy] break notice not sent: "
                       f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
-    for cand in candidates:
-        try:
-            await _copy_consider_candidate(app, entry, cand)
-        except Exception as e:
-            print(f"[copy] candidate handling failed: "
-                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+    # (v2.35.0, item 4) Candidates run in parallel (semaphore
+    # 3): one slow preflight no longer holds up the rest of the
+    # scan. The per-(chain, contract) arm lock inside
+    # _copy_consider_candidate is what keeps two candidates for the
+    # same drop from double-arming.
+    sem = asyncio.Semaphore(3)
+
+    async def _run(cand):
+        async with sem:
+            try:
+                await _copy_consider_candidate(app, entry, cand)
+            except Exception as e:
+                print(f"[copy] candidate handling failed: "
+                      f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+    await asyncio.gather(*[_run(c) for c in candidates])
     return any_429
 
 
 async def _copy_poll_loop(app):
     """The one lightweight poller task (v2.31.0): polls only while
     the watchlist is non-empty, staggers wallets within each cycle
-    so they are not all hit at once, backs off on a 429 instead of
-    retrying tight, and takes no lock the fire path needs -- it only
-    ever reaches the fire path through arm_job/run_job_guarded, the
-    same door every typed job uses. Short polls only, off the event
-    loop for the actual HTTP work (asyncio.to_thread), so it never
-    slows a mint down or chats during a firing window: a candidate
-    can only ever send ONE of the three allowed messages, from
-    inside _copy_consider_candidate / _copy_poll_one_wallet, never
-    from here."""
+    so they are not all hit at once, and takes no lock the fire path
+    needs -- it only ever reaches the fire path through
+    arm_job/run_job_guarded, the same door every typed job uses.
+    (v2.35.0, item 7) A 429 no longer sleeps this loop for 120s:
+    the backoff lives per (wallet, chain) inside
+    _copy_poll_one_wallet_sync, so one rate-limited chain skips
+    itself while the loop keeps its normal cadence for every other
+    wallet and chain. Short polls only, off the event loop for the
+    actual HTTP work (asyncio.to_thread), so it never slows a mint
+    down or chats during a firing window: a candidate can only ever
+    send ONE of the three allowed messages, from inside
+    _copy_consider_candidate / _copy_poll_one_wallet, never from
+    here."""
     while True:
         try:
             with _COPY_LOCK:
@@ -7740,27 +8740,20 @@ async def _copy_poll_loop(app):
             if not wallets:
                 await asyncio.sleep(COPY_POLL_INTERVAL_SECS)
                 continue
-            backed_off = False
             for low, entry in wallets:
                 with _COPY_LOCK:
                     if low not in _copy_stats["watchlist"]:
                         continue
                 try:
-                    got_429 = await _copy_poll_one_wallet(app, low, entry)
+                    await _copy_poll_one_wallet(app, low, entry)
                 except Exception as e:
                     print(f"[copy] poll failed for "
                           f"{_short_addr(entry.get('address'))}: "
                           f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
-                    got_429 = False
-                if got_429:
-                    backed_off = True
-                    await asyncio.sleep(COPY_429_BACKOFF_SECS)
-                else:
-                    await asyncio.sleep(COPY_POLL_STAGGER_SECS)
-            if not backed_off:
-                remaining = COPY_POLL_INTERVAL_SECS - COPY_POLL_STAGGER_SECS * len(wallets)
-                if remaining > 0:
-                    await asyncio.sleep(remaining)
+                await asyncio.sleep(COPY_POLL_STAGGER_SECS)
+            remaining = COPY_POLL_INTERVAL_SECS - COPY_POLL_STAGGER_SECS * len(wallets)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -7771,7 +8764,7 @@ async def _copy_poll_loop(app):
 # ---------------------------------------------------------------- copy minting: chain-log detection (v2.33.0)
 # Primary detector as of this release: poll each chain directly via
 # eth_getLogs for mint Transfers to a watched wallet, instead of
-# relying solely on the ~180s OpenSea poll above (which STAYS,
+# relying solely on the ~30s OpenSea poll above (which STAYS,
 # unchanged, as the fallback -- see _copy_log_fallback_active below
 # and /copylist). Feeds the EXISTING decision tree
 # (_copy_consider_candidate, completely unchanged) the same
@@ -7911,10 +8904,11 @@ def _parse_erc1155_batch_mint_logs(log, watched_lower):
     head/tail layout (offset to ids, offset to values, then each
     array's own length word and elements). An allowlist claim often
     mints several ids in one TransferBatch -- this returns a LIST,
-    one dict per id, since the rest of the pipeline
-    (_copy_consider_candidate) works one token at a time, same as a
-    single ERC721 Transfer or a TransferSingle. Never raises; a
-    parse problem returns []."""
+    one dict per id; _copy_log_poll_chain_once collapses ids from
+    one (contract, tx) back into a single batch candidate before
+    handing it to _copy_consider_candidate, so one batch is one job
+    at the batch qty (v2.35.0, item 5). Never raises; a parse
+    problem returns []."""
     try:
         topics = log.get("topics") or []
         if len(topics) != 4:
@@ -8048,6 +9042,112 @@ def _copy_log_fallback_active(chain_key):
     return bool(st and st.get("fail_count", 0) > 0)
 
 
+def _copy_verify_transfer_ins(w3obj, raw_logs, watched_lower, from_block, to_block):
+    """(v2.35.0) Verify transfer-in logs as mints (item 3): for each
+    Transfer / TransferSingle TO a watched wallet whose `from` is
+    NOT the zero address (zero-from logs are already caught by the
+    mint pass), look for the mint that produced it -- a Transfer
+    from zero to the SENDER (the mint-to-contract step), for the
+    same token, within COPY_MINT_LOOKBACK_BLOCKS before this log's
+    block. A transfer whose producing mint is found becomes a
+    candidate {contract, token_id, to, tx}; anything else is an
+    ordinary transfer and is dropped. Capped at
+    COPY_TRANSFERIN_VERIFY_MAX verifications per scan -- the rest
+    wait for the next poll. ERC721 (Transfer) and ERC1155-single
+    (TransferSingle) transfer-ins are both covered; a TransferBatch
+    transfer-in is not (its ids live in data, so one verification
+    cannot prove which id was minted to the sender). Never raises."""
+    out = []
+    checked = 0
+    for log in raw_logs:
+        if checked >= COPY_TRANSFERIN_VERIFY_MAX:
+            break
+        try:
+            norm = _normalize_log(log)
+            topics = norm.get("topics") or []
+            if len(topics) != 4:
+                continue
+            sig = str(topics[0]).lower()
+            if sig == TRANSFER_TOPIC0:
+                if str(topics[1]).lower() == ZERO_ADDRESS_TOPIC:
+                    continue  # already covered by the mint pass
+                to_addr = "0x" + str(topics[2]).lower()[-40:]
+                if to_addr not in watched_lower:
+                    continue
+                from_addr = "0x" + str(topics[1]).lower()[-40:]
+                token_id = int(str(topics[3]), 16)
+                proof_topics = [TRANSFER_TOPIC0, ZERO_ADDRESS_TOPIC,
+                                _addr_to_topic(from_addr),
+                                "0x" + format(token_id, "064x")]
+            elif sig == TRANSFER_SINGLE_TOPIC0:
+                if str(topics[2]).lower() == ZERO_ADDRESS_TOPIC:
+                    continue  # already covered by the mint pass
+                to_addr = "0x" + str(topics[3]).lower()[-40:]
+                if to_addr not in watched_lower:
+                    continue
+                from_addr = "0x" + str(topics[2]).lower()[-40:]
+                hexdata = (norm.get("data") or "0x")[2:]
+                if len(hexdata) < 64:
+                    continue
+                token_id = int(hexdata[0:64], 16)
+                proof_topics = [TRANSFER_SINGLE_TOPIC0, None,
+                                ZERO_ADDRESS_TOPIC, _addr_to_topic(from_addr)]
+            else:
+                continue
+            contract = Web3.to_checksum_address(norm.get("address"))
+            try:
+                block = int(log.get("blockNumber") or to_block)
+            except Exception:
+                block = to_block
+            look_from = max(from_block, block - COPY_MINT_LOOKBACK_BLOCKS)
+            checked += 1
+            proof = w3obj.eth.get_logs({
+                "address": contract,
+                "fromBlock": look_from, "toBlock": block,
+                "topics": proof_topics})
+            if sig == TRANSFER_SINGLE_TOPIC0:
+                # The proof log's data id must match: a TransferSingle
+                # mint to the sender for a DIFFERENT id proves nothing.
+                matched = False
+                for p in proof or []:
+                    try:
+                        pd = Web3.to_hex(p.get("data") or b"0x")[2:]
+                        if len(pd) >= 64 and int(pd[0:64], 16) == token_id:
+                            matched = True
+                            break
+                    except Exception:
+                        continue
+                if not matched:
+                    continue
+            elif not proof:
+                continue
+            out.append({"contract": contract, "token_id": str(token_id),
+                        "to": to_addr, "tx": norm.get("transactionHash")})
+        except Exception:
+            continue
+    return out
+
+
+def _copy_record_log_gap(chain_key, first_block, last_block):
+    """(v2.35.0) Record a restart gap: the log poller was away
+    longer than one scan range, so blocks [first_block, last_block]
+    are never scanned -- mints in there are invisible to the log
+    detector (the OpenSea fallback, where it covers this chain, is
+    the only net for those blocks). Kept as the single latest gap
+    per chain; /copylist shows it as a warning. Never raises."""
+    try:
+        with _COPY_LOCK:
+            gaps = _copy_stats.setdefault("log_gaps", {})
+            gaps[chain_key] = {
+                "from_block": int(first_block), "to_block": int(last_block),
+                "at": datetime.now(timezone.utc).isoformat()}
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copylog] could not record log gap: {e}", flush=True)
+        return
+    _sync_copy_durable_background()
+
+
 def _copy_log_scan_chain_sync(chain_key, watched_lower, from_block, to_block):
     """Sync, meant to run in a thread: one eth_getLogs sweep on one
     chain for ERC721 Transfer and ERC1155 TransferSingle/
@@ -8152,6 +9252,27 @@ def _copy_log_scan_chain_sync(chain_key, watched_lower, from_block, to_block):
         for log in raw_batch:
             found.extend(
                 _parse_erc1155_batch_mint_logs(_normalize_log(log), watched_lower))
+        # (v2.35.0) Fourth and fifth passes -- the mint-to-contract
+        # blind spot (item 3): a contract that mints to ITSELF
+        # (QubitCats: supply minted to the contract, only ~500
+        # reached real wallets directly) never emits a Transfer
+        # FROM the zero address TO the watched wallet, so the three
+        # passes above never see it. What it DOES emit is a Transfer
+        # from the contract (or a distributor) to the watched wallet
+        # -- the token being handed out after the mint. These passes
+        # catch those transfer-INs (from = anything, to = watched)
+        # for ERC721 and ERC1155-single; each one is then verified
+        # against the on-chain mint that produced it, and an
+        # unverified transfer-in is just a transfer, dropped.
+        raw_in721 = w3obj.eth.get_logs({
+            "fromBlock": from_block, "toBlock": to_block,
+            "topics": [TRANSFER_TOPIC0, None, to_topics]})
+        raw_in1155 = w3obj.eth.get_logs({
+            "fromBlock": from_block, "toBlock": to_block,
+            "topics": [TRANSFER_SINGLE_TOPIC0, None, None, to_topics]})
+        found.extend(_copy_verify_transfer_ins(
+            w3obj, list(raw_in721) + list(raw_in1155), watched_lower,
+            from_block, to_block))
         return found
 
     try:
@@ -8245,6 +9366,12 @@ async def _copy_log_poll_chain_once(app, chain_key):
     else:
         from_block = last + 1
         if latest - from_block > range_blocks:
+            # (v2.35.0) Restart gap: the poller was away longer than
+            # one scan range, so blocks [last+1, latest-range] are
+            # never scanned. Record it for /copylist's warning; the
+            # OpenSea fallback (where it covers this chain) is the
+            # only net for those blocks.
+            _copy_record_log_gap(chain_key, last + 1, latest - range_blocks)
             from_block = latest - range_blocks
     if from_block > latest:
         return None
@@ -8255,25 +9382,55 @@ async def _copy_log_poll_chain_once(app, chain_key):
     _copy_log_set_last_block(chain_key, latest)
     with _COPY_LOCK:
         wl = dict(_copy_stats["watchlist"])
+    # (v2.35.0) Batch collapse (item 5): one TransferBatch log
+    # parses to one candidate per id; group ids from the same
+    # (contract, tx) back into a single candidate carrying the
+    # whole batch, so _copy_consider_candidate arms ONE job at the
+    # batch qty instead of one job per id. Only grouped when the tx
+    # is known -- two tx-less candidates must never merge.
+    grouped = {}
+    order = []
     for cand in candidates:
-        entry = wl.get((cand.get("to") or "").lower())
-        if entry is None:
-            continue  # the wallet was un-watched between the scan and now
-        cand2 = {"chain": chain_key, "contract": cand["contract"],
-                 "token_id": cand["token_id"]}
-        try:
-            await _copy_consider_candidate(app, entry, cand2)
-        except Exception as e:
-            print(f"[copylog] candidate handling failed: "
-                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+        tx = cand.get("tx")
+        key = (cand["contract"], tx) if tx else None
+        if key is not None and key in grouped:
+            ids = grouped[key].setdefault("token_ids", [grouped[key]["token_id"]])
+            if cand["token_id"] not in ids:
+                ids.append(cand["token_id"])
+        else:
+            grouped[key if key is not None else id(cand)] = dict(cand)
+            order.append(key if key is not None else id(cand))
+    candidates = [grouped[k] for k in order]
+    # (v2.35.0, item 4) Candidates run in parallel (semaphore 3),
+    # same as the OpenSea poller. The per-(chain, contract) arm
+    # lock inside _copy_consider_candidate is what keeps two
+    # candidates for the same drop from double-arming.
+    sem = asyncio.Semaphore(3)
+
+    async def _run(cand):
+        async with sem:
+            entry = wl.get((cand.get("to") or "").lower())
+            if entry is None:
+                return  # the wallet was un-watched between the scan and now
+            cand2 = {"chain": chain_key, "contract": cand["contract"],
+                     "token_id": cand["token_id"],
+                     "token_ids": cand.get("token_ids"),
+                     "tx": cand.get("tx"), "to": cand.get("to")}
+            try:
+                await _copy_consider_candidate(app, entry, cand2)
+            except Exception as e:
+                print(f"[copylog] candidate handling failed: "
+                      f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+    await asyncio.gather(*[_run(c) for c in candidates])
     return None
 
 
 async def _copy_log_poll_chain_loop(app, chain_key, stagger_secs):
-    """One lightweight task per chain (13 total, started in
+    """One lightweight task per chain (14 total, started in
     _rearm): polls _copy_log_poll_chain_once every
     COPY_LOG_POLL_SECS, staggered at startup (stagger_secs) so all
-    13 chains are not hit in the same instant. On an RPC error or a
+    14 chains are not hit in the same instant. On an RPC error or a
     429, backs this chain off exponentially (capped at
     COPY_LOG_BACKOFF_MAX_SECS) instead of retrying tight -- the
     existing OpenSea poller (where OPENSEA_LISTING_CHAINS covers
@@ -8286,7 +9443,10 @@ async def _copy_log_poll_chain_loop(app, chain_key, stagger_secs):
     (asyncio.to_thread inside _copy_log_poll_chain_once /
     _copy_log_scan_chain_sync); takes no fire-path lock, only ever
     reaches the fire path through arm_job, same door every typed
-    job and the OpenSea poller use."""
+    job and the OpenSea poller use. (v2.35.0) Where the log poll is
+    backed off, the OpenSea poller (OPENSEA_API_CHAINS) is this
+    chain's only detector meanwhile; chains with no OpenSea slug
+    (arc, elysium) have no fallback while backed off."""
     await asyncio.sleep(stagger_secs)
     while True:
         try:
@@ -8936,11 +10096,19 @@ async def _arm_opensea_job(app, job, chat_id):
     )
 
 
-async def arm_job(app, job, chat_id):
+async def arm_job(app, job, chat_id, preflight_cache=None):
     """Preflight a new job, then arm it (or park it as needs-confirm).
 
     Returns the reply text to send the user.
-    """
+
+    (v2.35.0) preflight_cache is the copy hot-path's reuse channel:
+    _copy_consider_candidate passes the detection preflight it
+    already ran (addr -> {check, at, contract, qty, selector}) and
+    _arm_job_blocking reuses a check that is still fresh instead of
+    preflighting the same contract a second time. Only the copy
+    path passes it; every typed arm path passes nothing and behaves
+    exactly as before."""
+
     # (v2.19.2) Hard block, the last guard on every arm path: a live
     # job for this contract on this chain means no second job.
     _dups = find_duplicate_jobs(job.get("chain"), job.get("contract"))
@@ -9006,13 +10174,24 @@ async def arm_job(app, job, chat_id):
         drop_start = None
         for wi, w in enumerate(wallets, start=1):
             short = f"{w['address'][:6]}...{w['address'][-4:]}"
-            check = preflight(
-                w3, job["contract"], w["address"], job["qty"],
-                mint_selector=forced_selector,
-                start_utc=datetime.fromisoformat(job["start_utc"]),
-                user_price_wei=w3.to_wei(job["price_eth"], "ether"),
-                chain_name=CHAINS[chain_key]["name"],
-            )
+            # (v2.35.0) Reuse the detection preflight when it is
+            # still fresh (item 1/6): the copy path already
+            # preflighted this contract seconds ago with the same
+            # selector and qty, so a second full preflight here
+            # only costs time on the hot path. A stale or
+            # mismatched cache is ignored and preflighted again.
+            cached = (preflight_cache or {}).get(w["address"].lower())
+            check = None
+            if cached and _copy_preflight_cache_fresh(cached, job, forced_selector):
+                check = cached["check"]
+            if check is None:
+                check = preflight(
+                    w3, job["contract"], w["address"], job["qty"],
+                    mint_selector=forced_selector,
+                    start_utc=datetime.fromisoformat(job["start_utc"]),
+                    user_price_wei=w3.to_wei(job["price_eth"], "ether"),
+                    chain_name=CHAINS[chain_key]["name"],
+                )
             price_wei_w = check["onchain_price_wei"]
             if price_wei_w == 0:
                 price_wei_w = w3.to_wei(job["price_eth"], "ether")
@@ -12815,10 +13994,18 @@ def _tg_chunks(text, limit=TELEGRAM_CHUNK_CHARS):
 
 async def _reply_long(message, text, **kwargs):
     """reply_text in Telegram-sized parts; kwargs (e.g. reply_markup)
-    go on the last part only."""
+    go on the last part only -- except parse_mode, which every part
+    needs (a part sent without it would show raw <code> tags).
+    (v2.34.6) /leaders sends parse_mode="HTML" so its wallet
+    addresses render as one-tap-copy code spans; no other caller
+    passes parse_mode, so their behaviour is unchanged."""
+    parse_mode = kwargs.pop("parse_mode", None)
     parts = _tg_chunks(text)
     for i, part in enumerate(parts):
-        await message.reply_text(part, **(kwargs if i == len(parts) - 1 else {}))
+        kw = dict(kwargs) if i == len(parts) - 1 else {}
+        if parse_mode is not None:
+            kw["parse_mode"] = parse_mode
+        await message.reply_text(part, **kw)
 
 
 async def _send_owner_text(app, chat_id, text, markup=None):
@@ -13064,7 +14251,11 @@ async def run_job(app, jid):
     job = jobs[jid]
     cfg = CHAINS[job["chain"]]
     chat_id = job["chat_id"]
-    name_txt = f" ({job['name']})" if job.get("name") else ""
+    # (v2.35.2) A copy job's plain title prefers the OpenSea-resolved
+    # name too, same as the formatted result's title.
+    _rname = ((job.get("copy_collection_name") or job.get("name"))
+              if job.get("copy_source") else job.get("name"))
+    name_txt = f" ({_rname})" if _rname else ""
 
     async def say(text, markup=None):
         # (v2.17.3) Redact before sending: job results can carry a
@@ -13104,15 +14295,28 @@ async def run_job(app, jid):
     # block, and sleep to the open in chain time, not host time.
     # A failed read means offset 0 (host clock, as before); the
     # later get_w3 still raises properly if the RPC is really down.
+    # (v2.35.0) Fast-fire: when the start is already more than 2s
+    # past and this is not a wait-open job, skip the measurement
+    # entirely -- it costs three block reads before the job can even
+    # begin, and the offset only matters for sleeping TO a future
+    # open. A copy job fires the moment it is armed, so its start
+    # is always past; a future start still measures exactly as
+    # before. _w3 stays None on the skipped path, and every later
+    # step already handles a None _w3 (each fetches its own
+    # connection when it needs one).
     clock_offset = 0.0
     _w3 = None
-    try:
-        _w3 = await asyncio.to_thread(get_w3, job["chain"])
-        clock_offset = await asyncio.to_thread(
-            _chain_clock_offset, _w3, job["chain"], CLOCK_SAMPLES,
-            f"job #{jid} arm")
-    except Exception:
-        clock_offset = 0.0
+    _start_already_past = (
+        not job.get("wait_open")
+        and (datetime.now(timezone.utc) - start_utc).total_seconds() > 2)
+    if not _start_already_past:
+        try:
+            _w3 = await asyncio.to_thread(get_w3, job["chain"])
+            clock_offset = await asyncio.to_thread(
+                _chain_clock_offset, _w3, job["chain"], CLOCK_SAMPLES,
+                f"job #{jid} arm")
+        except Exception:
+            clock_offset = 0.0
     wait = (start_utc + timedelta(seconds=clock_offset)
             - datetime.now(timezone.utc)).total_seconds()
 
@@ -14255,8 +15459,19 @@ async def run_job(app, jid):
         if job.get("fired_early_secs"):
             _early_line = (f"\nFired {int(job['fired_early_secs'])}s early "
                            f"— stage opened early")
+        # (v2.35.2) The plain fallback carries the same copy line as
+        # the formatted result, so a copy job is identifiable even
+        # when the HTML send fails: name (or "Unknown collection")
+        # plus the full contract address.
+        _copy_line = ""
+        if job.get("copy_source"):
+            _cname = (job.get("copy_collection_name") or job.get("name")
+                      or "Unknown collection")
+            _caddr = job.get("contract") or ""
+            _copy_line = (f"\nCopied from {_short_addr(job['copy_source'])} — "
+                          f"{_cname} · {_caddr}")
         _msg = (f"Job #{jid}{name_txt} {headline}:\n\n"
-                + "\n".join(_quiet_lines) + _early_line)
+                + "\n".join(_quiet_lines) + _copy_line + _early_line)
         # (v2.19.0) Formatted result (still a NEW message, so the
         # phone buzzes). Any HTML problem falls back to the plain
         # message above, so a result can never be lost.
@@ -14764,14 +15979,22 @@ async def _arm_calldata_job(app, job, chat_id):
         wait_open = bool(job.get("wait_open"))
         for w in wallets:
             short = f"{w['address'][:6]}...{w['address'][-4:]}"
-            sim = _simulate(w3, w["address"], contract, calldata, value_wei)
+            # (v2.35.0) Per-wallet calldata (copy item 8a): the
+            # copy path sanitises the watched tx's input per wallet
+            # (watched address -> bot wallet address) and hands it
+            # over in job["per_wallet_calldata"]; a typed calldata
+            # job has no such map and every wallet simulates the
+            # same job["mint_data"] as before.
+            cd = ((job.get("per_wallet_calldata") or {}).get(w["address"].lower())
+                  or calldata)
+            sim = _simulate(w3, w["address"], contract, cd, value_wei)
             if sim is False and not wait_open:
                 skipped.append(f"{wallet_label(all_wallets, w)} ({short}): "
                                f"this calldata reverts on-chain right now")
                 continue
             per_wallet[w["address"]] = {
                 "price_wei": str(value_wei), "mode": "calldata",
-                "mint_to": contract, "mint_data": calldata,
+                "mint_to": contract, "mint_data": cd,
             }
         if not per_wallet:
             return ("Every wallet's simulation reverts on this exact calldata "
@@ -15267,11 +16490,14 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/copy <wallet> [paid [max ETH]]  watch a wallet, copy its mints\n"
         "/copylist  the watchlist, recent copies and recent skips\n"
         "/uncopy <wallet>  stop watching a wallet\n"
-        "/leaders [chain]  top 5 free-mint wallets, last 7 days (default ethereum)\n"
+        "/leaders [chain]  top 5 mint wallets by recent activity (default ethereum)\n"
         "/gas  mint wallet balances vs their gas reserve, every chain\n"
         "/watchfloor <contract> <price_eth> [chain]  ping when a floor crosses that price\n"
         "/unwatchfloor <contract> [chain]  stop watching a floor\n"
         "/watchlist  current floor watches and their live floors\n"
+        "/drops [free] [chain]  upcoming & just-opened drops, risk flags\n"
+        "/drops alerts on|off  free-drop alerts (default off); "
+        "/drops window <mins>  alert window (default 15)\n"
         "/menu  button menu (or use the keyboard below)"
     )
 
@@ -15298,6 +16524,15 @@ def _status_text():
                  + (f"{firing} firing, " if firing else "")
                  + f"{statuses.count('done')} done")
     # (v2.16.13) RPC latency, as measured from this host.
+    # (v2.34.7) Probe fresh first: this table is only refreshed
+    # while a job is armed or on /probe, so without a probe here
+    # /status would show the last probe's block, arbitrarily old
+    # (live 2026-12-08: 132,525,204 vs a live tip of ~133,254,793).
+    # _rpc_probe never raises; the try below still guards the render.
+    try:
+        _rpc_probe("robinhood")
+    except Exception:
+        pass
     try:
         health = _rpc_health_lines("robinhood")
         lines.append("RPC latency (host to node):")
@@ -18593,6 +19828,7 @@ def main():
         load_gas_guard_state()
         load_floorwatch_stats()
         load_digest_state()
+        load_discovery_state()
     except Exception as e:
         print(f"[gasguard/floorwatch/digest] startup load failed, "
               f"continuing with empty state: {e}", flush=True)
@@ -18683,8 +19919,13 @@ UI_HANDLE_MAX = 400
 UI_HOLDINGS_SHOWN = 24
 UI_LIST_SHOWN = 10
 UI_SLOW = {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
+           "drops", "dropsfree",
            "replace", "wnew", "wfund",
-           "leaders", "gas", "fwlist"}  # (v2.34.2) new network-bound hub buttons
+           "leaderschain", "gas", "fwlist"}  # (v2.34.2) new network-bound hub
+           # buttons; "leaders" renamed "leaderschain" in v2.34.3 (it is now
+           # the network-bound report step, reached after the new, instant,
+           # no-network chain-picker step "leaderspick" -- deliberately NOT
+           # in this set).
 _UI_HANDLES = {}
 _ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{40}\b")
 
@@ -18811,7 +20052,7 @@ def _scr_home(notice=""):
     rows = [[InlineKeyboardButton("➕ New mint", callback_data="new_mint"), _btn("📋 Jobs", "jobs")],
             [_btn("🕘 History", "hist"), _btn("👛 Wallets", "wallets")],
             [_btn("📊 Status", "status"), _btn("⚙️ Settings", "settings")],
-            [_btn("👯 Copy mint", "copy")]]
+            [_btn("👯 Copy mint", "copy"), _btn("🔭 Drops", "drops")]]
     return "\n".join(lines), rows
 
 
@@ -19419,14 +20660,65 @@ def _hold_send(it):
     return False, f"{label}: send tx did not confirm yet; check the explorer.", url
 
 
-def _scr_status(text, extra_title="", extra=""):
+def _scr_status(text, extra_title="", extra="", extra_html=False):
+    """(v2.34.6) extra_html=True inserts extra raw (already HTML) --
+    only the Leaders report uses it: its wallet addresses are <code>
+    spans, and H()-escaping them would render the tags literally
+    (and tags inside <pre> are not parsed by Telegram anyway). Every
+    other caller keeps the default escaped <pre>."""
     lines = ["<b>📊 Status</b>", f"<pre>{H(text)}</pre>"]
     if extra:
-        lines += [f"<b>{H(extra_title)}</b>", f"<pre>{H(extra)}</pre>"]
+        if extra_html:
+            lines += [f"<b>{H(extra_title)}</b>", extra]
+        else:
+            lines += [f"<b>{H(extra_title)}</b>", f"<pre>{H(extra)}</pre>"]
     return "\n".join(lines), [[_btn("🔄 Refresh", "status")],
                               [_btn("📡 Probe RPCs", "probe"), _btn("⛽ Fee check", "fee")],
-                              [_btn("🏆 Leaders", "leaders"), _btn("🛢️ Gas", "gas")],
+                              [_btn("🏆 Leaders", "leaderspick"), _btn("🛢️ Gas", "gas")],
                               _nav()]
+
+
+def _scr_leaderspick(notice=""):
+    """(v2.34.3) Chain picker for the Leaders hub button. /leaders
+    itself supports /leaders [chain] (default ethereum); the v2.34.2
+    button hard-coded ethereum with no way to pick another chain.
+    This screen is the fix -- a chain-picker step in front of the
+    SAME report call, nothing else.
+
+    Pattern used: the grid-of-_btn-items-plus-_nav picker already
+    used elsewhere IN THE HUB for "pick one of several things"
+    screens -- _scr_wallets' wallet grid and _scr_copy's watched-
+    wallet grid both build a flat list of _btn(...) and lay it out
+    with _grid(...,  per_row=2) before appending _nav(). This screen
+    follows that exact, already-established hub convention.
+
+    It deliberately does NOT reuse _chain_kb() (the guided /mint
+    flow's own chain picker): that function is wired to the
+    ConversationHandler's CHAIN state (returns the flow's CHAIN
+    constant, cancels via "flow:cancel", etc.) and touching anything
+    the guided flow owns is off-limits for this release. A grep of
+    this file's other chain-scoped hub buttons (Probe RPCs, Fee
+    check) found NO existing chain-picker for them either -- both
+    run with a single fixed default ("robinhood") and offer no pick
+    step at all (confirmed by reading _scr_status/_ui_dispatch
+    directly, and recorded as a deliberate v2.34.2 choice in that
+    release's own DELIVERY.md). So the grid-picker pattern above is
+    the real, existing precedent being reused here, not the flow's.
+
+    Only chains /leaders can actually report on (an OpenSea listing
+    mapping exists, OPENSEA_LISTING_CHAINS) are offered, so no tap
+    here can land on cmd_leaders's own "no OpenSea chain mapping"
+    refusal -- the same discipline _leaders_text already applies to
+    a typed /leaders <chain>."""
+    lines = ["<b>🏆 Leaders -- pick a chain</b>",
+             "Top 5 mint wallets by recent activity."]
+    if notice:
+        lines += ["", f"<i>{H(notice)}</i>"]
+    buttons = [_btn(CHAINS[k]["name"], "leaderschain", k)
+               for k in OPENSEA_API_CHAINS if k in CHAINS]
+    rows = _grid(buttons, per_row=2)
+    rows.append(_nav(back=("status",)))
+    return "\n".join(lines), rows
 
 
 def _env_set(name):
@@ -19484,6 +20776,27 @@ def _scr_floorwatch(extra_title="", extra=""):
     return "\n".join(lines), [[_btn("➕ Watch", "fwwatch"), _btn("➖ Unwatch", "fwunwatch")],
                               [_btn("📜 List watches", "fwlist")],
                               _nav(back=("settings",))]
+
+
+def _scr_drops(text, free_only=False):
+    """Drop discovery hub screen (v2.37.0). The body is _drops_text
+    verbatim -- the exact text /drops sends -- so button and command
+    can never drift apart. Buttons: refresh, free-only/all toggle,
+    alert toggle, alert-window cycle. Discovery only informs; no
+    button here arms anything."""
+    with _discovery_lock:
+        alerts_on = bool(_discovery_state.get("alerts_enabled"))
+        window = int(_discovery_state.get("window_mins")
+                     or DISCOVERY_DEFAULT_WINDOW_MINS)
+    lines = ["<b>🔭 Drops</b>", f"<pre>{H(text)}</pre>"]
+    toggle = (_btn("🌐 All drops", "drops") if free_only
+              else _btn("🆓 Free only", "dropsfree"))
+    return "\n".join(lines), [
+        [_btn("🔄 Refresh", "dropsfree" if free_only else "drops"), toggle],
+        [_btn(f"{'🔕 Alerts off' if alerts_on else '🔔 Alerts on'}",
+              "dropalert"),
+         _btn(f"⏰ Window {window}m", "dropwin")],
+        _nav()]
 
 
 def _scr_copy(notice=""):
@@ -19574,22 +20887,26 @@ def _leaders_text(chain_key="ethereum"):
     duplicated logic, no near-copy of /leaders' own code."""
     if chain_key not in CHAINS:
         return f"Unknown chain: {chain_key}."
-    api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+    api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
     if not api_chain:
         return (f"No OpenSea chain mapping for {CHAINS[chain_key]['name']} yet. "
-                f"Supported for /leaders: {', '.join(sorted(OPENSEA_LISTING_CHAINS))}.")
+                f"Supported for /leaders: {', '.join(sorted(OPENSEA_API_CHAINS))}.")
     return _leaders_report_text(chain_key, api_chain)
 
 
 # ---- message plumbing ----------------------------------------------------------
 
-async def _ui_edit(query, text, rows, must=False):
+async def _ui_edit(query, text, rows, must=False, shorten=True):
     """Edit the hub in place. 'not modified' is fine; a rate limit
     drops the edit (the next tap redraws), unless must=True, which
     waits once (max 3s) and retries; a rejected HTML entity falls back
-    to plain text. Returns a status string. Never raises."""
+    to plain text. Returns a status string. Never raises.
+    (v2.34.5) shorten=False keeps full addresses, the same precedent
+    as _ui_send's shorten=False -- only the Leaders report uses it,
+    because its whole point is a copyable full address. Every other
+    caller keeps the default: no full addresses in UI messages."""
     kb = InlineKeyboardMarkup(rows) if rows else None
-    body = _ui_clean(text)
+    body = _ui_clean(text) if shorten else _redact_urls_in_text(text)
     plain = None
     if len(body) > TELEGRAM_CHUNK_CHARS:
         plain = _html_to_plain(body)[:TELEGRAM_CHUNK_CHARS - 2] + "\n…"
@@ -19701,12 +21018,31 @@ async def _hold_send_task(bot, chat_id, it):
     await _ui_send(bot, chat_id, f"<b>{'✅' if ok else '⚠️'} {H(text)}</b>", rows)
 
 
+# (v2.34.3) Diagnostic-only, local-print-only addition to the v2.34.1
+# heartbeat (see DELIVERY.md item 2's investigation writeup): the
+# last ui: callback actually handled, and when, so the NEXT time
+# someone reports a tap that got no reply, the France box console
+# shows what the bot was doing right before and after -- "stuck mid-
+# dispatch on X" looks very different from "idle since Y" when read
+# next to the heartbeat's own pool/lag numbers. Never sent to
+# Telegram, never read back by any command; a plain module-level
+# dict, updated best-effort (a failure to update it must never be
+# the reason a button tap fails).
+_LAST_UI_ACTION = {"action": None, "chat_id": None, "ts": None}
+
+
 async def ui_router(update, context):
     """Every ui: button. Answered first (stops the spinner), owner-
     gated, one tap at a time per chat, slow reads in threads."""
     query = update.callback_query
     parts = (query.data or "").split(":")[1:]
     action = parts[0] if parts else ""
+    try:
+        _LAST_UI_ACTION["action"] = action or None
+        _LAST_UI_ACTION["chat_id"] = update.effective_chat.id if update.effective_chat else None
+        _LAST_UI_ACTION["ts"] = time.time()
+    except Exception:
+        pass
     try:
         await query.answer("Loading…" if action in UI_SLOW else None)
     except Exception:
@@ -19718,6 +21054,16 @@ async def ui_router(update, context):
         cd = {}
     started = cd.get("ui_busy")
     if started and time.monotonic() - started < 30:
+        # (v2.34.3) This tap is being silently dropped -- see
+        # DELIVERY.md item 2. It was already silent-by-design before
+        # this release (never a Telegram message, per this project's
+        # own no-spam rule for backoffs/fallbacks); this adds ONLY a
+        # local print so a drop is now visible on the console instead
+        # of invisible, matching the same diagnostic-only, print-only
+        # spirit as the v2.34.1 heartbeat right above.
+        print(f"[ui] dropped tap: action={action!r}, chat busy for "
+              f"{time.monotonic() - started:.1f}s (still inside its "
+              f"30s window)", flush=True)
         return
     cd["ui_busy"] = time.monotonic()
     try:
@@ -19855,16 +21201,53 @@ async def _ui_dispatch(update, context, query, a, p):
         extra = await asyncio.to_thread(_probe_text if a == "probe" else _fee_text)
         title = "RPC latency (host to node)" if a == "probe" else "Fee check (robinhood)"
         return await _ui_edit(query, *_scr_status(text, title, extra), must=True)
-    if a in ("leaders", "gas"):
+    if a == "gas":
         # (v2.34.2) MintBot v2.34.2 -- buttons for every command that
         # lacks one. Same house pattern as probe/fee just above: call
         # the exact function the slash command itself calls
-        # (_leaders_text -> _leaders_report_text for /leaders,
-        # _gas_guard_report_text for /gas directly), never a copy.
+        # (_gas_guard_report_text directly), never a copy. Unchanged
+        # by v2.34.3 -- split out of the old "leaders"/"gas" tuple
+        # branch only so Leaders could grow its own chain-picker step
+        # below; Gas's own call, title, and output are byte-for-byte
+        # identical to v2.34.2 (see tests/test_v2343.py).
         text = await asyncio.to_thread(_status_text)
-        extra = await asyncio.to_thread(_leaders_text if a == "leaders" else _gas_guard_report_text)
-        title = "Leaders (ethereum, last 7 days)" if a == "leaders" else "Gas (balances vs reserve)"
+        extra = await asyncio.to_thread(_gas_guard_report_text)
+        title = "Gas (balances vs reserve)"
         return await _ui_edit(query, *_scr_status(text, title, extra), must=True)
+    if a == "leaderspick":
+        # (v2.34.3) Leaders chain picker -- see _scr_leaderspick's
+        # own docstring for the UI-pattern reasoning. Pure menu
+        # screen, no report call, no network: not in UI_SLOW.
+        return await _ui_edit(query, *_scr_leaderspick())
+    if a == "leaderschain":
+        # (v2.34.3) The picked chain's Leaders report -- calls the
+        # EXACT SAME function the v2.34.2 button called
+        # (_leaders_text, a thin wrapper that itself calls the exact
+        # function cmd_leaders calls, _leaders_report_text); only the
+        # chain argument is new, resolved from the tapped button's
+        # own callback data instead of always "ethereum". No new
+        # report logic of any kind.
+        chain_key = p[0] if p else "ethereum"
+        text = await asyncio.to_thread(_status_text)
+        extra = await asyncio.to_thread(_leaders_text, chain_key)
+        title = f"Leaders ({_chain_name(chain_key)})"
+        # (v2.34.5) The report's whole point is a copyable FULL
+        # address -- _ui_clean would shorten it (and the /copy hint)
+        # back to 0x1234…abcd, the bug Will reported live on
+        # v2.34.4. So the status part is shortened HERE, and the edit
+        # goes out with shorten=False so the report keeps its full
+        # addresses. Title drops the "last 7 days" claim too: the
+        # scan covers only the most recent minutes (see
+        # _leaders_report_text).
+        # (v2.34.6) The report is HTML now -- wallet addresses are
+        # <code> spans, one-tap copy in Telegram -- so it is inserted
+        # raw via extra_html=True. _scr_status would otherwise
+        # H()-escape the tags into literal text (and tags inside
+        # <pre> are not parsed by Telegram anyway).
+        return await _ui_edit(
+            query, *_scr_status(_shorten_addrs(text), title, extra,
+                                extra_html=True),
+            must=True, shorten=False)
     if a == "settings":
         return await _ui_edit(query, *_scr_settings())
     if a == "stats":
@@ -19939,6 +21322,37 @@ async def _ui_dispatch(update, context, query, a, p):
             f"Send the new nickname for wallet {i} (or send 'clear' to remove it).\n\n"
             f"Send /cancel to back out.",
             [_nav(back=("w", *_wallet_parts(i, w)))])
+    if a in ("drops", "dropsfree"):
+        # (v2.37.0) Drop discovery screen -- same report function
+        # /drops itself renders (_drops_text over the cached fetch),
+        # no duplicated logic. Fetch runs in a thread.
+        rows, note = await asyncio.to_thread(_discovery_rows_cached)
+        text = _drops_text(rows, datetime.now(timezone.utc),
+                           free_only=(a == "dropsfree"), note=note)
+        return await _ui_edit(
+            query, *_scr_drops(text, free_only=(a == "dropsfree")),
+            must=True)
+    if a == "dropalert":
+        with _discovery_lock:
+            now_on = bool(_discovery_state.get("alerts_enabled"))
+        _discovery_set_alerts(enabled=not now_on)
+        if not now_on:
+            t = asyncio.create_task(
+                _discovery_check_once(context.application))
+            _BACKGROUND_TASKS.add(t)
+            t.add_done_callback(_BACKGROUND_TASKS.discard)
+        rows, note = await asyncio.to_thread(_discovery_rows_cached)
+        text = _drops_text(rows, datetime.now(timezone.utc), note=note)
+        return await _ui_edit(query, *_scr_drops(text), must=True)
+    if a == "dropwin":
+        with _discovery_lock:
+            cur = int(_discovery_state.get("window_mins")
+                      or DISCOVERY_DEFAULT_WINDOW_MINS)
+        nxt = {15: 30, 30: 60}.get(cur, 15)
+        _discovery_set_alerts(window_mins=nxt)
+        rows, note = await asyncio.to_thread(_discovery_rows_cached)
+        text = _drops_text(rows, datetime.now(timezone.utc), note=note)
+        return await _ui_edit(query, *_scr_drops(text), must=True)
     if a == "copy":
         return await _ui_edit(query, *_scr_copy())
     if a == "copyadd":
@@ -20112,6 +21526,12 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
     the server log unchanged, and still reachable by tapping Show
     details. Returns (html, rows). Pure over its inputs."""
     name = job.get("name")
+    if job.get("copy_source"):
+        # (v2.35.2) A copy job's result must name the NFT it copied:
+        # the OpenSea-resolved name when detection found one, else
+        # the on-chain name arm_job read. The contract address rides
+        # on the "Copied from" line below either way.
+        name = job.get("copy_collection_name") or name
     head = "✅" if any_minted else "❌"
     title = f"{head} <b>Job #{jid}{(' · ' + H(str(name))) if name else ''} · " \
             f"{'MINTED' if any_minted else 'FAILED'}</b>"
@@ -20123,6 +21543,24 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
     # result message, so the formatted result says it too.
     if job.get("fired_early_secs"):
         lines.append(f"⏰ Fired {int(job['fired_early_secs'])}s early — stage opened early")
+    # (v2.35.0) The "copied" fire message (§4): one short line in
+    # run_job's existing fire-result message, so a fired copy is
+    # visible without a second Telegram message.
+    if job.get("copy_source"):
+        # (v2.35.2) The copy line names the NFT and its contract, so
+        # a copy job is identifiable from the message alone (job #6
+        # showed only "Copied from 0xBa61...4da1"). The name is the
+        # OpenSea-resolved one when detection found it, else the
+        # on-chain name arm_job read; "Unknown collection" when
+        # neither source yielded one -- a name is never invented.
+        # The contract is the full checksummed address from the job
+        # record (users copy-paste it); the watched wallet keeps its
+        # truncated style.
+        _cname = (job.get("copy_collection_name") or job.get("name")
+                  or "Unknown collection")
+        _caddr = job.get("contract") or ""
+        lines.append(f"👯 Copied from {_short_addr(job['copy_source'])} — "
+                     f"{H(str(_cname))} · <code>{H(str(_caddr))}</code>")
     url_btns = []
     for st in states:
         label = H(str(st.get("label") or f"wallet {st.get('wi')}"))
@@ -20314,31 +21752,222 @@ def opensea_collection_floor_price(opensea_api_chain, contract):
         return None, slug
 
 
+# (v2.34.7) USD-pegged stablecoins, by definition: their USD price
+# is their $1 peg, not a market read -- used only when OpenSea's own
+# usd_price for the listing currency is missing from the collection
+# response, so a USDG floor can still be valued instead of ranking
+# as unknown. A depegged stablecoin would read $1 here and be
+# slightly wrong; that is still orders of magnitude closer than the
+# v2.34.6 bug (treating 0.69 USDG as 0.69 ETH, ~$1,000).
+_USD_STABLECOIN_SYMBOLS = frozenset({
+    "USDG", "USDC", "USDT", "DAI", "USDP", "TUSD", "FRAX", "USDD",
+    "GUSD", "BUSD", "USD1",
+})
+
+
+def opensea_collection_floor(opensea_api_chain, contract):
+    """(v2.34.7) Currency-aware floor for one contract's collection.
+    Returns (floor, symbol, usd_value, slug): floor is a Decimal in
+    whole units of `symbol` (NOT wei), usd_value is a Decimal in
+    dollars (or None when no USD price could be read), slug is the
+    collection slug. (None, None, None, slug) when the slug resolved
+    but the floor could not be read; (None, None, None, None) when
+    the contract's collection could not be resolved at all. A
+    collection with no floor yet reads the same as an unreachable
+    one -- the caller must never invent a floor. Never raises.
+
+    Why this exists next to opensea_collection_floor_price: the
+    stats endpoint quotes the floor in the collection's LISTING
+    currency, and that currency is USDG on some Robinhood
+    collections, ETH on others. The old helper converts the raw
+    number to wei as if it were always ETH, so /leaders crowned a
+    wallet on "0.7 ETH" that was really 0.69 USDG (~$0.70), while a
+    40-mint wallet worth ~$2 ranked below it -- verified live
+    2026-12-08. This helper reads the listing currency and its USD
+    price from the collection endpoint (pricing_currencies, the
+    same response _opensea_collection_fees already parses for
+    fees), falling back to the stats response's floor_price_symbol
+    and, for USD-pegged stablecoins, the $1 peg. The floor watcher
+    keeps using opensea_collection_floor_price unchanged -- its
+    targets are set in native units, so its comparison semantics
+    stay exactly as they were."""
+    slug = _opensea_collection_slug_for_contract(opensea_api_chain, contract)
+    if not slug:
+        return None, None, None, None
+    status, data, _raw = _opensea_request("GET", f"/collections/{slug}/stats")
+    if status != 200 or not isinstance(data, dict):
+        return None, None, None, slug
+    try:
+        total = data.get("total") or {}
+        floor_raw = total.get("floor_price")
+        if floor_raw is None:
+            return None, None, None, slug
+        floor = Decimal(str(floor_raw))
+        symbol = total.get("floor_price_symbol")
+        usd_price = None
+        try:
+            _s2, coll, _r2 = _opensea_request("GET", f"/collections/{slug}")
+            if _s2 == 200 and isinstance(coll, dict):
+                listing = ((coll.get("pricing_currencies") or {})
+                           .get("listing_currency") or {})
+                if listing.get("symbol"):
+                    symbol = str(listing["symbol"]).upper()
+                if listing.get("usd_price") is not None:
+                    usd_price = Decimal(str(listing["usd_price"]))
+        except Exception:
+            pass
+        if usd_price is None and symbol and str(symbol).upper() in _USD_STABLECOIN_SYMBOLS:
+            usd_price = Decimal("1")
+        usd_value = (floor * usd_price) if usd_price is not None else None
+        return floor, (str(symbol).upper() if symbol else None), usd_value, slug
+    except Exception:
+        return None, None, None, slug
+
+
 # ---------------------------------------------------------------- /leaders (v2.34.0)
 LEADERS_WINDOW_DAYS = 7     # per spec: look back 7 days
 LEADERS_TOP_N = 5           # per spec: top 5 wallets
 LEADERS_MAX_PAGES = 10      # events-list pagination cap, same discipline
                             # as _opensea_events_for_account's max_pages
+LEADERS_CANDIDATE_N = 10    # (v2.35.0) stage-1 candidates carried into
+                            # the per-wallet history stage
+LEADERS_HISTORY_MAX_PAGES = 3  # (v2.35.0) per-wallet 7d history
+                            # pagination cap, per event type
+LEADERS_HISTORY_WORKERS = 5    # (v2.35.0) ThreadPoolExecutor workers
+                            # for the parallel history fetch
+LEADERS_FILE = os.path.join(_JOBS_DIR, "leaders.json")
+# Deliberately NOT an env-configurable path (same reasoning as
+# GITHUB_PNL_PATH above) -- no new configuration surface.
+GITHUB_LEADERS_PATH = "mintbot_stats/leaders.json"
+_LEADERS_LOCK = threading.Lock()
+_leaders_snapshot = {"generated_at": None, "chain": None, "rows": [],
+                     "repeat_counts": {}}
 
 
+def _leaders_default():
+    return {"generated_at": None, "chain": None, "rows": [],
+            "repeat_counts": {}}
+
+
+def _load_leaders_snapshot():
+    """Local leaders.json, else the durable store's copy, else empty
+    -- same shape as load_pnl_stats / load_copy_stats. Never raises."""
+    global _leaders_snapshot
+    if os.path.exists(LEADERS_FILE):
+        try:
+            with open(LEADERS_FILE) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("rows", [])
+                data.setdefault("repeat_counts", {})
+                _leaders_snapshot = data
+                return
+        except Exception as e:
+            print(f"[leaders] local leaders.json unreadable, trying the "
+                  f"durable store: {e}", flush=True)
+    remote = _github_get_leaders()
+    if remote is not None:
+        _sha, data = remote
+        if isinstance(data, dict):
+            data.setdefault("rows", [])
+            data.setdefault("repeat_counts", {})
+            _leaders_snapshot = data
+            try:
+                _atomic_write_json(LEADERS_FILE, _leaders_snapshot)
+            except Exception:
+                pass
+            return
+    _leaders_snapshot = _leaders_default()
+
+
+def _save_leaders_snapshot_local():
+    """Atomic local write. Never raises on its own."""
+    _atomic_write_json(LEADERS_FILE, _leaders_snapshot)
+
+
+def _github_get_leaders():
+    """(sha, parsed_dict) of the durable leaders file, or None when
+    not configured, unreachable, or the file does not exist yet.
+    Same shape as _github_get_pnl / _github_get_copy. Never raises."""
+    if not _github_configured():
+        return None
+    status, data = _github_api_request(
+        "GET", f"{GITHUB_LEADERS_PATH}?ref={GITHUB_BRANCH}")
+    if status != 200 or not isinstance(data, dict) or "content" not in data:
+        return None
+    try:
+        content = base64.b64decode(data["content"]).decode("utf-8")
+        return data.get("sha"), json.loads(content)
+    except Exception as e:
+        print(f"[leaders] could not decode the durable store's content: "
+              f"{e}", flush=True)
+        return None
+
+
+def _github_put_leaders(snapshot_obj):
+    """Write snapshot_obj to the durable store. Never raises."""
+    if not _github_configured():
+        return False
+    existing = _github_get_leaders()
+    sha = existing[0] if existing else None
+    body = {
+        "message": "mintbot: update leaders snapshot",
+        "content": base64.b64encode(
+            json.dumps(snapshot_obj, indent=2).encode()).decode(),
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    status, _resp = _github_api_request("PUT", GITHUB_LEADERS_PATH, body=body)
+    if status in (200, 201):
+        print("[leaders] synced to the durable store", flush=True)
+        return True
+    print(f"[leaders] durable sync failed (status {status}); the local "
+          f"copy still has the current snapshot and the next /leaders "
+          f"will try again", flush=True)
+    return False
+
+
+def _sync_leaders_durable_background():
+    """Fire-and-forget durable sync, off the event loop. No-op when
+    not configured."""
+    if not _github_configured():
+        return
+    with _LEADERS_LOCK:
+        snapshot = json.loads(json.dumps(_leaders_snapshot))
+    threading.Thread(target=_github_put_leaders, args=(snapshot,),
+                     daemon=True).start()
+                            # the per-wallet history stage
+                            # pagination cap, per event type
+                            # for the parallel history fetch
+# Deliberately NOT an env-configurable path (same reasoning as
+# GITHUB_PNL_PATH above) -- no new configuration surface.
 def _parse_global_mint_event(ev):
     """One OpenSea v2 /events item -> a mint dict ({contract (lower),
     token_id, to (lower, the minter), price_wei, slug, ts}), or None
     when it is not a mint. Same shape and the same defensive
     key-name fallbacks as _parse_sale_event (v2.30.0) and
     _parse_mint_transfer_event (v2.31.0): a dedicated event_type
-    "mint", or a "transfer" whose from_address is the zero address.
-    Never raises -- an unparseable event is just not a match, same
-    as its two siblings above."""
+    "mint", a "transfer" whose transfer_type is "mint", or a
+    "transfer" whose from_address is the zero address. (v2.34.4)
+    The transfer_type rule is the live one: real /events mint items
+    carry event_type "transfer" with transfer_type "mint", and their
+    from_address is the minter (== to_address), never the zero
+    address -- verified live 2026-12-07 against the real feed (see
+    DELIVERY_v2.34.4.md). The zero-address rule stays as a fallback
+    for feeds that do use it. Never raises -- an unparseable event
+    is just not a match, same as its two siblings above."""
     try:
         if not isinstance(ev, dict):
             return None
         etype = ev.get("event_type")
         if etype not in ("mint", "transfer"):
             return None
-        frm = str(ev.get("from_address") or "").lower()
-        if etype == "transfer" and frm != ZERO_ADDRESS.lower():
-            return None
+        if etype == "transfer":
+            frm = str(ev.get("from_address") or "").lower()
+            if (ev.get("transfer_type") != "mint"
+                    and frm != ZERO_ADDRESS.lower()):
+                return None
         to = str(ev.get("to_address") or "").lower()
         if not to:
             return None
@@ -20357,6 +21986,7 @@ def _parse_global_mint_event(ev):
             price_wei = 0
         return {"contract": str(contract).lower(), "token_id": str(token_id),
                 "to": to, "price_wei": price_wei,
+                "symbol": payment.get("symbol"),
                 "slug": nft.get("collection"), "ts": ev.get("event_timestamp")}
     except Exception:
         return None
@@ -20373,15 +22003,28 @@ def _opensea_mint_events_for_chain(opensea_api_chain, after_ts, max_pages=LEADER
     account. /leaders needs every wallet's free mints on one chain,
     not one account's, so this calls the chain-wide feed instead of
     the by-account one -- a different path on the SAME client, never
-    a new one. DISCLOSED ASSUMPTION (see DELIVERY.md): the live
-    response shape for this endpoint's chain filter was not
-    independently re-verified against a real API key during this
-    build (no live calls are made from this sandbox) -- same
-    disclosure discipline as the digest's own drops-list caveat
-    below. Returns (events, error); error is 'rate-limited' on a
-    429, else a plain string on any other non-200, else None. Never
-    raises."""
+    a new one.
+    (v2.34.4) VERIFIED LIVE 2026-12-07 against the real feed, and
+    the v2.34.0 assumption was WRONG in two ways:
+    1. `chain` is NOT a query param of GET /events (the docs list
+       only after/before/event_type/limit/next, and one live page
+       returns six chains mixed) -- so the chain filter is applied
+       HERE, client-side, on each event's "chain" field. The
+       `chain=` query param is still sent (harmless; the server
+       ignores it).
+    2. A mint event's from_address is the minter (== to_address),
+       never the zero address -- see _parse_global_mint_event,
+       which now accepts the API's own transfer_type == "mint"
+       marker instead of demanding a zero from_address.
+    Honest coverage limit (same live probe): the global mint feed
+    runs ~4-5 events/second, so a max_pages scan covers only the
+    most recent ~2 minutes -- NOT a 7-day census, whatever `after`
+    says. The caller reports the scanned count so the report can
+    say exactly what was checked. Returns (events, error,
+    scanned); error is 'rate-limited' on a 429, else a plain
+    string on any other non-200, else None. Never raises."""
     events = []
+    scanned = 0
     cursor = None
     for _ in range(max_pages):
         path = (f"/events?event_type=mint&chain={opensea_api_chain}"
@@ -20390,29 +22033,202 @@ def _opensea_mint_events_for_chain(opensea_api_chain, after_ts, max_pages=LEADER
             path += f"&next={quote(str(cursor))}"
         status, data, _raw = _opensea_request("GET", path, timeout=timeout)
         if status == 429:
-            return events, "rate-limited"
+            return events, "rate-limited", scanned
         if status != 200 or not isinstance(data, dict):
-            return events, f"OpenSea events lookup failed (status {status})"
-        events.extend(data.get("asset_events") or [])
+            return events, f"OpenSea events lookup failed (status {status})", scanned
+        page = data.get("asset_events") or []
+        scanned += len(page)
+        events.extend(ev for ev in page
+                      if isinstance(ev, dict)
+                      and str(ev.get("chain") or "").lower() == opensea_api_chain.lower())
         cursor = data.get("next")
         if not cursor:
             break
-    return events, None
+    return events, None, scanned
+
+
+# (v2.34.5) DeFi liquidity-position NFTs pollute the ranking: their
+# "floor" is a liquidity position's value, not a collectible's price
+# -- the live v2.34.4 report crowned a wallet on a 395 ETH Ramses V3
+# position. Verified live 2026-12-07 against the real feed (see
+# DELIVERY_v2.34.5.md): the mint feed carries Uniswap V3/V4
+# positions, Ramses V3 non-fungible positions, Slipstream V3
+# deposits, and per-pool position collections (Rocket Markets,
+# Aquaspace), all with per-pool numeric slug suffixes.
+_LP_POSITION_SLUG_RE = re.compile(
+    r"v[34][-_]?(non[-_]?fungible[-_]*)?(position|deposit)"
+    r"|non[-_]?fungible[-_]?position"
+    r"|liquidity[-_]?position"
+    r"|position[-_]?manager"
+    r"|positions?[-_]?\d+$",
+    re.IGNORECASE)
+_LP_POSITION_CONTRACTS = frozenset({
+    # Uniswap V3 NonfungiblePositionManager -- the same address on
+    # every chain (verified live: /collections/uniswap-v3-positions).
+    "0xc36442b4a4522e871399cd717abdd847ab11fe88",
+    # Slipstream V3 position manager (verified live:
+    # /collections/slipstream-v3-deposit-28349579, robinhood).
+    "0x4857db576ee0e45f10525ec59527bfd10beec60b",
+    # Ramses V3 Non Fungible Position (verified live:
+    # /collections/ramses-v3-non-fungible-position-721360026,
+    # robinhood).
+    "0x2ebd7b85a4e08d5b508b04ba147976c94afe6590",
+})
+
+
+def _is_lp_position_collection(slug, contract):
+    """True when a collection looks like a DeFi liquidity-position
+    NFT, whose floor is meaningless for a mint leaderboard. Slug
+    patterns first (they cover per-pool collections no contract list
+    can know); the contract list catches slug-less events.
+    Deliberately narrow: "position" on its own is NOT enough --
+    "up-position-nft" is live on Robinhood and stays in the ranking,
+    because nothing about it proves it is a liquidity position.
+    Never raises."""
+    try:
+        s = str(slug or "").lower()
+        if s and _LP_POSITION_SLUG_RE.search(s):
+            return True
+        c = str(contract or "").lower()
+        return bool(c) and c in _LP_POSITION_CONTRACTS
+    except Exception:
+        return False
+
+
+# (v2.35.4) The copy detector's half of the same exclusion. Copy
+# job #30 (HyperEVM, 2026-12-10) fired on an Algebra Positions
+# NFT-V2 mint from a watched wallet and reverted on-chain: that
+# contract is a NonfungiblePositionManager, a DEX liquidity-position
+# receipt, not a collectible -- mint() only succeeds when the caller
+# deposits pool tokens, which a copy wallet never supplies. These
+# position NFTs mint every few seconds on HyperEVM (token #660701+)
+# with a ~$0.06 floor, so copying them is pure waste (and a
+# successful copy would have locked the wallet's tokens in a pool).
+# Leaders already excludes them (see _is_lp_position_collection
+# above); the copy path did not, until now. The full Algebra
+# contract address was never recorded (only the truncated
+# 0x9ea4...a3E2), which is exactly why the check below is heuristic
+# rather than another address in the list.
+#
+# Detection is two-tiered and reuses Leaders' own test first, so
+# the two never drift apart:
+#   tier 1 -- _is_lp_position_collection(slug, contract): the slug
+#     pattern or a known position-manager contract. No RPC at all.
+#   tier 2 -- on-chain probe, for contracts neither tier 1 nor a
+#     slug can name (per-pool collections, new DEX deployments):
+#     the contract's name() must contain "position" AND
+#     positions(token_id) must answer with the 12-word
+#     NonfungiblePositionManager struct (384 bytes). The token id
+#     probed is the one the watched wallet just minted, so on a
+#     real position manager that position exists -- no guessing
+#     about token 0 or 1. A plain ERC721 / SeaDrop mint fails tier
+#     2 on both counts (no "position" in its name, no positions()
+#     function), so it is never skipped by this check.
+# Results are cached per (chain, contract) for one hour: a watched
+# wallet minting position NFTs every few seconds costs one probe,
+# not one per mint.
+_POSITIONS_FN_SELECTOR = "0x99fbab88"  # keccak256("positions(uint256)")[:4]
+_LP_POSITION_CHECK_CACHE = {}
+_LP_POSITION_CHECK_TTL_SECS = 3600
+
+
+def _probe_position_manager(w3, contract, token_id):
+    """eth_call positions(token_id) -> True only when the call
+    succeeds AND returns at least 384 bytes (the 12-word
+    NonfungiblePositionManager struct: nonce, operator, token0,
+    token1, fee, tickLower, tickUpper, liquidity, feeGrowthInside0,
+    feeGrowthInside1, tokensOwed0, tokensOwed1). A contract without
+    that selector reverts (no fallback); a same-named function with
+    a shorter return is not a position manager. Never raises; any
+    failure is False."""
+    try:
+        tid = int(token_id)
+    except (TypeError, ValueError):
+        return False
+    try:
+        data = _POSITIONS_FN_SELECTOR + tid.to_bytes(32, "big").hex()
+        raw = w3.eth.call(
+            {"to": Web3.to_checksum_address(contract), "data": data},
+            "latest")
+        return len(bytes(raw)) >= 384
+    except Exception:
+        return False
+
+
+def _is_lp_position_contract_onchain(w3, contract, token_id):
+    """Tier 2 (sync): (is_lp, name). The contract's name() must
+    contain "position" AND positions(token_id) must answer like a
+    NonfungiblePositionManager. The name read goes through proxies
+    (collection_name delegates name() to the implementation), so
+    proxy position managers are caught too. Never raises; any
+    failure is (False, name-or-None) -- fail open, the normal
+    preflight then decides."""
+    try:
+        name = collection_name(w3, contract)
+    except Exception:
+        name = None
+    try:
+        if not name or "position" not in name.lower():
+            return False, name
+        return _probe_position_manager(w3, contract, token_id), name
+    except Exception:
+        return False, name
+
+
+def _copy_lp_position_check_sync(chain, contract, token_id, slug=None):
+    """(v2.35.4) Sync core of the copy-path LP exclusion, meant to
+    run in a thread: (is_lp, display_name_or_None). Tier 1 first
+    (no RPC); tier 2 probes the chain. A tier-1 hit via slug shows
+    the slug as the display name; a tier-1 hit via the known
+    contract list has no name without an RPC call, so the display
+    is None and the skip reason still carries the full contract
+    address. Never raises; an RPC failure is (False, None)."""
+    try:
+        c_low = (contract or "").lower()
+        key = (str(chain or "").lower(), c_low)
+        cached = _LP_POSITION_CHECK_CACHE.get(key)
+        if cached and time.monotonic() - cached[2] < _LP_POSITION_CHECK_TTL_SECS:
+            return cached[0], cached[1]
+        if _is_lp_position_collection(slug, contract):
+            res = (True, (str(slug) if slug else None))
+            _LP_POSITION_CHECK_CACHE[key] = (res[0], res[1],
+                                             time.monotonic())
+            return res
+        try:
+            w3 = get_w3(chain)
+        except Exception:
+            return False, None
+        is_lp, name = _is_lp_position_contract_onchain(w3, contract,
+                                                       token_id)
+        _LP_POSITION_CHECK_CACHE[key] = (is_lp, name, time.monotonic())
+        return is_lp, name
+    except Exception:
+        return False, None
 
 
 def _leaders_rank_free_mints(events):
-    """Pure: parsed mint events -> {wallet_lower: {"count": n,
-    "colls": {coll_key: {"contract", "slug", "count"}}}}. A PAID
-    mint (price_wei != 0) is never counted toward any wallet's total
-    -- the free-only guard applies to this ranking too, per spec. An
+    """Pure: parsed mint events -> ({wallet_lower: {"count": n,
+    "colls": {coll_key: {"contract", "slug", "count"}}}}, lp_excluded).
+    A PAID mint (price_wei != 0) is never counted toward any wallet's
+    total. (v2.34.5) DeFi LP position NFTs are skipped entirely -- see
+    _is_lp_position_collection -- and counted in lp_excluded so the
+    report can say how many were dropped. Honesty limit, carried from
+    v2.34.4: the guard can only exclude a mint whose price reads
+    non-zero, and transfer events carry no payment field, so a paid
+    mint whose price reads 0 still counts -- the ranking says
+    "mint", never "free mint", for exactly this reason. An
     unparseable event is skipped, never guessed. coll_key is the
     collection slug when known, else the lowercase contract, so two
     mints of the same collection always group together even when one
     event happens to carry no slug."""
     by_wallet = {}
+    lp_excluded = 0
     for ev in events:
         p = _parse_global_mint_event(ev)
         if p is None or p["price_wei"] != 0:
+            continue
+        if _is_lp_position_collection(p["slug"], p["contract"]):
+            lp_excluded += 1
             continue
         w = by_wallet.setdefault(p["to"], {"count": 0, "colls": {}})
         w["count"] += 1
@@ -20420,76 +22236,438 @@ def _leaders_rank_free_mints(events):
         c = w["colls"].setdefault(key, {"contract": p["contract"],
                                         "slug": p["slug"], "count": 0})
         c["count"] += 1
-    return by_wallet
+    return by_wallet, lp_excluded
+
+
+def _usd2(value):
+    """A Decimal dollar amount as 2dp text, e.g. 0.69, 12.00.
+    (v2.34.7) Half-up, not the Decimal default half-even: a wallet
+    worth exactly $1.445 must read $1.45, not $1.44 -- a user
+    comparing the report to a price page expects the usual rounding.
+    Never raises -- falls back to 0.00."""
+    try:
+        return str(Decimal(value).quantize(Decimal("0.01"),
+                                           rounding=ROUND_HALF_UP))
+    except Exception:
+        return "0.00"
+
+
+def _dec_str(value):
+    """A Decimal as plain text, never scientific notation: 0.000035
+    stays 0.000035, not 3.5E-5. (v2.34.7) Never raises."""
+    try:
+        return format(Decimal(value).normalize(), "f")
+    except Exception:
+        return str(value)
+
+
+def _leaders_coll_text(coll):
+    """One collection's floor line for the Leaders report: the
+    wallet's total floor for that collection in its REAL currency,
+    plus its USD value when known. (v2.34.7) The currency is part
+    of the value -- "0.69 USDG" and "0.69 ETH" are not the same
+    thing, and the v2.34.6 report printed the chain's symbol for
+    both. Never raises."""
+    _key, c, total_floor, symbol, total_usd = coll
+    name = H((c.get("slug") or c.get("contract") or "?")[:24])
+    if total_floor is None:
+        return f"{name} (floor n/a)"
+    sym = symbol or "?"
+    amount = _dec_str(total_floor)
+    if total_usd is None:
+        return f"{name} ({amount} {sym}, USD ?)"
+    return f"{name} ({amount} {sym}, ~${_usd2(total_usd)})"
+
+
+_LEADERS_STABLE_DECIMALS = {"USDG": 6, "USDC": 6, "USDT": 6}
+
+
+def _leaders_usd_value(amount_raw, symbol, eth_usd):
+    """(v2.35.0) One raw payment amount -> USD Decimal or None.
+    USD-pegged stablecoins are $1 by definition (6 decimals for
+    USDG/USDC/USDT, 18 for the rest); ETH/WETH use the report's
+    ETH/USD rate (derived from the first ETH floor read). Anything
+    else is unknown, never guessed. Never raises."""
+    try:
+        sym = (symbol or "").upper()
+        if sym in _USD_STABLECOIN_SYMBOLS:
+            decimals = _LEADERS_STABLE_DECIMALS.get(sym, 18)
+            return Decimal(int(amount_raw)) / Decimal(10 ** decimals)
+        if sym in ("ETH", "WETH"):
+            if eth_usd is None:
+                return None
+            return (Decimal(int(amount_raw)) / Decimal(10 ** 18)) * eth_usd
+        return None
+    except Exception:
+        return None
+
+
+def _leaders_median(values):
+    """(v2.35.0) Median of a list of numbers, or None when empty.
+    Pure, never raises."""
+    try:
+        vals = sorted(values)
+        if not vals:
+            return None
+        n = len(vals)
+        if n % 2:
+            return vals[n // 2]
+        return (vals[n // 2 - 1] + vals[n // 2]) / 2
+    except Exception:
+        return None
+
+
+def _leaders_wallet_history(wallet, api_chain, after_ts):
+    """(v2.35.0) One wallet's 7-day mint + sale history on one chain:
+    _opensea_events_for_account twice (event_type mint, event_type
+    sale), each capped at LEADERS_HISTORY_MAX_PAGES pages. Returns
+    (mints, sales, error): mints are parsed free-mint dicts
+    (_parse_global_mint_event, price_wei == 0 only -- a paid mint
+    is not a free-mint flip and never counts here), sales are parsed
+    sale dicts (_parse_sale_event); error is None on success or a
+    short string. Never raises."""
+    mints = []
+    sales = []
+    events, err = _opensea_events_for_account(
+        wallet, api_chain, event_type="mint",
+        max_pages=LEADERS_HISTORY_MAX_PAGES, after_ts=after_ts)
+    if err:
+        return [], [], err
+    for ev in events:
+        p = _parse_global_mint_event(ev)
+        if p is not None and p["price_wei"] == 0:
+            mints.append(p)
+    events, err = _opensea_events_for_account(
+        wallet, api_chain, event_type="sale",
+        max_pages=LEADERS_HISTORY_MAX_PAGES, after_ts=after_ts)
+    if err:
+        return [], [], err
+    for ev in events:
+        p = _parse_sale_event(ev)
+        if p is not None:
+            sales.append(p)
+    return mints, sales, None
+
+
+def _leaders_wallet_metrics(wallet, mints, sales, eth_usd, earliest_by_coll):
+    """(v2.35.0) Pure: one wallet's 7-day history -> the §2.2
+    metrics. mints: parsed free-mint dicts; sales: parsed sale
+    dicts, matched by (contract, token_id) -- a sale whose token
+    was not minted in this window is ignored (its hold time and
+    mint price are unknown, so counting it would invent profit).
+    eth_usd: the report's ETH/USD rate (or None). earliest_by_coll:
+    {contract: earliest first-mint ts across the candidates'
+    histories} for the earliness metric. Returns a dict with:
+    minted, sold, sell_through, realised_usd (Decimal, only the
+    sales that could be valued in USD), unvalued_sales (how many
+    sales could NOT be valued -- the report says so instead of
+    pretending they are $0), avg_profit_usd (realised / minted, or
+    None when nothing was valued), median_hold_hours (or None),
+    earliness_hours (median hours after the collection's earliest
+    seen first mint, or None), holdings {contract: unsold count},
+    top_colls [(contract, count)] by mint count."""
+    by_key = {}
+    for m in mints:
+        by_key[(m["contract"], m["token_id"])] = m
+    realised = Decimal("0")
+    valued_sales = 0
+    unvalued_sales = 0
+    hold_hours = []
+    sold_keys = set()
+    for s in sales:
+        key = (s["contract"], s["token_id"])
+        m = by_key.get(key)
+        if m is None:
+            continue
+        sold_keys.add(key)
+        usd = _leaders_usd_value(s["price_wei"], s.get("symbol"), eth_usd)
+        if usd is not None:
+            realised += usd
+            valued_sales += 1
+        else:
+            unvalued_sales += 1
+        try:
+            sale_ts = datetime.fromisoformat(s["date"]).timestamp()
+            mint_ts = float(m["ts"])
+            if sale_ts and mint_ts:
+                hold_hours.append((sale_ts - mint_ts) / 3600.0)
+        except Exception:
+            pass
+    minted = len(by_key)
+    sold = len(sold_keys)
+    sell_through = (sold / minted) if minted else 0.0
+    avg_profit = (realised / minted) if (minted and valued_sales) else None
+    median_hold = _leaders_median([h for h in hold_hours if h >= 0])
+    early_hours = []
+    for m in mints:
+        first = earliest_by_coll.get(m["contract"])
+        try:
+            if first is not None and m.get("ts") is not None:
+                early_hours.append((float(m["ts"]) - float(first)) / 3600.0)
+        except Exception:
+            pass
+    earliness = _leaders_median(early_hours)
+    holdings = {}
+    coll_counts = {}
+    for (contract, _tid) in by_key:
+        coll_counts[contract] = coll_counts.get(contract, 0) + 1
+        if (contract, _tid) not in sold_keys:
+            holdings[contract] = holdings.get(contract, 0) + 1
+    top_colls = sorted(coll_counts.items(), key=lambda kv: kv[1], reverse=True)
+    return {"addr": wallet, "minted": minted, "sold": sold,
+            "sell_through": sell_through, "realised_usd": realised,
+            "valued_sales": valued_sales, "unvalued_sales": unvalued_sales,
+            "avg_profit_usd": avg_profit, "median_hold_hours": median_hold,
+            "earliness_hours": earliness, "holdings": holdings,
+            "top_colls": top_colls}
 
 
 def _leaders_report_text(chain_key, api_chain):
     """Sync (OpenSea reads) -- /leaders' whole body, run in a thread.
     ONE scan per invocation: no background job, no scheduler, no
-    polling loop, per spec. Never raises; any OpenSea failure
-    (other than a 429, which gets its own message and is never
-    retried tight in the same invocation) degrades to the same "no
-    free mints found" line a genuinely empty window gets, logged
-    once -- never an empty list presented as a real answer, never
-    invented data."""
+    polling loop, per spec. Never raises. (v2.34.4) A failed lookup
+    returns a "lookup failed" message WITH the reason, never the
+    "no free mints found" line -- that line is reserved for a lookup
+    that genuinely succeeded and returned zero matching mints. The
+    report header states exactly how many mint events were scanned,
+    because the page-capped scan covers only the most recent
+    minutes, never a 7-day census (see
+    _opensea_mint_events_for_chain). (v2.34.6) The returned text is
+    HTML for Telegram: wallet addresses are <code> spans (one-tap
+    copy), everything else interpolated is H()-escaped -- both send
+    paths (hub _ui_edit, slash _reply_long) use parse_mode="HTML".
+    (v2.35.0) Two-stage pipeline (RESEARCH.md §2): stage 1 is the
+    same global scan as before, but only to pick the top
+    LEADERS_CANDIDATE_N wallets by mint count; stage 2 fetches each
+    candidate's own 7-day mint + sale history (in parallel) and
+    ranks by REALISED profit -- sales minus mint price, in USD --
+    with sell-through, median hold time, average profit per mint
+    and earliness alongside. The old ranking (total USD floor value
+    of unsold mints) is gone: a floor is not money, and a wallet
+    holding 40 unsold mints had never actually made anything.
+    Unsold mints still appear, honestly labelled as unrealised
+    floor value now. A floor whose USD value could not be read
+    ranks at $0 -- unpriced, not necessarily worthless -- and the
+    report says so. Gas is excluded throughout (a per-tx receipt
+    pass would need a second OpenSea/RPC call per mint), and the
+    report says so."""
     cfg = CHAINS[chain_key]
     after_ts = int((datetime.now(timezone.utc)
                     - timedelta(days=LEADERS_WINDOW_DAYS)).timestamp())
-    events, err = _opensea_mint_events_for_chain(api_chain, after_ts)
+    events, err, scanned = _opensea_mint_events_for_chain(api_chain, after_ts)
     if err == "rate-limited":
         return "OpenSea is rate-limiting, try again in a bit."
     if err:
+        # (v2.34.4) A failed lookup must say so, with the reason --
+        # never the "no free mints found" line, which means "the
+        # lookup worked and the window was empty". The old fall-
+        # through hid every failure behind that line.
         print(f"[leaders] events lookup failed on {chain_key}: {err}", flush=True)
-    by_wallet = _leaders_rank_free_mints(events)
+        return (f"Leaders lookup failed on {H(cfg['name'])}: {H(err)}. "
+                f"Try again in a bit.")
+    by_wallet, lp_excluded = _leaders_rank_free_mints(events)
     if not by_wallet:
-        return f"No free mints found on {cfg['name']} in the last {LEADERS_WINDOW_DAYS} days."
+        # (v2.34.4) Honest empty wording: the scan covers only the
+        # most recent mint events (see _opensea_mint_events_for_chain),
+        # so "in the last 7 days" would overstate what was checked.
+        # (v2.34.5) "mints", not "free mints": the feed cannot prove
+        # a mint was free -- see _leaders_rank_free_mints.
+        return (f"No mints found on {H(cfg['name'])} in the "
+                f"{scanned} most recent mint events scanned.")
+    # Stage 1 -> stage 2 (v2.35.0): the scan is only a candidate
+    # picker now, not the ranking -- the top candidates by mint count
+    # in the scan window go on to the history stage.
+    candidates = sorted(by_wallet.items(), key=lambda kv: kv[1]["count"],
+                        reverse=True)[:LEADERS_CANDIDATE_N]
+    # Stage 2: each candidate's own 7-day mint + sale history, in
+    # parallel. _opensea_request builds a fresh urllib opener per
+    # call, so the threads share no client state.
+    histories = {}
+
+    def _fetch_one(addr):
+        return addr, _leaders_wallet_history(addr, api_chain, after_ts)
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=LEADERS_HISTORY_WORKERS) as pool:
+            for addr, (mints, sales, herr) in pool.map(
+                    _fetch_one, [a for a, _w in candidates]):
+                if herr:
+                    print(f"[leaders] history failed for {addr}: {herr}", flush=True)
+                    continue
+                histories[addr] = (mints, sales)
+    except Exception as e:
+        print(f"[leaders] history fetch failed: {e}", flush=True)
+    if not histories:
+        return (f"Leaders lookup failed on {H(cfg['name'])}: could not "
+                f"read any candidate's history. Try again in a bit.")
+    # Earliness baseline: each collection's earliest first mint
+    # across the candidates' histories -- the closest thing to a
+    # drop start this data can show.
+    earliest_by_coll = {}
+    for _addr, (mints, _sales) in histories.items():
+        for m in mints:
+            try:
+                ts = float(m.get("ts"))
+            except (TypeError, ValueError):
+                continue
+            cur = earliest_by_coll.get(m["contract"])
+            if cur is None or ts < cur:
+                earliest_by_coll[m["contract"]] = ts
+    # ETH/USD rate, from the first ETH floor read: the rate the
+    # realised-profit conversion needs. Bounded to three attempts
+    # across the candidates' most-minted collections.
+    eth_usd = None
+    _rate_attempts = 0
+    for _addr, (mints, _sales) in histories.items():
+        if eth_usd is not None or _rate_attempts >= 3:
+            break
+        coll_counts = {}
+        for m in mints:
+            coll_counts[m["contract"]] = coll_counts.get(m["contract"], 0) + 1
+        for contract, _n in sorted(coll_counts.items(), key=lambda kv: kv[1], reverse=True)[:1]:
+            _rate_attempts += 1
+            try:
+                floor, symbol, usd_value, _slug = opensea_collection_floor(api_chain, contract)
+            except Exception:
+                continue
+            if floor is not None and (symbol or "").upper() in ("ETH", "WETH") and usd_value is not None and floor:
+                try:
+                    eth_usd = usd_value / floor
+                except Exception:
+                    pass
+                break
+    rows = []
+    for addr, (mints, sales) in histories.items():
+        rows.append(_leaders_wallet_metrics(addr, mints, sales, eth_usd, earliest_by_coll))
+    rows.sort(key=lambda r: r["realised_usd"], reverse=True)
+    top = rows[:LEADERS_TOP_N]
+    # Floors now, for the top wallets only: unrealised value of what
+    # they still hold. Bounded: each top wallet's two most-minted
+    # collections.
     floor_cache = {}
-    for w in by_wallet.values():
-        for key, c in w["colls"].items():
-            if key in floor_cache:
+    for r in top:
+        for contract, _n in r["top_colls"][:2]:
+            if contract in floor_cache:
                 continue
             try:
-                floor_wei, _slug = opensea_collection_floor_price(api_chain, c["contract"])
+                floor_cache[contract] = opensea_collection_floor(api_chain, contract)
             except Exception as e:
-                print(f"[leaders] floor read failed for {c['contract']}: "
+                print(f"[leaders] floor read failed for {contract}: "
                       f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
-                floor_wei = None
-            floor_cache[key] = floor_wei or 0
-    rows = []
-    for addr, w in by_wallet.items():
-        coll_values = [(key, c, c["count"] * floor_cache.get(key, 0))
-                       for key, c in w["colls"].items()]
-        coll_values.sort(key=lambda t: t[2], reverse=True)
-        total = sum(v for _, _, v in coll_values)
-        rows.append({"addr": addr, "count": w["count"], "total_wei": total,
-                     "top_colls": coll_values[:2]})
-    rows.sort(key=lambda r: r["total_wei"], reverse=True)
-    lines = [f"Top free-mint wallets on {cfg['name']}, last {LEADERS_WINDOW_DAYS} days:",
-             "(ranked by current floor value of the free mints; gas is excluded -- "
-             "a per-tx receipt pass would need a second OpenSea/RPC call per mint, "
-             "so floor value is the honest cheap proxy)", ""]
-    for i, r in enumerate(rows[:LEADERS_TOP_N], start=1):
-        coll_txt = ", ".join(
-            f"{(c.get('slug') or c.get('contract') or '?')[:24]} "
-            f"({Web3.from_wei(v, 'ether')} {cfg['symbol']})"
-            for _, c, v in r["top_colls"]) or "n/a"
-        lines.append(f"{i}. {_short_addr(r['addr'])} -- {r['count']} free mint(s), "
-                     f"{Web3.from_wei(r['total_wei'], 'ether')} {cfg['symbol']} total "
-                     f"floor value. Top: {coll_txt}")
-        # (spec) "a /addcopy <address> hint -- use the existing add
-        # flow": the existing add flow's real command is /copy, not
-        # /addcopy (that name does not exist in this bot) -- the
-        # hint below uses the command that actually works. No new
-        # watchlist mechanism, no new button wiring (see
-        # DELIVERY.md for why this stays a plain hint in v1).
-        lines.append(f"   Copy this wallet: /copy {r['addr']}")
-    return "\n".join(lines)
+                floor_cache[contract] = (None, None, None, None)
+    # Copyability: is the wallet's most-minted collection still
+    # mintable by this bot right now? One preflight per top wallet,
+    # first wallet only, best effort -- an RPC failure reads as
+    # "unknown", never a report failure.
+    copyable = {}
+    try:
+        w3 = get_w3(chain_key)
+        wallets = load_wallets()
+    except Exception:
+        w3 = None
+        wallets = []
+    if w3 is not None and wallets:
+        for r in top:
+            if not r["top_colls"]:
+                copyable[r["addr"]] = None
+                continue
+            contract = r["top_colls"][0][0]
+            try:
+                check = preflight(w3, contract, wallets[0]["address"], 1,
+                                  chain_name=cfg["name"])
+                copyable[r["addr"]] = (contract, not bool(check.get("problems")))
+            except Exception:
+                copyable[r["addr"]] = (contract, None)
+    # Snapshot + repeat counts.
+    try:
+        _load_leaders_snapshot()
+        prev_counts = dict(_leaders_snapshot.get("repeat_counts") or {})
+        for r in top:
+            prev_counts[r["addr"]] = prev_counts.get(r["addr"], 0) + 1
+        _leaders_snapshot = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "chain": chain_key,
+            "rows": [{**r, "realised_usd": str(r["realised_usd"]),
+                      "avg_profit_usd": (str(r["avg_profit_usd"]) if r["avg_profit_usd"] is not None else None)}
+                     for r in top],
+            "repeat_counts": prev_counts}
+        _save_leaders_snapshot_local()
+        _sync_leaders_durable_background()
+    except Exception as e:
+        print(f"[leaders] snapshot failed: {e}", flush=True)
+        prev_counts = {}
+    # Render (HTML, same as before: <code> addresses, H()-escaped
+    # everything else, /copy hint with the full address).
+    unpriced = any(r["unvalued_sales"] for r in top)
+    lines = [f"Top mint wallets on {H(cfg['name'])} -- from {len(events)} mint events "
+             f"on {H(cfg['name'])} (scanned {scanned} recent mint events):",
+             "(ranked by realised profit in the last 7 days -- sales minus mint price, "
+             "in USD; gas excluded; unsold mints are unrealised floor value, not profit)"]
+    if lp_excluded:
+        lines.append(f"({lp_excluded} liquidity-position mint(s) excluded -- "
+                     f"DeFi position NFTs; their floors are meaningless.)")
+    if unpriced:
+        lines.append("(some sales could not be valued in USD -- they are excluded from "
+                     "realised profit, not counted as $0.)")
+    if eth_usd is None:
+        lines.append("(no ETH/USD rate could be read -- ETH-denominated sales are "
+                     "excluded from realised profit.)")
+    lines.append("")
+    for i, r in enumerate(top, start=1):
+        lines.append(f"{i}. <code>{r['addr']}</code>")
+        st = f"{r['sell_through'] * 100:.0f}%"
+        realised_txt = f"${_usd2(r['realised_usd'])}"
+        avg_txt = (f"${_usd2(r['avg_profit_usd'])}" if r["avg_profit_usd"] is not None else "n/a")
+        lines.append(f"   {r['minted']} mint(s) · {r['sold']} sold ({st}) · "
+                     f"realised {realised_txt} · avg {avg_txt}/mint")
+        hold_txt = (f"{r['median_hold_hours']:.1f}h" if r["median_hold_hours"] is not None else "n/a")
+        early_txt = (f"{r['earliness_hours']:.1f}h after first seen mint" if r["earliness_hours"] is not None else "n/a")
+        lines.append(f"   Hold (median): {hold_txt} · Earliness: {early_txt}")
+        unreal_parts = []
+        unreal_total = Decimal("0")
+        for contract, _n in r["top_colls"][:2]:
+            held = r["holdings"].get(contract, 0)
+            if not held:
+                continue
+            floor, symbol, usd_value, _slug = floor_cache.get(contract, (None, None, None, None))
+            if floor is None:
+                unreal_parts.append(f"{_short_addr(contract)} (floor n/a)")
+                continue
+            total_floor = Decimal(held) * floor
+            if usd_value is not None:
+                unreal_total += Decimal(held) * usd_value
+                unreal_parts.append(f"{_short_addr(contract)} ({_dec_str(total_floor)} {symbol or '?'}, ~${_usd2(Decimal(held) * usd_value)})")
+            else:
+                unreal_parts.append(f"{_short_addr(contract)} ({_dec_str(total_floor)} {symbol or '?'}, USD ?)")
+        if unreal_parts:
+            lines.append(f"   Unsold floor now: ~${_usd2(unreal_total)} -- " + ", ".join(unreal_parts))
+        cp = copyable.get(r["addr"])
+        if cp is None:
+            lines.append("   Copyable now: unknown (could not check)")
+        elif cp[1] is None:
+            lines.append(f"   Copyable now: unknown ({_short_addr(cp[0])} could not be checked)")
+        elif cp[1]:
+            lines.append(f"   Copyable now: yes -- {_short_addr(cp[0])} still mintable")
+        else:
+            lines.append(f"   Copyable now: no -- {_short_addr(cp[0])} closed or not mintable")
+        times = prev_counts.get(r["addr"], 0)
+        if times and times > 1:
+            lines.append(f"   Repeat leader: top 5 for the {times}th time")
+        lines.append(f"   Copy this wallet: /copy <code>{r['addr']}</code>")
+        lines.append("")
+    return "\n".join(lines).rstrip("\n")
+
+
 
 
 async def cmd_leaders(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/leaders [chain] -- top 5 wallets by free-mint profit over the
+    """/leaders [chain] -- top 5 wallets by realised profit in the
     last 7 days on one chain (default ethereum). Owner-only. One
-    scan per call: no background scanning, no scheduled job."""
+    scan per call: no background scanning, no scheduled job.
+    (v2.35.0) Two-stage: a global scan picks candidates, then each
+    candidate's own 7-day mint + sale history is ranked -- see
+    _leaders_report_text."""
     if not await _owner_only(update):
         return
     args = list(context.args or [])
@@ -20498,15 +22676,28 @@ async def cmd_leaders(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"Unknown chain '{chain_key}'. Chains: {', '.join(sorted(CHAINS))}.")
         return
-    api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+    api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
     if not api_chain:
         await update.message.reply_text(
             f"No OpenSea chain mapping for {CHAINS[chain_key]['name']} yet. "
-            f"Supported for /leaders: {', '.join(sorted(OPENSEA_LISTING_CHAINS))}.")
+            f"Supported for /leaders: {', '.join(sorted(OPENSEA_API_CHAINS))}.")
         return
     # (v2.34.1, section 2) Dedicated Telegram-command executor.
+    # (v2.34.6) The report is HTML now (wallet addresses are <code>
+    # spans, one-tap copy in Telegram), so the slash path sends with
+    # parse_mode="HTML" like the hub path already does. If Telegram
+    # ever rejects the markup, fall back to the plain-text rendering
+    # instead of leaving Will with nothing -- the report is built
+    # with every interpolated value escaped, so a rejection should
+    # not happen, but a failed send is worse than a plain one.
     text = await _run_cmd_in_telegram_executor(_leaders_report_text, chain_key, api_chain)
-    await _reply_long(update.message, text)
+    try:
+        await _reply_long(update.message, text, parse_mode="HTML")
+    except _BadRequest as e:
+        if "parse" in str(e).lower() or "entit" in str(e).lower():
+            await _reply_long(update.message, _html_to_plain(text))
+        else:
+            raise
 
 
 # ---------------------------------------------------------------- gas guard (v2.34.0)
@@ -20621,12 +22812,36 @@ async def cmd_gas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _reply_long(update.message, text)
 
 
+def _gas_guard_summary_text(wallets, to_ping):
+    """(v2.34.7) One combined gas-guard warning for a whole guard
+    run: every under-reserve (wallet, chain) pair on its own line,
+    with the same balance and reserve numbers the old one-message-
+    per-pair pings carried -- nothing is lost, the flood is. Pure
+    (no sends, no state). Never raises."""
+    try:
+        lines = [f"⛽ Gas guard: {len(to_ping)} wallet(s) under reserve:"]
+        for w, chain_key, bal, reserve in to_ping:
+            cfg = CHAINS[chain_key]
+            lines.append(f"  {wallet_label(wallets, w)} on {cfg['name']}: "
+                         f"{Web3.from_wei(bal, 'ether')} {cfg['symbol']}, "
+                         f"reserve {Web3.from_wei(reserve, 'ether')} {cfg['symbol']}")
+        lines.append("Top up before your next mint.")
+        return "\n".join(lines)
+    except Exception:
+        return ("⛽ Gas guard: a wallet is under its gas reserve. "
+                "Top up before your next mint.")
+
+
 async def _gas_guard_check_once(app):
     """One hourly pass: ping once per crossing below a chain's
     reserve, re-ping at most once per 24h while a wallet stays below.
     Never pings about a chain whose balance could not be read, and
     never does any work for a chain that is mid-mint right now (same
-    rule as every other background loop in this file)."""
+    rule as every other background loop in this file). (v2.34.7)
+    The ping is ONE combined message per run listing every
+    under-reserve pair, never one message per wallet per chain; and
+    an identical summary is never re-sent when the under-reserve
+    set is unchanged."""
     wallets = load_wallets()
     if not wallets:
         return
@@ -20669,17 +22884,34 @@ async def _gas_guard_check_once(app):
                 st = {"below": False, "last_ping": float(st.get("last_ping") or 0.0)}
             with _gas_guard_lock:
                 _gas_guard_state["state"][key] = st
+    # (v2.34.7) One combined message per guard run, not one per
+    # wallet per chain: with 4 wallets x 13 chains the old loop sent
+    # up to 52 messages per run (live 2026-12-08: wallets 1-4 on
+    # Polygon and Zora alone were 8 messages at 14:33 WAT). The
+    # summary carries every pair, so no information is lost. And an
+    # identical summary is never re-sent: if the under-reserve set
+    # is unchanged since the last summary, there is nothing new to
+    # say, even across the 24h re-ping window -- the set IS the
+    # message, so a repeat would be a duplicate, not a reminder.
+    # The per-pair below/last_ping state machine above is untouched;
+    # only the emission changed. The summary is recorded before the
+    # save below so it persists across restarts.
+    summary_to_send = None
+    if to_ping:
+        keys = sorted(f"{w['address'].lower()}|{ck}"
+                      for w, ck, _b, _r in to_ping)
+        last = _gas_guard_state.get("last_summary") or {}
+        if keys != list(last.get("pairs") or []):
+            summary_to_send = _gas_guard_summary_text(wallets, to_ping)
+            _gas_guard_state["last_summary"] = {"pairs": keys, "sent_at": now}
+            changed = True
     if changed:
         try:
             save_gas_guard_state()
         except Exception as e:
             print(f"[gasguard] could not save state: {e}", flush=True)
-    for w, chain_key, bal, reserve in to_ping:
-        cfg = CHAINS[chain_key]
-        text = (f"⛽ Gas guard: {wallet_label(wallets, w)} on {cfg['name']} holds "
-               f"{Web3.from_wei(bal, 'ether')} {cfg['symbol']}, under its reserve of "
-               f"{Web3.from_wei(reserve, 'ether')} {cfg['symbol']}. Top up before your next mint.")
-        await _send_owner_text(app, OWNER_ID, text)
+    if summary_to_send is not None:
+        await _send_owner_text(app, OWNER_ID, summary_to_send)
 
 
 async def _gas_guard_loop(app):
@@ -20814,7 +23046,7 @@ def _floorwatch_list_text():
     for w in watches.values():
         chain_key = w["chain"]
         cfg = CHAINS.get(chain_key, {})
-        api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+        api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
         floor_txt = "n/a"
         if api_chain:
             try:
@@ -20853,11 +23085,11 @@ def _floorwatch_parse_watch_args(args):
     chain_key = (args[2].lower() if len(args) > 2 else "ethereum")
     if chain_key not in CHAINS:
         return None, None, None, f"Unknown chain '{chain_key}'.\n\n" + usage
-    api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+    api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
     if not api_chain:
         return None, None, None, (
             f"OpenSea floor reads aren't available for {CHAINS[chain_key]['name']} yet. "
-            f"Supported: {', '.join(sorted(OPENSEA_LISTING_CHAINS))}.")
+            f"Supported: {', '.join(sorted(OPENSEA_API_CHAINS))}.")
     return contract, chain_key, int(Web3.to_wei(price_eth, "ether")), None
 
 
@@ -20919,7 +23151,7 @@ async def _floorwatch_check_once(app):
         if _any_job_firing(chain_key):
             print(f"[floorwatch] skipping {chain_key} -- a job is firing", flush=True)
             continue
-        api_chain = (OPENSEA_LISTING_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
+        api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
         if not api_chain:
             continue
         try:
@@ -21219,6 +23451,617 @@ async def _digest_loop(app):
             await asyncio.sleep(3600)
 
 
+# ---------------------------------------------------------------- drop discovery (v2.37.0)
+# Owner-approved 2026-12-12 after comparing MintBot with Mintooor
+# (koslabs): their biggest edge was a discovery feed + drop calendar
+# with risk flags; MintBot only had the 19:00 tonight-digest (free
+# stages in tonight's window, once a day, no on-demand list, no
+# alerts). This section is the lean version: /drops on demand, a
+# Drops button on the hub, and optional free-drop alerts (default
+# OFF). It only ever informs -- it never arms, never mints, and the
+# armed price stays 0 exactly as before.
+#
+# Data-source reality, verified live 2026-12-12 with the owner's
+# OpenSea key (browser User-Agent, as everywhere in this file):
+#   - GET /drops, /drops/{slug}, /collections and /events all answer
+#     200. The 2026-12-08 "403s" were Cloudflare blocking urllib's
+#     default User-Agent (error 1010), not a dead key -- the same
+#     lesson _opensea_request already encodes.
+#   - BUT GET /drops?limit=100 returned exactly ONE drop (a Base
+#     collectr drop), and its chain parameter was ignored. Whatever
+#     that list is (featured/minting-now), it is not a calendar, so
+#     discovery cannot be built on it alone. The tonight-digest has
+#     the same limit; it stays as-is (not this release's scope).
+#   - GET /collections?chain=<api-chain>&limit=N works, newest
+#     first, chain filter honoured. Following each new collection
+#     with GET /drops/{slug} found real drop stages on 19 of 30
+#     newest collections sampled across robinhood/bsc/base, many
+#     opening the same day. That two-step read is the feed.
+#   - Collection items carry safelist_status + social/project links,
+#     drop detail carries stages (label, price, start/end,
+#     max_per_wallet, allowlist count) and total/max supply. Risk
+#     flags below use only those fields -- nothing invented.
+# Honest limit: a drop whose collection was created long before its
+# stage opens can fall out of the newest-collections window before
+# discovery ever sees it. Cached rows are kept until their stage
+# ends, which covers drops seen at creation; it cannot cover drops
+# never seen. The /drops footer says so.
+#
+# Load discipline (must not slow MintBot): one background task, a
+# 5-minute cadence, and ZERO network work while alerts are off
+# (/drops fetches on demand, cached 4 minutes). A poll is 12
+# collections reads (one per OpenSea-mapped chain) plus drop-detail
+# reads only for slugs never seen before (capped per poll) or cached
+# rows near their open. Seen slugs and alerted drops persist in
+# discovery.json, so a restart neither re-alerts nor re-fetches the
+# world. All network work runs in a thread; nothing here shares a
+# lock with the fire path. Alerts are suppressed during a mint
+# window (a job firing, or one starting within 15 minutes) and
+# retried next poll instead of chatting over a mint.
+DISCOVERY_FILE = os.path.join(_JOBS_DIR, "discovery.json")
+DISCOVERY_INTERVAL_SECS = 300        # 5 minutes, per spec (minutes, not seconds)
+DISCOVERY_CACHE_SECS = 240           # /drops reuses a fetch this fresh
+DISCOVERY_COLLECTIONS_PER_CHAIN = 15
+DISCOVERY_MAX_DETAIL_FETCHES = 40    # per poll, same anti-hammer cap shape as the digest
+DISCOVERY_LIST_SHOWN = 15
+DISCOVERY_HORIZON_DAYS = 7           # upcoming stages listed this far out
+DISCOVERY_JUST_OPENED_SECS = 2 * 3600  # live stages listed this long after open
+DISCOVERY_ALERT_GRACE_SECS = 600     # "just opened" alert window after start
+DISCOVERY_ALERT_MAX_PER_POLL = 5
+DISCOVERY_DEFAULT_WINDOW_MINS = 15
+_discovery_lock = threading.Lock()
+_discovery_state = {"alerts_enabled": False,
+                    "window_mins": DISCOVERY_DEFAULT_WINDOW_MINS,
+                    "alerted": {}, "seen": {}, "rows": []}
+_discovery_cache = {"ts": 0.0, "note": ""}
+
+
+def load_discovery_state():
+    """Local file only -- same no-durable-sync reasoning as
+    floorwatch.json/digest.json. Never raises."""
+    global _discovery_state
+    if not os.path.exists(DISCOVERY_FILE):
+        return
+    try:
+        with open(DISCOVERY_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        for k, v in (("alerts_enabled", False),
+                     ("window_mins", DISCOVERY_DEFAULT_WINDOW_MINS),
+                     ("alerted", {}), ("seen", {}), ("rows", [])):
+            data.setdefault(k, v)
+        _discovery_state = data
+    except Exception as e:
+        _preserve_unreadable(DISCOVERY_FILE, e)
+
+
+def save_discovery_state():
+    _atomic_write_json(DISCOVERY_FILE, _discovery_state)
+
+
+def _discovery_api_to_chain():
+    """OpenSea api-chain slug -> MintBot chain key (matic->polygon)."""
+    return {(cfg.get("opensea_api_chain") or k): k
+            for k, cfg in OPENSEA_API_CHAINS.items()}
+
+
+def _discovery_row_key(row):
+    return f"{row.get('slug')}|{row.get('stage_uuid') or row.get('start')}"
+
+
+def _discovery_rows_from_drop(drop, meta=None):
+    """Pure: one /drops/{slug} result (+ its /collections item, when
+    known) -> one row dict per stage. Rows are JSON-serialisable
+    (ISO times, int-or-None numbers) so they can persist in
+    discovery.json across restarts. A stage with an unparseable
+    start_time is skipped, never guessed; a price that does not
+    parse stays None and is never called free. Never raises."""
+    if not isinstance(drop, dict):
+        return []
+    meta = meta if isinstance(meta, dict) else {}
+    slug = drop.get("collection_slug") or meta.get("collection")
+    if not slug:
+        return []
+    api_chain = str(drop.get("chain") or "").lower()
+    chain_key = _discovery_api_to_chain().get(api_chain, api_chain or None)
+    contracts = meta.get("contracts") or []
+    contract = drop.get("contract_address") or (
+        contracts[0].get("address") if contracts
+        and isinstance(contracts[0], dict) else None)
+    has_socials = bool(meta.get("twitter_username")
+                       or meta.get("discord_url")
+                       or meta.get("project_url"))
+    rows = []
+    for stage in drop.get("stages") or []:
+        if not isinstance(stage, dict):
+            continue
+        start = _parse_stage_time(stage.get("start_time"))
+        if start is None:
+            continue
+        end = _parse_stage_time(stage.get("end_time"))
+        price_wei = _stage_price_wei(stage.get("price"))
+        currency = str(stage.get("price_currency_address") or "").lower()
+        rows.append({
+            "slug": slug,
+            "name": (drop.get("collection_name") or meta.get("name")
+                     or slug),
+            "chain": chain_key,
+            "contract": contract,
+            "label": " ".join(str(stage.get("label")
+                                  or stage.get("stage_type")
+                                  or "Stage").split()),
+            "stage_type": stage.get("stage_type"),
+            "stage_uuid": stage.get("uuid"),
+            "price_wei": price_wei,
+            # Non-native currency: price_wei is not a native amount,
+            # so the row is flagged and never shown as an ETH price.
+            "price_currency": (currency if currency
+                               and set(currency) != {"0", "x"} else None),
+            "start": start.isoformat(),
+            "end": end.isoformat() if end else None,
+            "max_per_wallet": _parse_int(stage.get("max_per_wallet")),
+            "allowlist_count": _parse_int(
+                stage.get("allowlist_wallet_count")),
+            "minted": _parse_int(drop.get("total_supply")),
+            "supply": _parse_int(drop.get("max_supply")),
+            "safelist": meta.get("safelist_status"),
+            "has_socials": has_socials if meta else None,
+            "url": drop.get("opensea_url")
+                   or f"https://opensea.io/collection/{slug}",
+        })
+    return rows
+
+
+def _discovery_risk_flags(row):
+    """Pure: honest, data-backed flags only. 'Not verified' means
+    OpenSea's own safelist_status is not 'verified' (unknown when
+    the collection item was never read, e.g. a /drops-list slug --
+    then no flag either way, rather than a guess)."""
+    flags = []
+    price = row.get("price_wei")
+    if row.get("price_currency"):
+        flags.append("priced in a token, not native")
+    elif price is None:
+        flags.append("price unreadable")
+    elif price > 0:
+        flags.append("paid mint")
+    if row.get("stage_type") == "signed_presale" \
+            or (row.get("allowlist_count") or 0) > 0:
+        flags.append("allowlist stage, may not be eligible")
+    safelist = row.get("safelist")
+    if safelist is not None and safelist != "verified":
+        flags.append("not verified on OpenSea")
+    if row.get("has_socials") is False:
+        flags.append("no socials/project link")
+    minted, supply = row.get("minted"), row.get("supply")
+    if minted is not None and supply and minted >= supply:
+        flags.append("sold out")
+    return flags
+
+
+def _discovery_row_times(row):
+    return (_parse_stage_time(row.get("start")),
+            _parse_stage_time(row.get("end")))
+
+
+def _discovery_visible_rows(rows, now, free_only=False, chain_key=None):
+    """Pure: upcoming (within the horizon) + just-opened live
+    stages, soonest first. A stage whose end has passed is gone; a
+    stage that opened more than JUST_OPENED ago is gone even if its
+    end is far away (a month-long stage is not news)."""
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if chain_key and row.get("chain") != chain_key:
+            continue
+        if free_only and not (row.get("price_wei") == 0
+                              and not row.get("price_currency")):
+            continue
+        start, end = _discovery_row_times(row)
+        if start is None:
+            continue
+        if end is not None and end <= now:
+            continue
+        if start > now + timedelta(days=DISCOVERY_HORIZON_DAYS):
+            continue
+        if start < now - timedelta(seconds=DISCOVERY_JUST_OPENED_SECS):
+            continue
+        out.append(row)
+    out.sort(key=lambda r: _discovery_row_times(r)[0])
+    return out
+
+
+def _discovery_when_text(row, now):
+    start, _end = _discovery_row_times(row)
+    if start is None:
+        return "time unknown"
+    stamp = start.astimezone(WAT).strftime("%d %b %H:%M WAT")
+    delta = (start - now).total_seconds()
+    if delta > 0:
+        mins = int(delta // 60)
+        rel = f"in {mins}m" if mins < 120 else f"in {mins // 60}h{mins % 60:02d}m"
+        return f"opens {stamp} ({rel})"
+    mins = int((-delta) // 60)
+    return f"LIVE since {stamp} (opened {mins}m ago)"
+
+
+def _discovery_row_text(row, now):
+    cfg = CHAINS.get(row.get("chain") or "") or {}
+    chain_name = cfg.get("name") or row.get("chain") or "?"
+    symbol = cfg.get("symbol") or "ETH"
+    price = row.get("price_wei")
+    if price == 0 and not row.get("price_currency"):
+        price_txt = "🆓 FREE"
+    elif price is not None and not row.get("price_currency"):
+        price_txt = f"💰 {Web3.from_wei(price, 'ether')} {symbol}"
+    else:
+        price_txt = "💰 paid (token price)"
+    lines = [f"{price_txt} · {row.get('name')} ({chain_name})"
+             f" — {row.get('label')}"]
+    bits = [_discovery_when_text(row, now)]
+    if row.get("supply"):
+        bits.append(f"supply {row.get('minted') or 0:,}/{row['supply']:,}")
+    if row.get("max_per_wallet"):
+        bits.append(f"max {row['max_per_wallet']}/wallet")
+    lines.append("  " + " · ".join(bits))
+    flags = _discovery_risk_flags(row)
+    if flags:
+        lines.append("  ⚠️ " + " · ".join(flags))
+    lines.append(f"  {row.get('url')}")
+    return "\n".join(lines)
+
+
+def _drops_text(rows, now, free_only=False, chain_key=None, note=""):
+    """Pure: the /drops message body."""
+    with _discovery_lock:
+        alerts_on = bool(_discovery_state.get("alerts_enabled"))
+        window = int(_discovery_state.get("window_mins")
+                     or DISCOVERY_DEFAULT_WINDOW_MINS)
+    visible = _discovery_visible_rows(rows, now, free_only, chain_key)
+    scope = "free drops" if free_only else "drops"
+    if chain_key:
+        scope += f" on {CHAINS.get(chain_key, {}).get('name', chain_key)}"
+    lines = [f"🔭 Upcoming & just-opened {scope} (soonest first):"]
+    if not visible:
+        lines.append("Nothing found right now.")
+    for row in visible[:DISCOVERY_LIST_SHOWN]:
+        lines.append(_discovery_row_text(row, now))
+    if len(visible) > DISCOVERY_LIST_SHOWN:
+        lines.append(f"…and {len(visible) - DISCOVERY_LIST_SHOWN} more "
+                     f"(narrow with /drops free or /drops <chain>)")
+    lines.append("")
+    lines.append(f"Free-drop alerts: {'ON' if alerts_on else 'OFF'} "
+                 f"({window} min window) — /drops alerts on|off, "
+                 f"/drops window <mins>")
+    if note:
+        lines.append(note)
+    lines.append("Source: newest OpenSea collections per chain + "
+                 "their drop stages. A drop announced long before "
+                 "its collection appears can be missed. Discovery "
+                 "only informs; it never arms anything.")
+    return "\n".join(lines)
+
+
+def _discovery_prune(state, now):
+    """Drop stale seen/alerted/row entries in place. Pure-ish."""
+    cutoff_seen = now.timestamp() - 3 * 86400
+    state["seen"] = {k: v for k, v in (state.get("seen") or {}).items()
+                     if isinstance(v, dict)
+                     and (v.get("ts") or 0) >= cutoff_seen}
+    cutoff_alerted = now.timestamp() - 7 * 86400
+    state["alerted"] = {k: v for k, v in (state.get("alerted") or {}).items()
+                        if (v or 0) >= cutoff_alerted}
+    kept = []
+    for row in state.get("rows") or []:
+        start, end = _discovery_row_times(row)
+        if start is None:
+            continue
+        if end is not None and end <= now - timedelta(hours=2):
+            continue
+        if start > now + timedelta(days=DISCOVERY_HORIZON_DAYS + 1):
+            continue
+        if end is None and start < now - timedelta(days=2):
+            continue
+        kept.append(row)
+    state["rows"] = kept
+
+
+def _discovery_fetch(now=None):
+    """Sync network pass (run in a thread). Returns (rows, note).
+    Never raises; a 429 stops the pass and says so, keeping whatever
+    was already cached. Updates + persists discovery state."""
+    now = now or datetime.now(timezone.utc)
+    if not OPENSEA_API_KEY:
+        return list(_discovery_state.get("rows") or []), (
+            "OpenSea API key not set on the host, so discovery "
+            "cannot read drops. Add OPENSEA_API_KEY in the host "
+            "Environment tab and restart.")
+    with _discovery_lock:
+        state = {k: (dict(v) if isinstance(v, dict)
+                     else list(v) if isinstance(v, list) else v)
+                 for k, v in _discovery_state.items()}
+    _discovery_prune(state, now)
+    seen = state["seen"]
+    rows_by_slug = {}
+    for row in state["rows"]:
+        rows_by_slug.setdefault(row.get("slug"), []).append(row)
+    # Candidates: slug -> collection meta ({} when unknown).
+    candidates = {}
+    note = ""
+    # The /drops list is nearly empty live (1 item, 2026-12-12) but
+    # costs one call and may surface a featured drop the newest-
+    # collections scan would miss; its slugs join the candidate set.
+    try:
+        status, data, _raw = _opensea_request("GET", "/drops?limit=100")
+        if status == 429:
+            return state["rows"], "OpenSea rate-limited the scan; showing cached drops."
+        if status == 200 and isinstance(data, dict):
+            for item in data.get("drops") or []:
+                if isinstance(item, dict) and item.get("collection_slug"):
+                    candidates.setdefault(item["collection_slug"], {})
+    except Exception as e:
+        print(f"[discovery] drops list failed: "
+              f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+    for chain_key, cfg in OPENSEA_API_CHAINS.items():
+        api_chain = cfg.get("opensea_api_chain") or chain_key
+        path = (f"/collections?chain={api_chain}"
+                f"&limit={DISCOVERY_COLLECTIONS_PER_CHAIN}")
+        try:
+            status, data, _raw = _opensea_request("GET", path)
+        except Exception as e:
+            print(f"[discovery] collections {api_chain} failed: "
+                  f"{_redact_urls_in_text(str(e))[:120]}", flush=True)
+            continue
+        if status == 429:
+            note = "OpenSea rate-limited the scan; showing what was found."
+            break
+        if status != 200 or not isinstance(data, dict):
+            continue
+        for item in data.get("collections") or []:
+            if isinstance(item, dict) and item.get("collection"):
+                # Collection meta (safelist/socials) beats the empty
+                # meta a /drops-list slug arrived with.
+                candidates[item["collection"]] = item
+    detail_fetches = 0
+    for slug, meta in candidates.items():
+        cached = rows_by_slug.get(slug) or []
+        near_open = any(
+            (lambda se: se[0] is not None
+             and abs((se[0] - now).total_seconds()) <= 2 * 3600
+             and (se[1] is None or se[1] > now))(_discovery_row_times(r))
+            for r in cached)
+        if slug in seen and not near_open:
+            continue
+        if detail_fetches >= DISCOVERY_MAX_DETAIL_FETCHES:
+            note = note or ("Scan cap hit; some new collections were "
+                            "not checked this pass.")
+            break
+        detail_fetches += 1
+        drop = opensea_get_drop(slug)
+        seen[slug] = {"ts": now.timestamp(), "has_drop": drop is not None}
+        if drop is None:
+            rows_by_slug.pop(slug, None)
+            continue
+        rows_by_slug[slug] = _discovery_rows_from_drop(drop, meta)
+    state["rows"] = [r for rows in rows_by_slug.values() for r in rows]
+    with _discovery_lock:
+        # Settings may have been toggled mid-fetch; keep the live
+        # values, take only the scan results from this pass.
+        _discovery_state["seen"] = state["seen"]
+        _discovery_state["rows"] = state["rows"]
+        _discovery_state["alerted"] = state["alerted"]
+        try:
+            save_discovery_state()
+        except Exception as e:
+            print(f"[discovery] could not save state: {e}", flush=True)
+    _discovery_cache["ts"] = time.time()
+    _discovery_cache["note"] = note
+    return state["rows"], note
+
+
+def _discovery_rows_cached(force=False):
+    """Sync: cached rows when fresh, else a fetch. (rows, note)."""
+    if not force and time.time() - _discovery_cache["ts"] \
+            < DISCOVERY_CACHE_SECS and _discovery_cache["ts"]:
+        return list(_discovery_state.get("rows") or []), \
+            _discovery_cache["note"]
+    return _discovery_fetch()
+
+
+def _discovery_alert_candidates(rows, now, window_mins, alerted):
+    """Pure: free stages opening within the window or just opened
+    (grace), not already alerted, soonest first. Paid/token-priced
+    stages never alert -- free-only, same rule as minting."""
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("price_wei") != 0 or row.get("price_currency"):
+            continue
+        if _discovery_row_key(row) in (alerted or {}):
+            continue
+        start, end = _discovery_row_times(row)
+        if start is None or (end is not None and end <= now):
+            continue
+        delta = (start - now).total_seconds()
+        if -DISCOVERY_ALERT_GRACE_SECS <= delta <= window_mins * 60:
+            out.append(row)
+    out.sort(key=lambda r: _discovery_row_times(r)[0])
+    return out
+
+
+def _mint_window_active(now=None):
+    """True while a mint job is firing, or starts within 15 minutes
+    (or started within the last 5): discovery alerts stay quiet and
+    retry next poll rather than chatting over a mint. A job armed
+    for tomorrow does not silence alerts all day. In-memory read
+    only, never raises."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        for job in list(jobs.values()):
+            status = job.get("status")
+            if status == "firing":
+                return True
+            if status in ("scheduled", "needs-confirm"):
+                start = _parse_stage_time(job.get("start_utc"))
+                if start is not None and -300 <= \
+                        (start - now).total_seconds() <= 900:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+async def _discovery_check_once(app):
+    """One alert pass. No network at all while alerts are off."""
+    with _discovery_lock:
+        enabled = bool(_discovery_state.get("alerts_enabled"))
+        window = int(_discovery_state.get("window_mins")
+                     or DISCOVERY_DEFAULT_WINDOW_MINS)
+        alerted = dict(_discovery_state.get("alerted") or {})
+    if not enabled:
+        return
+    now = datetime.now(timezone.utc)
+    rows, _note = await asyncio.to_thread(_discovery_fetch, now)
+    candidates = _discovery_alert_candidates(rows, now, window, alerted)
+    if not candidates:
+        return
+    if _mint_window_active(now):
+        print("[discovery] alert held: a mint window is active",
+              flush=True)
+        return
+    batch = candidates[:DISCOVERY_ALERT_MAX_PER_POLL]
+    lines = ["🔭 Free drop alert:"]
+    lines += [_discovery_row_text(r, now) for r in batch]
+    if len(candidates) > len(batch):
+        lines.append(f"…and {len(candidates) - len(batch)} more free "
+                     f"drops opening soon (see /drops free)")
+    await _send_owner_text(app, OWNER_ID, "\n".join(lines))
+    with _discovery_lock:
+        for r in batch:
+            _discovery_state["alerted"][_discovery_row_key(r)] = \
+                now.timestamp()
+        try:
+            save_discovery_state()
+        except Exception as e:
+            print(f"[discovery] could not save alerted: {e}", flush=True)
+
+
+async def _discovery_loop(app):
+    """5-minute background check (v2.37.0). Same low-priority,
+    no-fire-path-lock shape as every other background loop here;
+    sleeps first so a restart never bursts OpenSea calls, and does
+    no network work at all while alerts are off."""
+    while True:
+        try:
+            await asyncio.sleep(DISCOVERY_INTERVAL_SECS)
+            await _discovery_check_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[discovery] check failed: "
+                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+
+def _discovery_set_alerts(enabled=None, window_mins=None):
+    """Toggle alerts / set the window, persisted with rollback on a
+    write failure (same pattern as the floor watcher). Returns the
+    owner-facing message. Never raises."""
+    with _discovery_lock:
+        previous = (bool(_discovery_state.get("alerts_enabled")),
+                    int(_discovery_state.get("window_mins")
+                        or DISCOVERY_DEFAULT_WINDOW_MINS))
+        if enabled is not None:
+            _discovery_state["alerts_enabled"] = bool(enabled)
+        if window_mins is not None:
+            _discovery_state["window_mins"] = int(window_mins)
+        try:
+            save_discovery_state()
+        except Exception as e:
+            (_discovery_state["alerts_enabled"],
+             _discovery_state["window_mins"]) = previous
+            return f"Could not save: {str(e)[:120]}"
+        on = bool(_discovery_state["alerts_enabled"])
+        window = int(_discovery_state["window_mins"])
+    return (f"Free-drop alerts {'ON' if on else 'OFF'} "
+            f"({window} min window). "
+            + ("I'll ping once per free drop opening soon or just "
+               "opened; quiet during mint windows."
+               if on else "No discovery polling while off."))
+
+
+def _drops_parse_args(args):
+    """Pure: /drops arguments -> (free_only, chain_key, action,
+    error). action is None, ("alerts", bool) or ("window", mins)."""
+    usage = ("Usage: /drops [free] [chain]\n"
+             "/drops alerts on|off\n"
+             "/drops window <mins>")
+    free_only, chain_key, action = False, None, None
+    args = [str(a).lower() for a in (args or [])]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "free":
+            free_only = True
+        elif a == "alerts":
+            if i + 1 >= len(args) or args[i + 1] not in ("on", "off"):
+                return False, None, None, usage
+            action = ("alerts", args[i + 1] == "on")
+            i += 1
+        elif a == "window":
+            if i + 1 >= len(args):
+                return False, None, None, usage
+            try:
+                mins = int(args[i + 1])
+            except ValueError:
+                return False, None, None, usage
+            if not 1 <= mins <= 240:
+                return False, None, None, \
+                    "Window must be 1-240 minutes.\n\n" + usage
+            action = ("window", mins)
+            i += 1
+        elif a in CHAINS:
+            chain_key = a
+        else:
+            return False, None, None, f"Unknown option '{a}'.\n\n" + usage
+        i += 1
+    return free_only, chain_key, action, None
+
+
+async def cmd_drops(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/drops [free] [chain] -- upcoming & just-opened drops.
+    /drops alerts on|off, /drops window <mins> -- free-drop alerts
+    (default OFF). Owner-only; discovery only informs."""
+    if not await _owner_only(update):
+        return
+    free_only, chain_key, action, err = _drops_parse_args(
+        list(context.args or []))
+    if err:
+        await update.message.reply_text(err)
+        return
+    if action is not None:
+        if action[0] == "alerts":
+            msg = _discovery_set_alerts(enabled=action[1])
+            await update.message.reply_text(msg)
+            if action[1]:
+                # First check now, not after a 5-minute sleep.
+                t = asyncio.create_task(
+                    _discovery_check_once(context.application))
+                _BACKGROUND_TASKS.add(t)
+                t.add_done_callback(_BACKGROUND_TASKS.discard)
+        else:
+            await update.message.reply_text(
+                _discovery_set_alerts(window_mins=action[1]))
+        return
+    rows, note = await _run_cmd_in_telegram_executor(
+        _discovery_rows_cached)
+    text = _drops_text(rows, datetime.now(timezone.utc),
+                       free_only, chain_key, note)
+    await _reply_long(update.message, text)
+
+
 # ---------------------------------------------------------------- v2.34.1 reliability fix: heartbeat + diagnostics (section 1)
 # Built per SPEC-v2.34.1-reliability-fix.txt. Ken reported "the bot
 # doesn't answer sometimes" on Telegram. A grep of this file shows 115
@@ -21314,7 +24157,19 @@ async def _heartbeat_loop(app):
     spec. The NEXT time Ken reports "it didn't answer", the France
     box console will show whether the pool was saturated at that time
     (confirms the hypothesis) or the loop itself was lagging for
-    another reason (points elsewhere)."""
+    another reason (points elsewhere).
+
+    (v2.34.3) Also prints the last ui: callback actually handled and
+    how long ago, from _LAST_UI_ACTION (set at the top of ui_router,
+    best-effort, never raises). Added per the investigation in
+    DELIVERY.md item 2: a Settings-button tap that drew no reply at
+    all, twice, with Status recovering normally a few minutes later,
+    could not be pinned to one confirmed, reproducible code bug by
+    static reading alone -- no live log exists to replay. This one
+    extra, local-print-only field is the cheap, low-risk improvement
+    that makes the NEXT such report diagnosable live: it shows
+    whether the bot had even seen a tap recently, and which one,
+    right next to the existing pool/lag numbers."""
     loop = asyncio.get_running_loop()
     while True:
         try:
@@ -21323,8 +24178,18 @@ async def _heartbeat_loop(app):
             lag_ms = await _measure_loop_lag_ms()
             pool_txt = (f"{busy}/{max_workers}" if busy is not None
                         else "n/a (no default executor created yet)")
+            try:
+                last_action = _LAST_UI_ACTION.get("action")
+                last_ts = _LAST_UI_ACTION.get("ts")
+                if last_action and last_ts:
+                    age_s = time.time() - last_ts
+                    last_txt = f"{last_action!r} {age_s:.0f}s ago (chat {_LAST_UI_ACTION.get('chat_id')})"
+                else:
+                    last_txt = "none yet"
+            except Exception:
+                last_txt = "n/a"
             print(f"[heartbeat] alive, pool: {pool_txt} busy, "
-                  f"loop lag: {lag_ms:.1f}ms", flush=True)
+                  f"loop lag: {lag_ms:.1f}ms, last ui action: {last_txt}", flush=True)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -21411,6 +24276,7 @@ def _build_app():
     # (v2.31.0) Copy minting.
     app.add_handler(CommandHandler("copy", cmd_copy))
     app.add_handler(CommandHandler("copylist", cmd_copylist))
+    app.add_handler(CommandHandler("copyskips", cmd_copyskips))
     app.add_handler(CommandHandler("uncopy", cmd_uncopy))
     # (v2.34.0) Five-tools bundle.
     app.add_handler(CommandHandler("leaders", cmd_leaders))
@@ -21418,6 +24284,8 @@ def _build_app():
     app.add_handler(CommandHandler("watchfloor", cmd_watchfloor))
     app.add_handler(CommandHandler("unwatchfloor", cmd_unwatchfloor))
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
+    # (v2.37.0) Drop discovery: /drops + free-drop alert toggle.
+    app.add_handler(CommandHandler("drops", cmd_drops))
 
     conv = ConversationHandler(
         entry_points=[
@@ -21529,6 +24397,12 @@ def _build_app():
         _dgt = asyncio.create_task(_digest_loop(app))
         _BACKGROUND_TASKS.add(_dgt)
         _dgt.add_done_callback(_BACKGROUND_TASKS.discard)
+        # (v2.37.0) Drop discovery alerts: one lightweight task,
+        # 5-minute cadence, zero network work while alerts are off
+        # (see _discovery_check_once) -- never touches the fire path.
+        _dst = asyncio.create_task(_discovery_loop(app))
+        _BACKGROUND_TASKS.add(_dst)
+        _dst.add_done_callback(_BACKGROUND_TASKS.discard)
         # (v2.17.16) Tell the owner about any state file that could
         # not be read at startup, instead of starting silently empty.
         for _p, _keep in list(_UNREADABLE_STATE_FILES.items()):

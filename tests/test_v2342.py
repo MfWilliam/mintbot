@@ -81,6 +81,7 @@ CHAINS_NS = {}
 exec(compile(CHAINS_SRC, CHAINS_PY, "exec"), CHAINS_NS)
 REAL_CHAINS = CHAINS_NS["CHAINS"]
 REAL_OPENSEA_LISTING_CHAINS = CHAINS_NS["OPENSEA_LISTING_CHAINS"]
+REAL_OPENSEA_API_CHAINS = CHAINS_NS["OPENSEA_API_CHAINS"]
 
 
 # =================================================================
@@ -126,8 +127,12 @@ ui_dispatch_src = seg("_ui_dispatch")
 awaiting_src = seg("_awaiting_text_router")
 ui_router_src = seg("ui_router")
 
-check("/leaders has a button route (action \"leaders\") in _ui_dispatch",
-      '"leaders"' in ui_dispatch_src)
+check("/leaders has a button route in _ui_dispatch (action \"leaderspick\" "
+      "to open the chain picker, \"leaderschain\" to run the report -- "
+      "v2.34.3 split the old single \"leaders\" action into these two "
+      "steps so the button could grow a chain picker; see "
+      "tests/test_v2343.py for that release's own coverage)",
+      '"leaderspick"' in ui_dispatch_src and '"leaderschain"' in ui_dispatch_src)
 check("/gas has a button route (action \"gas\") in _ui_dispatch",
       '"gas"' in ui_dispatch_src)
 check("the Floor watcher sub-menu entry (action \"fw\") is in _ui_dispatch",
@@ -168,8 +173,12 @@ check("fwwatch/fwunwatch set context.args from the typed text, never a "
       awaiting_src.count("context.args = text.split()") >= 4)
 
 check("UI_SLOW was extended with the 3 new network-bound buttons "
-      "(leaders, gas, fwlist) without removing any pre-existing entry",
-      {"leaders", "gas", "fwlist"} <= eval(seg("UI_SLOW").split("=", 1)[1])
+      "(leaders, gas, fwlist) without removing any pre-existing entry "
+      "-- v2.34.3 renamed \"leaders\" to \"leaderschain\" (see "
+      "tests/test_v2343.py) when it split the Leaders button into a "
+      "chain-picker step plus a report step; this check follows that "
+      "rename so it keeps testing the same original intent",
+      {"leaderschain", "gas", "fwlist"} <= eval(seg("UI_SLOW").split("=", 1)[1])
       and {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
            "replace", "wnew", "wfund"} <= eval(seg("UI_SLOW").split("=", 1)[1]))
 
@@ -222,8 +231,11 @@ check("Status screen: Probe RPCs / Fee check are still row 2, in that "
       "order (regression: unchanged placement)",
       status_cbs[1:3] == ["ui:probe", "ui:fee"])
 check("Status screen: Leaders / Gas are the NEW row 3, right after "
-      "Probe RPCs / Fee check, per the email's placement instruction",
-      status_cbs[3:5] == ["ui:leaders", "ui:gas"])
+      "Probe RPCs / Fee check, per the email's placement instruction "
+      "-- Leaders' own callback_data is \"ui:leaderspick\" as of "
+      "v2.34.3 (it now opens a chain picker instead of running the "
+      "report directly; see tests/test_v2343.py), Gas is unchanged",
+      status_cbs[3:5] == ["ui:leaderspick", "ui:gas"])
 check("Status screen: the Home nav row is still last (regression: "
       "unchanged placement)", status_cbs[-1] == "ui:home")
 check("every Status screen callback_data still fits Telegram's 64-byte "
@@ -233,7 +245,7 @@ settings_ns = {"html": html, "H": html.escape, "InlineKeyboardButton": Btn,
                "UI_CB_MAX": 64, "CHAINS": REAL_CHAINS, "ENV": {}, "os": os,
                "load_wallets": lambda: [], "CLOCK_ALIGN_MODE": "bounded",
                "LOW_BALANCE_CHAINS": [], "LOW_BALANCE_HOUR": 9,
-               "MAIN_WALLET": "", "MINTBOT_USER_AGENT": "MintBot/2.34.2"}
+               "MAIN_WALLET": "", "MINTBOT_USER_AGENT": "MintBot/2.37.0"}
 lift(settings_ns, "_cb", "_btn", "_nav", "_env_set", "_version", "_scr_settings")
 settings_text, settings_rows = settings_ns["_scr_settings"]()
 settings_cbs = cbs_of(settings_rows)
@@ -287,6 +299,7 @@ def fake_leaders_report_text(chain_key, api_chain):
 
 
 leaders_ns = {"CHAINS": REAL_CHAINS, "OPENSEA_LISTING_CHAINS": REAL_OPENSEA_LISTING_CHAINS,
+              "OPENSEA_API_CHAINS": REAL_OPENSEA_API_CHAINS,
               "_leaders_report_text": fake_leaders_report_text}
 lift(leaders_ns, "_leaders_text")
 
@@ -311,6 +324,7 @@ check("_leaders_text rejects an unknown chain with a plain message, "
 calls.clear()
 no_osea_ns = {"CHAINS": dict(REAL_CHAINS, nochainmap={"name": "No OpenSea Chain"}),
               "OPENSEA_LISTING_CHAINS": REAL_OPENSEA_LISTING_CHAINS,
+              "OPENSEA_API_CHAINS": REAL_OPENSEA_API_CHAINS,
               "_leaders_report_text": fake_leaders_report_text}
 lift(no_osea_ns, "_leaders_text")
 out4 = no_osea_ns["_leaders_text"]("nochainmap")
@@ -510,9 +524,9 @@ check("arm_job and run_job never reference any of this release's new "
 # =================================================================
 # Part 8: version bump everywhere this file's own convention touches
 # =================================================================
-check("User-Agent is MintBot/2.34.2",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
-check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
+check("User-Agent is MintBot/2.37.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

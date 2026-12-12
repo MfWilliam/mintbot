@@ -23,12 +23,13 @@ Run: python tests/test_v2340.py   (or set MINTBOT_DIR / TRACKER_DIR)
 """
 import ast
 import asyncio
+import html as html_lib
 import json
 import os
 import re
 import sys
 import time as real_time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -81,6 +82,7 @@ CHAINS_NS = {}
 exec(compile(CHAINS_SRC, CHAINS_PY, "exec"), CHAINS_NS)
 REAL_CHAINS = CHAINS_NS["CHAINS"]
 REAL_OPENSEA_LISTING_CHAINS = CHAINS_NS["OPENSEA_LISTING_CHAINS"]
+REAL_OPENSEA_API_CHAINS = CHAINS_NS["OPENSEA_API_CHAINS"]
 
 
 # ---------------------------------------------------------------
@@ -182,14 +184,38 @@ def wallet_label_stub(wallets, w):
 # PART 1 -- /leaders
 # =================================================================
 leaders_ns = {
-    "Web3": FakeWeb3, "Decimal": Decimal, "datetime": datetime,
+    "Web3": FakeWeb3, "Decimal": Decimal, "ROUND_HALF_UP": ROUND_HALF_UP, "datetime": datetime,
     "timezone": timezone, "timedelta": timedelta, "ZERO_ADDRESS": ZERO_ADDRESS,
     "CHAINS": FAKE_CHAINS, "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+    "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "_short_addr": short_addr_stub, "_redact_urls_in_text": redact_stub,
-    "print": lambda *a, **k: None, "quote": lambda s: s,
+    "print": lambda *a, **k: None, "quote": lambda s: s, "re": re,
+    "H": html_lib.escape,
 }
-lift(leaders_ns, "LEADERS_WINDOW_DAYS", "LEADERS_TOP_N", "_parse_global_mint_event",
-    "_leaders_rank_free_mints", "_leaders_report_text")
+# (v2.35.0) Stage 2 history + copyability + snapshot stubs: the
+# report fetches each candidate's own 7-day history; this harness
+# drives it with fixed histories per wallet (set below, after the
+# ranking fixture is built).
+leaders_ns["_leaders_wallet_history"] = (
+    lambda wallet, api_chain, after_ts: _HISTORIES.get(
+        wallet.lower(), ([], [], None)))
+leaders_ns["get_w3"] = lambda chain_key: (_ for _ in ()).throw(
+    ConnectionError("no RPC in tests"))
+leaders_ns["load_wallets"] = lambda: []
+leaders_ns["preflight"] = lambda *a, **k: {"ok": True, "problems": []}
+leaders_ns["_leaders_snapshot"] = {"generated_at": None, "chain": None,
+                                   "rows": [], "repeat_counts": {}}
+leaders_ns["_load_leaders_snapshot"] = lambda: None
+leaders_ns["_save_leaders_snapshot_local"] = lambda: None
+leaders_ns["_sync_leaders_durable_background"] = lambda: None
+_HISTORIES = {}
+lift(leaders_ns, "LEADERS_WINDOW_DAYS", "LEADERS_TOP_N", "LEADERS_CANDIDATE_N",
+    "LEADERS_HISTORY_WORKERS", "_parse_global_mint_event",
+    "_LP_POSITION_SLUG_RE", "_LP_POSITION_CONTRACTS",
+    "_is_lp_position_collection", "_leaders_rank_free_mints",
+    "_usd2", "_dec_str", "_LEADERS_STABLE_DECIMALS", "_USD_STABLECOIN_SYMBOLS",
+    "_leaders_usd_value", "_leaders_median", "_leaders_wallet_metrics",
+    "_leaders_coll_text", "_leaders_report_text")
 
 
 def mint_ev(to, price_wei, slug, token_id, etype="mint", frm=None):
@@ -219,7 +245,9 @@ events = [
     mint_ev(W2, 0, "coll-c", 13),
     "not-a-dict",                      # malformed -- must never crash
 ]
-ranked = leaders_ns["_leaders_rank_free_mints"](events)
+ranked, lp_excluded = leaders_ns["_leaders_rank_free_mints"](events)
+check("no LP position mints in this fixture, so lp_excluded is 0",
+      lp_excluded == 0)
 check("a paid mint is never counted toward a wallet's free-mint total",
       ranked[W1]["count"] == 2 and "coll-b" not in ranked[W1]["colls"])
 check("free mints from the same wallet, same collection, are grouped",
@@ -230,40 +258,59 @@ check("a malformed event is skipped, never crashes the ranking pass",
       sum(w["count"] for w in ranked.values()) == 3)
 
 # --- ranking order on mocked OpenSea responses (full report text) ---
+# (v2.35.0) The scan is only a candidate picker now: W1 (2 free
+# mints) and W2 (1) both reach stage 2, and the ORDER comes from
+# each wallet's own history -- W1 sold one mint for 2 ETH (the floor
+# stub's ETH/USD is 2/2 = 1, so $2.00 realised); W2 sold nothing.
+_HISTORIES[W1.lower()] = (
+    [{"contract": CONTRACT_A.lower(), "token_id": "10", "ts": 1796083200.0},
+     {"contract": CONTRACT_A.lower(), "token_id": "11", "ts": 1796083200.0}],
+    [{"contract": CONTRACT_A.lower(), "token_id": "10", "price_wei": 2 * 10 ** 18,
+      "symbol": "ETH", "date": "2026-12-03T00:00:00+00:00"}], None)
+_HISTORIES[W2.lower()] = (
+    [{"contract": CONTRACT_A.lower(), "token_id": "13", "ts": 1796083200.0}],
+    [], None)
 leaders_ns2 = dict(leaders_ns)
-leaders_ns2["_opensea_mint_events_for_chain"] = lambda api_chain, after_ts: (events, None)
-_floor_table = {CONTRACT_A.lower(): 2 * 10 ** 18}  # 2 ETH floor for every mint here
+leaders_ns2["_opensea_mint_events_for_chain"] = lambda api_chain, after_ts: (events, None, 5)
+_floor_table = {CONTRACT_A.lower(): (Decimal("2"), "ETH", Decimal("2"), "coll-a")}  # 2 ETH floor ($2) for every mint here
 
 
 def fake_floor(api_chain, contract):
-    return _floor_table.get(contract.lower(), 0), "coll-a"
+    return _floor_table.get(contract.lower(), (None, None, None, "coll-a"))
 
 
-leaders_ns2["opensea_collection_floor_price"] = fake_floor
+leaders_ns2["opensea_collection_floor"] = fake_floor
 lift(leaders_ns2, "_leaders_report_text")
 text = leaders_ns2["_leaders_report_text"]("ethereum", "ethereum")
-check("wallet 1 (2 free mints x 2 ETH floor = 4 ETH) ranks ABOVE wallet 2 "
-      "(1 free mint x 2 ETH = 2 ETH)",
-      text.index(short_addr_stub(W1)) < text.index(short_addr_stub(W2)))
+check("wallet 1 (2 free mints, 1 sold for 2 ETH = $2.00 realised) "
+      "ranks ABOVE wallet 2 (1 free mint, nothing sold, $0) -- "
+      "ranking is by realised profit now, not mint count or floor value",
+      text.index(W1) < text.index(W2)
+      and "realised $2.00" in text and "realised $0.00" in text)
 check("the output says gas is excluded from the ranking, honestly",
       "gas" in text.lower() and "excluded" in text.lower())
 check("each row offers the existing /copy add flow, not an invented "
-      "new watchlist command",
-      f"/copy {W1}" in text)
+      "new watchlist command -- and the hint's address is a <code> "
+      "span (v2.34.6, one-tap copy)",
+      f"/copy <code>{W1}</code>" in text)
 
 # --- empty window ---
 leaders_ns3 = dict(leaders_ns)
-leaders_ns3["_opensea_mint_events_for_chain"] = lambda api_chain, after_ts: ([], None)
-leaders_ns3["opensea_collection_floor_price"] = fake_floor
+leaders_ns3["_opensea_mint_events_for_chain"] = lambda api_chain, after_ts: ([], None, 500)
+leaders_ns3["opensea_collection_floor"] = fake_floor
 lift(leaders_ns3, "_leaders_report_text")
-check("empty window: the exact spec wording, never an empty list "
-      "presented as a real answer",
+# (v2.34.4) Wording changed intentionally: the scan covers only the
+# most recent mint events (see _opensea_mint_events_for_chain), so
+# "in the last 7 days" overstated what was checked. The check is
+# still exact -- a genuine empty must say exactly this.
+check("empty window: honest wording with the scanned count, never "
+      "an empty list presented as a real answer",
       leaders_ns3["_leaders_report_text"]("ethereum", "ethereum")
-      == f"No free mints found on Ethereum in the last 7 days.")
+      == "No mints found on Ethereum in the 500 most recent mint events scanned.")
 
 # --- 429 ---
 leaders_ns4 = dict(leaders_ns)
-leaders_ns4["_opensea_mint_events_for_chain"] = lambda api_chain, after_ts: ([], "rate-limited")
+leaders_ns4["_opensea_mint_events_for_chain"] = lambda api_chain, after_ts: ([], "rate-limited", 0)
 lift(leaders_ns4, "_leaders_report_text")
 check("a 429 gets its own message, and the invocation never retries tight",
       "rate-limit" in leaders_ns4["_leaders_report_text"]("ethereum", "ethereum").lower())
@@ -274,7 +321,7 @@ check("a 429 gets its own message, and the invocation never retries tight",
 # =================================================================
 gg_jobs = {}
 gas_guard_ns = {
-    "Web3": FakeWeb3, "Decimal": Decimal, "time": FakeTime, "threading": __import__("threading"),
+    "Web3": FakeWeb3, "Decimal": Decimal, "ROUND_HALF_UP": ROUND_HALF_UP, "time": FakeTime, "threading": __import__("threading"),
     "os": os, "json": json, "CHAINS": FAKE_CHAINS, "jobs": gg_jobs,
     "_short_addr": short_addr_stub, "_redact_urls_in_text": redact_stub,
     "wallet_label": wallet_label_stub, "asyncio": asyncio,
@@ -308,7 +355,7 @@ def make_gas_guard_harness(balances_by_chain, firing_chains=()):
     ns["_gas_guard_balances_for_chain"] = lambda w3, ck, wallets: balances_by_chain.get(ck, {})
     ns["_any_job_firing"] = lambda ck=None: ck in firing_chains
     ns["_send_owner_text"] = None  # set per-test
-    lift(ns, "_gas_guard_check_once")
+    lift(ns, "_gas_guard_summary_text", "_gas_guard_check_once")
     return ns
 
 
@@ -335,12 +382,17 @@ run(harness["_gas_guard_check_once"](app))
 check("still below, inside the 24h window: NO second ping",
       len(app.sent) == 0)
 
-# --- re-ping after 24h ---
+# --- re-ping after 24h, unchanged set (v2.34.7): NO re-ping ---
+# The per-pair 24h re-ping still fires at the state level (the pair
+# re-enters to_ping), but the summary is identical to the one already
+# sent, so the v2.34.7 identical-summary suppression drops it: an
+# unchanged under-reserve set is reminded once, ever.
 FakeTime._now[0] += 25 * 3600
 app.sent.clear()
 run(harness["_gas_guard_check_once"](app))
-check("still below, 25h later: re-pings exactly once (max once/24h)",
-      len(app.sent) == 1)
+check("still below, 25h later, same under-reserve set: NO re-ping -- "
+      "an identical summary is never re-sent (v2.34.7)",
+      len(app.sent) == 0)
 
 # --- no ping when above reserve ---
 app2 = FakeApp()
@@ -384,9 +436,10 @@ check("a chain with a job firing right now is skipped entirely this pass "
 # =================================================================
 fw_jobs = {}
 floorwatch_ns = {
-    "Web3": FakeWeb3, "Decimal": Decimal, "time": FakeTime,
+    "Web3": FakeWeb3, "Decimal": Decimal, "ROUND_HALF_UP": ROUND_HALF_UP, "time": FakeTime,
     "threading": __import__("threading"), "os": os, "json": json, "re": re,
     "CHAINS": FAKE_CHAINS, "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+    "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "jobs": fw_jobs, "_short_addr": short_addr_stub, "_redact_urls_in_text": redact_stub,
     "asyncio": asyncio, "print": lambda *a, **k: None,
 }
@@ -476,7 +529,7 @@ check("after re-arming, a SECOND genuine upward crossing pings again",
 # =================================================================
 digest_ns = {
     "datetime": datetime, "timezone": timezone, "timedelta": timedelta,
-    "CHAINS": FAKE_CHAINS, "re": re, "Decimal": Decimal,
+    "CHAINS": FAKE_CHAINS, "re": re, "Decimal": Decimal, "ROUND_HALF_UP": ROUND_HALF_UP,
     "print": lambda *a, **k: None,
 }
 from zoneinfo import ZoneInfo
@@ -566,12 +619,12 @@ check("a new day sends the digest again (the no-double-send guard is "
 # =================================================================
 # PART 5 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.34.2",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
+check("User-Agent is MintBot/2.37.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.34.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.34.0", ns_v["_version"]() == "2.34.0")
-check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
+check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
 
 check("owner-only gate on every new command (/leaders, /gas, "
       "/watchfloor, /unwatchfloor, /watchlist)",

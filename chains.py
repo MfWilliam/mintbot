@@ -194,8 +194,23 @@ CHAINS = {
     "ethereum": {
         "name": "Ethereum",
         "chain_id": 1,
+        # (v2.35.3) Ethereum RPC fallbacks: copy job #6 (2026-12-09)
+        # showed eth.drpc.org rate-limiting the shared host IP while
+        # ethereum.publicnode.com worked. PublicNode stays first;
+        # BlastAPI is the independent fallback. rpc.mevblocker.io
+        # sits ahead of drpc, but its sends go through a private
+        # relay, so treat it as a read fallback first and foremost.
+        # drpc is kept, demoted to last (health ranking demotes it
+        # further once it fails). All three new endpoints answered
+        # eth_chainId/eth_blockNumber live 2026-12-09; Flashbots was
+        # NOT added (13s answers, wrong semantics for an FCFS race).
+        # The free dRPC API key (RPC_URL_ETHEREUM) needs no code
+        # change: _private_rpc_url already puts it first.
         "rpcs": [
             "https://ethereum.publicnode.com",
+            "https://ethereum-rpc.publicnode.com",
+            "https://eth-mainnet.public.blastapi.io",
+            "https://rpc.mevblocker.io",
             "https://eth.drpc.org",
         ],
         "symbol": "ETH",
@@ -395,14 +410,61 @@ CHAINS = {
         # as every other placeholder block_time_secs in this file.
         "block_time_secs": 0.15,
     },
-    # --- add more chains here later, same shape. Examples: ---
-    # "bsc": {
-    #     "name": "BNB Chain",
-    #     "chain_id": 56,
-    #     "rpcs": ["https://bsc-dataseed.bnbchain.org"],
-    #     "symbol": "BNB",
-    #     "explorer": "https://bscscan.com",
-    # },
+    # (v2.36.0) BNB Chain (BSC), added the day OpenSea launched BNB
+    # Chain support (2026-12-11) so the bot is ready for BSC drops
+    # instead of after them. Plain EVM chain, no sequencer. SeaDrop
+    # verified deployed at its canonical address
+    # 0x00005EA00Ac477B1030CE78506496e8C2dE24bf5 on 2026-12-11
+    # (eth_getCode: 21,081 bytes, mintPublic selector present, same
+    # bytecode from two independent RPCs), so OpenSea allowlist and
+    # SeaDrop mints work the same as on the other chains.
+    # RPCs verified live from the build VM 2026-12-11 with the bot's
+    # own User-Agent (bsc.publicnode.com 403s Python urllib's
+    # default UA, same as 1rpc.io; the bot's MintBot/<version> UA is
+    # accepted): publicnode answered eth_blockNumber in ~0.6s,
+    # dataseed/dataseed1 in ~0.7-0.9s, all three reporting chain ID
+    # 56. 1rpc.io/bnb is demoted to LAST, not first: it answered
+    # every call with "You've reached the usage limit for your
+    # current plan" from the build VM's IP (free quota burned), so
+    # it could not be verified live; it was historically the fastest
+    # BSC endpoint (~0.36s, Nov 2026 latency test), so it stays in
+    # the list where the health ranking can promote it if it answers
+    # from the host, and it costs nothing if it stays limited there.
+    # publicnode also rate-limited under repeated calls during
+    # verification -- the usual free-tier behaviour the health
+    # ranking + fallbacks already handle. dataseed and dataseed1 are
+    # both BNB Chain's official endpoints (same provider, two
+    # hostnames -- the Base entry above warns about that pattern;
+    # kept because the official endpoints are the reliable fallback
+    # and publicnode + 1rpc are independent providers either side).
+    # Gas: BSC's baseFeePerGas is 0 (verified in block headers and
+    # eth_feeHistory 2026-12-11) and eth_gasPrice read 0.05 gwei, so
+    # the existing fee math needs no BSC branch: attempt 0 builds
+    # tip 0.1 gwei / cap 0.15 gwei (the tip + 0.05 floor), an
+    # effective 0.1 gwei -- twice the network gas price, which is
+    # the ordering lever on a gas-price-ordered chain, and still
+    # ~0.00002 BNB for a 200k-gas mint. No priority_fee_gwei
+    # override: the default tip already outbids the network price,
+    # and per-attempt bumps (+0.1 gwei) still apply on retries.
+    # cheap_revert_ok deliberately NOT set, same as every chain
+    # added since v2.32.0 -- whether a chain's revert is cheap
+    # enough to skip the sim is the owner's call.
+    "bsc": {
+        "name": "BNB Chain",
+        "chain_id": 56,
+        "rpcs": [
+            "https://bsc.publicnode.com",
+            "https://bsc-dataseed.bnbchain.org",
+            "https://bsc-dataseed1.bnbchain.org",
+            "https://1rpc.io/bnb",
+        ],
+        "symbol": "BNB",
+        "explorer": "https://bscscan.com",
+        # Measured live 2026-12-11: 346 blocks in 156s = 0.451s per
+        # block (eth_getBlockByNumber timestamps), not a guess.
+        "block_time_secs": 0.45,
+    },
+    # --- add more chains here later, same shape. ---
 }
 
 # (v2.25.0) Per-chain OpenSea Seaport listing constants, for the
@@ -495,6 +557,45 @@ OPENSEA_LISTING_CHAINS = {
         "conduit_key": "0x61159fefdfada89302ed55f8b9e89e2d67d8258712b3a3f89aa88525877f1d5e",
         "conduit_address": "0x963f00d3ff000064ffcba824b800c0000000c300",
     },
+}
+
+# (v2.35.0) Read-only OpenSea API chain slugs -- SPLIT from
+# OPENSEA_LISTING_CHAINS above on purpose. The listing dict above is
+# for Seaport auto-sell: every entry there carries a VERIFIED
+# conduit_key + conduit_address, and the v2.34.1 rule still holds
+# (never add a conduit address without verification). The read-only
+# uses -- copy fallback polling, /leaders, /pnl sales, floor-watch
+# reads -- need no conduit at all, only the API's chain slug, so
+# they use this map instead. Slugs verified Dec 2026 against
+# OpenSea's own opensea-sdk Chain enum (ProjectOpenSea/opensea-sdk
+# src/types.ts) and the API reference: polygon is "matic", optimism
+# "optimism", avalanche "avalanche", blast "blast", zora "zora".
+# arc (5042) and elysium (99901) have NO OpenSea slug -- they are
+# not on OpenSea -- so they stay absent here; those chains simply
+# have no OpenSea fallback, same as before this release. Do NOT add
+# entries from this map into OPENSEA_LISTING_CHAINS: that dict is
+# the conduit-gated one, and a read slug is not a verified conduit.
+OPENSEA_API_CHAINS = {
+    "ethereum": {"opensea_api_chain": "ethereum"},
+    "base": {"opensea_api_chain": "base"},
+    "arbitrum": {"opensea_api_chain": "arbitrum"},
+    "ink": {"opensea_api_chain": "ink"},
+    "robinhood": {"opensea_api_chain": "robinhood"},
+    "hyperevm": {"opensea_api_chain": "hyperevm"},
+    "optimism": {"opensea_api_chain": "optimism"},
+    "polygon": {"opensea_api_chain": "matic"},
+    "blast": {"opensea_api_chain": "blast"},
+    "zora": {"opensea_api_chain": "zora"},
+    "avalanche": {"opensea_api_chain": "avalanche"},
+    # (v2.36.0) BNB Chain: OpenSea launched BNB Chain support
+    # 2026-12-11; the API's chain identifier is "bsc" (confirmed
+    # 2026-12-11 against OpenSea REST v2 chain enum references --
+    # contracts[0].chain values include "bsc" for BNB Chain, same
+    # style as polygon's "matic" above). Read-only slug only: BSC
+    # is deliberately NOT in OPENSEA_LISTING_CHAINS, its Seaport
+    # conduit address has not been verified, so auto-sell stays
+    # unsupported on BSC until it is.
+    "bsc": {"opensea_api_chain": "bsc"},
 }
 
 # Default mint function selector: mint(uint256) -> 0xa0712d68.

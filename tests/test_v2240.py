@@ -164,7 +164,11 @@ CALLS = []
 
 
 def make_mint_tx_dict_ns():
-    ns = {"Web3": FakeWeb3Static, "CHAINS": {"base": {"chain_id": 8453}}}
+    # (v2.35.1) _mint_tx_dict's estimate branch now reads the
+    # module-level LIVE_SEND_GAS_FLOOR, so the lifted namespace
+    # must provide it -- same value as the module constant.
+    ns = {"Web3": FakeWeb3Static, "CHAINS": {"base": {"chain_id": 8453}},
+          "LIVE_SEND_GAS_FLOOR": 300000}
 
     def fake_wallet_snapshot_batch(w3, chain_key, addrs, attempt=0,
                                    tip_override_wei=None):

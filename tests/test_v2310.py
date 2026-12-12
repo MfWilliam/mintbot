@@ -145,7 +145,7 @@ def make_copy_ns(preflight_result=None, arm_result=None,
     # the placeholder.
     _onchain_price_wei = (preflight_result or {}).get("onchain_price_wei", 0)
 
-    async def fake_arm_job(app, job, chat_id):
+    async def fake_arm_job(app, job, chat_id, preflight_cache=None):
         price_wei = _onchain_price_wei
         job["id"] = 77
         job["price_wei"] = str(price_wei)
@@ -181,8 +181,17 @@ def make_copy_ns(preflight_result=None, arm_result=None,
         "Decimal": Decimal,
         "CHAINS": FAKE_CHAINS,
         "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+        "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
         "Web3": _FakeWeb3,
         "DEFAULT_MINT_SELECTOR": DEFAULT_MINT_SELECTOR,
+        "COPY_BATCH_MAX_QTY": 10,
+        "COPY_PREFLIGHT_CACHE_MAX_AGE_SECS": 2.0,
+        "COPY_TRIAL_SELECTORS": (("0xefd0cbf9", "mintPublic(uint256)"),
+                                 ("0x4e71d92d", "claim()"),
+                                 ("0x379607f5", "claim(uint256)"),
+                                 ("0xefef39a1", "purchase(uint256)"),
+                                 ("0x40c10f19", "mint(address,uint256)")),
+        "save_jobs": lambda: None,
         "OWNER_ID": OWNER_ID,
         "ZERO_ADDRESS": ZERO_ADDRESS,
         "InlineKeyboardMarkup": _FakeMarkup,
@@ -208,7 +217,12 @@ def make_copy_ns(preflight_result=None, arm_result=None,
          "_copy_is_bot_wallet", "_copy_add_wallet", "_copy_remove_wallet",
          "_copy_already_copied", "_copy_already_held", "_copy_record_copied",
          "_copy_record_skip", "_copylist_text", "_parse_mint_transfer_event",
-         "_copy_consider_candidate")
+         "_copy_consider_candidate",
+         "_copy_arm_lock", "_copy_entry_allows", "_copy_note_mint_seen",
+         "_copy_note_copy_fired", "_copy_already_alerted", "_copy_record_alert",
+         "_copy_record_outcome", "_copy_preflight_one",
+         "_copy_problems_mean_no_selector", "_copy_try_calldata_fallback",
+         "_copy_after_arm", "_copy_preflight_cache_fresh")
     ns["_sync_copy_durable_background"] = lambda: None
     ns["COPY_STATS_FILE"] = "/tmp/_unused_copy_test.json"
     ns["GITHUB_COPY_PATH"] = "mintbot_stats/copy.json"
@@ -217,6 +231,7 @@ def make_copy_ns(preflight_result=None, arm_result=None,
     ns["_copy_stats"] = ns["_copy_default"]()
     ns["_COPY_LOCK"] = threading.Lock()
     ns["_COPY_FAIL_STATE"] = {}
+    ns["_COPY_ARM_LOCKS"] = {}
     ns["_sent_messages"] = sent_messages
     ns["_armed_jobs"] = armed_jobs
     ns["_fake_app"] = _FakeApp()
@@ -489,12 +504,12 @@ check("the poller takes no fire-path lock by name (only its own "
 # ---------------------------------------------------------------
 # Part 12: version bump everywhere v2.30.0 was named
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.34.2",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
+check("User-Agent is MintBot/2.37.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.31.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.31.0", ns_v["_version"]() == "2.31.0")
-check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
+check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

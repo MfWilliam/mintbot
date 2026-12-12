@@ -1,4 +1,4 @@
-# MintBot v2.34.2 — your personal FCFS minting bot
+# MintBot v2.37.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -816,6 +816,246 @@ no other command was found missing one.
    button's placement or behaviour changed. Every new button carries the
    same owner-only gate its slash command already has. See `DELIVERY.md`
    for the exact test results and the full placement rationale.
+
+## What's new in v2.34.3
+
+**Leaders chain picker, plus two investigations, requested by Will via
+Malfoid.**
+
+1. **Leaders chain picker (Status screen).** The v2.34.2 Leaders button
+   always ran `/leaders` on ethereum with no way to pick another chain,
+   unlike the slash command (`/leaders [chain]`). Tapping Leaders now
+   opens a chain-picker screen first (one button per chain `/leaders`
+   can actually report on, i.e. every `OPENSEA_LISTING_CHAINS` member),
+   then runs the report for whichever chain was tapped. The picker
+   reuses the grid-of-buttons pattern already used elsewhere in the hub
+   for a "pick one of several things" screen (`_scr_wallets`'s wallet
+   grid, `_scr_copy`'s watched-wallet grid) -- not the guided `/mint`
+   flow's own chain picker, which is off-limits (tied to the
+   `ConversationHandler`'s own state machine). The final report still
+   calls `_leaders_text` -> `_leaders_report_text`, the exact function
+   `cmd_leaders` itself calls -- only the chain argument is new; no
+   report logic was touched. Gas is unchanged (same function, same
+   title, same output -- see `DELIVERY.md` for the regression proof).
+2. **Investigated: a Settings-button tap that drew no reply at all,
+   twice, self-recovering a few minutes later.** No live heartbeat log
+   exists for this incident, so this was a static/dynamic code
+   investigation, not a log replay. The Settings screen's own dispatch
+   branch does no I/O and cannot hang by itself; the floor-watcher
+   sub-menu v2.34.2 added to that screen was read end to end and found
+   robust (empty watchlist, malformed payload, and the owner-only gate
+   all checked, no gap found). No single, reproducible code bug was
+   confirmed as THE cause -- see `DELIVERY.md` for the full writeup,
+   including the most plausible contributing mechanism found (PTB's
+   default sequential update processing plus the per-chat `ui_busy`
+   lock's already-existing, totally silent drop path) and why it could
+   not be fully confirmed without a live reproduction. Two small,
+   local-print-only diagnostics now ship either way: the previously-
+   silent `ui_busy` drop now prints one line when it happens, and the
+   v2.34.1 heartbeat now also prints the last `ui:` callback handled
+   and how long ago, so a future recurrence is diagnosable live from
+   the France box console. Neither changes any button's behaviour.
+3. **Fixed: blank RPC latency on `/status` for Robinhood.** Both
+   Robinhood read RPCs have shown `read - send - block -` on every
+   check since v2.34.1. Root cause: `_rpc_probe` only ever sets the
+   latency/block fields on a *successful* probe, so an endpoint that
+   is probed but never once answers (consistent with the documented
+   `robinhood-rpc.publicnode.com` 403 the copy-log poller already
+   logs, and/or the official endpoint being unreachable for an
+   unconfirmed reason -- external causes this bot's code cannot fix;
+   no live RPC was contacted to re-verify, per this build's own rules)
+   stays blank forever, indistinguishable from "never probed yet."
+   `_rpc_health_lines` now says `unreachable` once an endpoint has
+   already failed enough to be flagged `failing` (the existing
+   `RPC_HEALTH_FAIL_LIMIT` threshold, not a new one), for every chain,
+   not just Robinhood. Display-only: no number is invented, and RPC
+   ranking/selection for a real read or broadcast is unchanged.
+4. No fire-path change, no new secret or RPC endpoint, no existing
+   button's placement or behaviour changed except Leaders' own picker
+   step above. See `DELIVERY.md` for the exact test results and the
+   full investigation writeups.
+
+## What's new in v2.34.8
+
+**Copy minting detects faster.** The OpenSea fallback poll for
+watched wallets ran once every 180 seconds, so the bot could be 3+
+minutes behind a mint that sold out in seconds (plus OpenSea's own
+indexing lag on top). It now polls every 30 seconds, and the
+per-wallet stagger is 5 seconds instead of 15 so the wallets still
+spread out inside the shorter cycle. The 429 backoff (120s) is
+unchanged: if OpenSea throttles the faster polling, the loop backs
+off and recovers instead of failing or spinning. The chain-log
+detector (5s per chain, primary since v2.33.0) is untouched, and so
+is everything the copy loop feeds into -- preflight, the free-only
+guard, and the auto-fire path are byte-identical.
+
+**Honest limit:** the faster poll narrows the bot-side delay, but
+detection is still bounded by OpenSea's own event indexing lag, so
+a mint that sells out in seconds can still be missed on the
+fallback path.
+
+## What's new in v2.34.7
+
+**Three live bugs from Will's 2026-12-08 `/status` + `/leaders`
+report, all verified against live data before building. Built
+directly by Malfoid (no AWS) at Will's request.**
+
+1. **`/leaders` floor currency fix.** The report labelled every
+   floor "ETH", but OpenSea quotes floors in the collection's
+   listing currency -- the-ape-den's "0.7 ETH" was really 0.69
+   USDG (~$0.70), while a 40-mint wallet worth ~$2 ranked below
+   it. Each floor now prints with its real currency and USD value,
+   and wallets rank by total USD floor value. A floor whose USD
+   value cannot be read ranks at $0 (unpriced, not necessarily
+   worthless) and the report says so. Same report shape, same
+   `/copy` hints, same LP filter; only the numbers and their units
+   changed.
+2. **`/status` RPC block numbers are live now.** The latency lines
+   showed a block from the last probe -- hours old (132,525,204
+   against a live tip of ~133,254,793) -- because `/status`
+   rendered the stored table without probing. `/status` now probes
+   fresh before rendering, and a block from a probe older than 10
+   minutes is shown as no data ("-") instead of a stale number,
+   the same never-invent-a-number rule as the v2.34.3
+   "unreachable" fix. Latency values and RPC ranking are
+   unchanged.
+3. **Gas guard stops spamming.** One guard run used to send one
+   Telegram message per wallet per chain -- up to 52 messages with
+   4 wallets on 13 chains (Will's screenshot: wallets 1-4 on
+   Polygon and Zora alone were 8 messages). One run now sends ONE
+   combined message listing every under-reserve pair, with the
+   same balance and reserve numbers. An identical summary is never
+   re-sent while the under-reserve set is unchanged. Reserve
+   calculation and guard logic are untouched.
+4. No fire-path change, no new secret or RPC endpoint, no existing
+   button's placement or behaviour changed. The floor watcher keeps
+   its old floor helper (its targets are set in native units), so
+   its comparison semantics are unchanged. See
+   `DELIVERY_v2.34.7.md` for the live evidence, the exact test
+   results, and the review notes.
+
+## What's new in v2.34.6
+
+**`/leaders` one-tap copy: the v2.34.5 report showed full addresses,
+but as plain text -- in Telegram Will had to long-press and drag to
+select one. The addresses are now `<code>` spans, so tapping one
+copies it. Built directly by Malfoid (no AWS) at Will's request.**
+
+1. **One-tap copy, both paths.** Each wallet address is a `<code>`
+   span -- on its own line AND in the `/copy` hint (the address
+   inside the hint is the copyable part; the command text itself is
+   unchanged). HTML was chosen over MarkdownV2: both hub send paths
+   already use `parse_mode="HTML"` with a plain fallback, and HTML
+   needs only `<`, `>` and `&` escaped. The report H()-escapes
+   everything else interpolated (chain name, slugs, failure reason),
+   so the markup cannot break.
+2. **Both send paths fixed separately.** v2.34.5 proved the hub and
+   slash paths disagree: the hub wrapped the report in
+   `<pre>{H(extra)}</pre>`, which would have rendered the `<code>`
+   tags as literal text, so the `leaderschain` branch now inserts
+   the report raw (`extra_html=True` on `_scr_status`); the slash
+   path sent no parse mode at all, so `cmd_leaders` now sends with
+   `parse_mode="HTML"` (and falls back to plain text if Telegram
+   rejects the markup). `_reply_long` forwards `parse_mode` to
+   every message part, not just the last.
+3. **Picker wording (v2.34.5 review finding 1).** The chain picker
+   no longer says "Top 5 wallets by free-mint profit, last 7 days"
+   -- it now reads "Top 5 mint wallets by recent activity", the
+   same honest wording as `/leaders` help.
+4. No fire-path change, no new secret or RPC endpoint, no existing
+   button's placement or behaviour changed. The "lookup failed" vs
+   empty distinction and the LP filter are unchanged. See
+   `DELIVERY_v2.34.6.md` for the parse-mode reasoning, the live
+   proof, and the exact test results.
+
+## What's new in v2.34.5
+
+**`/leaders` format fix: the report worked, but the addresses were
+truncated everywhere (including the `/copy` hint, which made it
+unusable), and the ranking was crowned by a 395 ETH Ramses V3
+liquidity position. Built directly by Malfoid (no AWS) at Will's
+request.**
+
+1. **Full addresses, copyable.** Each wallet now gets its own block
+   with the full `0x...` address on its own line, mint count, total
+   floor value, top collections, and a `/copy` hint carrying the full
+   address. The truncation was not in the report itself -- it was the
+   hub's `_ui_clean` shortening every address in the edited message.
+   The `leaderschain` branch now shortens only the status part and
+   sends the edit with `shorten=False` (the same precedent `_ui_send`
+   already has for copy addresses). The slash `/leaders` path never
+   shortened, so both paths now agree.
+2. **DeFi liquidity positions excluded from the ranking.** Verified
+   live against the real feed (2026-12-07): the mint feed carries
+   Uniswap V3/V4 positions, Ramses V3 non-fungible positions,
+   Slipstream V3 deposits, and per-pool position collections (Rocket
+   Markets, Aquaspace). Their "floors" are liquidity values, not
+   collectible prices. `_is_lp_position_collection` filters them by
+   slug pattern (versioned `v3`/`v4` + position/deposit, per-pool
+   `position(s)-<digits>` suffixes) plus three verified position-
+   manager contracts (Uniswap V3, Slipstream V3, Ramses V3). The
+   filter is deliberately narrow: "position" alone is not enough --
+   `up-position-nft` stays in the ranking because nothing about it
+   proves it is a liquidity position. The report says how many
+   position mints were excluded, so the exclusion is visible.
+3. **Wording tidy-up (v2.34.4 review findings 1-2).** Rows and the
+   empty line now say "mint(s)" / "No mints found", not "free
+   mint(s)" -- the feed cannot prove a mint was free. The hub title
+   drops the "last 7 days" claim for the same reason the report
+   already did. The "lookup failed" vs empty distinction is
+   unchanged.
+4. No fire-path change, no new secret or RPC endpoint, no existing
+   button's placement or behaviour changed. See
+   `DELIVERY_v2.34.5.md` for the live probe numbers and the exact
+   test results.
+
+## What's new in v2.34.4
+
+**`/leaders` fixed: it returned "No free mints found" on every chain
+while free mints were visibly happening (Mintgo.fun lists several on
+Robinhood right now). Built directly by Malfoid (no AWS) at Will's
+request.**
+
+1. **Root cause, verified live against the real OpenSea feed
+   (2026-12-07), not guessed.** Two compounding bugs, both in the
+   v2.34.0 assumptions about `GET /events`:
+   - `chain` is NOT a query param of that endpoint (the docs list
+     only `after`/`before`/`event_type`/`limit`/`next`, and one live
+     page returns six chains mixed), so the bot's chain filter was
+     silently ignored and every scan read the global feed.
+   - A mint event's `from_address` is the minter (== `to_address`),
+     never the zero address, so `_parse_global_mint_event`'s
+     zero-address rule rejected every single event and the ranking
+     was always empty. The API's own marker is `transfer_type` ==
+     `"mint"`, which the parser now accepts.
+2. **The fix.** `_parse_global_mint_event` accepts
+   `transfer_type == "mint"` (zero-address rule kept as a fallback);
+   `_opensea_mint_events_for_chain` now filters by chain
+   client-side on each event's `"chain"` field and returns the
+   scanned count alongside the events. The `chain=` query param is
+   still sent (harmless; the server ignores it).
+3. **A failed lookup now says so.** `_leaders_report_text` returns
+   "Leaders lookup failed on \<chain\>: \<reason\>" when the OpenSea
+   call fails, instead of degrading to the "no free mints found"
+   line. That line is now reserved for a lookup that genuinely
+   succeeded and returned zero matching mints, and it says exactly
+   how many mint events were scanned. The success header does the
+   same ("from N mint events on \<chain\> (scanned M recent mint
+   events)").
+4. **Honest coverage limit, disclosed not hidden.** The global mint
+   feed runs ~4-5 events/second, so a 10-page scan covers only the
+   most recent ~2 minutes -- NOT a 7-day census, whatever the
+   `after` timestamp says. A true 7-day chain-wide census would need
+   ~3M events (~60,000 pages) and is not feasible from this endpoint
+   inside a Telegram command. The report now states what was actually
+   scanned instead of claiming "last 7 days". Also disclosed:
+   transfer events carry no `payment` field, so the feed cannot
+   prove a mint was free -- paid mints may appear in the ranking.
+   See `DELIVERY_v2.34.4.md` for the live probe numbers and the
+   full writeup.
+5. No fire-path change, no new secret or RPC endpoint, no existing
+   button's placement or behaviour changed. The Leaders picker is
+   untouched. See `DELIVERY_v2.34.4.md` for the exact test results.
 
 ## What's new in v2.29.0
 

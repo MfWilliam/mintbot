@@ -406,6 +406,8 @@ lift(scan_ns, "TRANSFER_TOPIC0", "TRANSFER_SINGLE_TOPIC0",
     "TRANSFER_BATCH_TOPIC0", "ZERO_ADDRESS_TOPIC", "_addr_to_topic",
     "_normalize_log", "_parse_erc721_mint_log",
     "_parse_erc1155_single_mint_log", "_parse_erc1155_batch_mint_logs",
+    "_copy_verify_transfer_ins", "COPY_TRANSFERIN_VERIFY_MAX",
+    "COPY_MINT_LOOKBACK_BLOCKS",
     "_copy_log_scan_chain_sync")
 
 
@@ -461,7 +463,7 @@ def make_once_ns(scan_result=None, wallets=None, preflight_result=None,
     armed_jobs = []
     onchain_price_wei = (preflight_result or {}).get("onchain_price_wei", 0)
 
-    async def fake_arm_job(app, job, chat_id):
+    async def fake_arm_job(app, job, chat_id, preflight_cache=None):
         price_wei = onchain_price_wei
         job["id"] = len(armed_jobs) + 1
         job["price_wei"] = str(price_wei)
@@ -508,7 +510,16 @@ def make_once_ns(scan_result=None, wallets=None, preflight_result=None,
         "timezone": __import__("datetime").timezone,
         "Decimal": Decimal,
         "CHAINS": FAKE_CHAINS, "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+        "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
         "Web3": _FakeWeb3, "DEFAULT_MINT_SELECTOR": DEFAULT_MINT_SELECTOR,
+        "COPY_BATCH_MAX_QTY": 10,
+        "COPY_PREFLIGHT_CACHE_MAX_AGE_SECS": 2.0,
+        "COPY_TRIAL_SELECTORS": (("0xefd0cbf9", "mintPublic(uint256)"),
+                                 ("0x4e71d92d", "claim()"),
+                                 ("0x379607f5", "claim(uint256)"),
+                                 ("0xefef39a1", "purchase(uint256)"),
+                                 ("0x40c10f19", "mint(address,uint256)")),
+        "save_jobs": lambda: None,
         "OWNER_ID": OWNER_ID, "ZERO_ADDRESS": ZERO_ADDRESS,
         "_redact_urls_in_text": lambda t: t,
         "_github_configured": lambda: False, "_github_get_copy": lambda: None,
@@ -525,12 +536,19 @@ def make_once_ns(scan_result=None, wallets=None, preflight_result=None,
         "_copy_is_bot_wallet", "_copy_already_copied", "_copy_already_held",
         "_copy_record_copied", "_copy_record_skip", "_copy_consider_candidate",
         "_copy_log_last_block", "_copy_log_set_last_block",
-        "_copy_log_poll_chain_once")
+        "_copy_log_poll_chain_once", "_copy_record_log_gap",
+        "_copy_arm_lock", "_copy_entry_allows", "_copy_note_mint_seen",
+        "_copy_note_copy_fired", "_copy_already_alerted", "_copy_record_alert",
+        "_copy_record_outcome", "_copy_preflight_one",
+        "_copy_problems_mean_no_selector", "_copy_try_calldata_fallback",
+        "_copy_after_arm", "_copy_preflight_cache_fresh")
     ns["_sync_copy_durable_background"] = lambda: None
     ns["COPY_STATS_FILE"] = "/tmp/_unused_v2330_once.json"
     ns["COPY_LOG_MAX_RANGE_BLOCKS"] = 2000
+    ns["COPY_LOG_MIN_RANGE_BLOCKS"] = 100
     ns["_copy_stats"] = ns["_copy_default"]()
     ns["_COPY_LOCK"] = threading.Lock()
+    ns["_COPY_ARM_LOCKS"] = {}
     if scan_result is not None:
         ns["_copy_log_scan_chain_sync"] = lambda ck, wl, fb, tb: scan_result
     else:
@@ -623,6 +641,7 @@ check("across every scenario above that must stay silent (empty "
 copylist_ns = {
     "Web3": _FakeWeb3, "CHAINS": FAKE_CHAINS,
     "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
+    "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "_short_addr": lambda a: (a or "?")[:10],
     "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
     "_github_configured": lambda: False,
@@ -630,7 +649,7 @@ copylist_ns = {
 }
 lift(copylist_ns, "_copylist_text", "_copy_log_fallback_active")
 copylist_ns["_copy_stats"] = {"watchlist": {}, "copied": [], "skips": [],
-                              "log_chains": {}}
+                              "alerts": [], "log_chains": {}, "log_gaps": {}}
 copylist_ns["_COPY_LOG_FAIL_STATE"] = {}
 
 empty_text = copylist_ns["_copylist_text"]()
@@ -653,12 +672,12 @@ check("/copylist names a chain with no OpenSea fallback (added in "
 # =================================================================
 # PART 8 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.34.2",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
+check("User-Agent is MintBot/2.37.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.0", ns_v["_version"]() == "2.33.0")
-check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
+check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
 
 check("no new file: copy.json is still the one file this feature "
       "writes (COPY_STATS_FILE / GITHUB_COPY_PATH are unchanged "
@@ -709,9 +728,9 @@ check("_copy_consider_candidate itself (the decision tree) was NOT "
 
 check("the v2.31.0 OpenSea poller is UNCHANGED and stays as the "
       "fallback -- _copy_poll_loop, _copy_poll_one_wallet and "
-      "COPY_POLL_INTERVAL_SECS (180s) are all still present",
+      "COPY_POLL_INTERVAL_SECS (30s, v2.34.8) are all still present",
       "_copy_poll_loop" in F and "_copy_poll_one_wallet" in F
-      and "COPY_POLL_INTERVAL_SECS = 180" in SRC)
+      and "COPY_POLL_INTERVAL_SECS = 30" in SRC)
 check("the OpenSea poller's own function body was not rewritten to "
       "know about the new log poller",
       "_copy_log_" not in seg("_copy_poll_loop")
@@ -731,23 +750,23 @@ check("_rearm starts one chain-log task PER entry in CHAINS (13 in "
       "for _lci, _lck in enumerate(CHAINS):" in seg("_rearm")
       and "_copy_log_poll_chain_loop(app, _lck, _lc_stagger)" in seg("_rearm")
       and "_lc_stagger = (COPY_LOG_POLL_SECS / _n_log_chains) * _lci" in seg("_rearm"))
-check("chains.py still has exactly 13 chains (all 13 are covered "
-      "by the log poller, not a subset)",
-      len(REAL_CHAINS) == 13)
-check("the six OpenSea-indexed chains are a SUBSET of the 13 -- "
+check("chains.py still has exactly 14 chains (all 14 are covered "
+      "by the log poller, not a subset; bsc added v2.36.0)",
+      len(REAL_CHAINS) == 14)
+check("the six OpenSea-indexed chains are a SUBSET of the 14 -- "
       "the other seven (including Elysium) have no OpenSea "
       "fallback, which is exactly the gap chain logs close",
       set(REAL_OPENSEA_LISTING_CHAINS) <= set(REAL_CHAINS)
       and len(REAL_OPENSEA_LISTING_CHAINS) < len(REAL_CHAINS)
       and "elysium" in REAL_CHAINS and "elysium" not in REAL_OPENSEA_LISTING_CHAINS)
 
-check("copy.json's default shape grew by exactly two keys "
-      "(log_chains, log_range_blocks) -- watchlist/copied/skips are unchanged",
+check("copy.json's default shape grew by exactly four keys "
+      "(log_chains, log_range_blocks, alerts, log_gaps) -- watchlist/copied/skips are unchanged",
       # The literal is split across two lines in mintbot.py
       # (_copy_default's return), so match it in two fragments:
       # the exact start and the exact end of the dict.
       '{"watchlist": {}, "copied": [], "skips": [], "log_chains": {},' in SRC
-      and '"log_range_blocks": {}}' in SRC)
+      and '"log_range_blocks": {}, "alerts": [], "log_gaps": {}}' in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

@@ -181,8 +181,9 @@ check("the 6 pre-existing chains are all still there too (nothing "
       "removed)",
       all(k in CHAINS for k in
           ("robinhood", "base", "arbitrum", "hyperevm", "ethereum", "ink")))
-check("CHAINS now has exactly 13 entries (6 existing + 7 new)",
-      len(CHAINS) == 13)
+check("CHAINS now has exactly 14 entries (6 existing + 7 new "
+      "+ bsc in v2.36.0)",
+      len(CHAINS) == 14)
 
 for k, expected_id in EXPECTED_CHAIN_IDS.items():
     check(f"{k}'s chain_id matches its official docs ({expected_id})",
@@ -626,12 +627,12 @@ check("no new launchpad needed, and none was given, a new secret "
 # =================================================================
 # Hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.34.2",
-      'MINTBOT_USER_AGENT = "MintBot/2.34.2"' in SRC)
+check("User-Agent is MintBot/2.37.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.0", ns_v["_version"]() == "2.33.0")
-check("the header names v2.34.2", "MintBot v2.34.2" in SRC)
+check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
 
 fire_path_markers = ("_fire_wallet_cycle", "build_and_send",
                      "_presign_public_wallets", "send_nft(")
