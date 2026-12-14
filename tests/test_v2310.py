@@ -196,7 +196,7 @@ def make_copy_ns(preflight_result=None, arm_result=None,
         "ZERO_ADDRESS": ZERO_ADDRESS,
         "InlineKeyboardMarkup": _FakeMarkup,
         "_btn": _btn_stub,
-        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
+        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, "_copy_contract_block": lambda chain, contract, now_ts=None: (False, "", 0), "_copy_note_suppressed": lambda chain, contract: None, "_copy_note_contract_attempt": lambda *a, **k: None, "_copy_selected_wallets": lambda all_wallets=None: list(all_wallets or []), "_copy_funding_filter": lambda w3, chain, wallets, all_wallets=None: (list(wallets), [], 0, ""), "_copy_failure_message_allowed": lambda *a, **k: True, "_copy_unfunded_text": lambda *a, **k: "unfunded", "_copy_selection_line": lambda all_wallets=None: "Copy wallets: all", "_copy_guard_state": lambda: {"cooldown_hours": 6, "recent": {}, "muted": [], "fail_seen": {}}, "wallet_label": lambda wallets, w: "wallet 1",
         "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
         "_redact_urls_in_text": lambda t: t,
         "_github_configured": lambda: False,
@@ -504,12 +504,12 @@ check("the poller takes no fire-path lock by name (only its own "
 # ---------------------------------------------------------------
 # Part 12: version bump everywhere v2.30.0 was named
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.38.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
+check("User-Agent is MintBot/2.40.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.31.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.31.0", ns_v["_version"]() == "2.31.0")
-check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
+check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

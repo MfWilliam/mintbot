@@ -526,9 +526,9 @@ check("the LP filter and the ranker are never called from the fire "
       "_is_lp_position_collection" not in seg("arm_job")
       and "_is_lp_position_collection" not in seg("run_job"))
 
-check("User-Agent is MintBot/2.38.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
+check("User-Agent is MintBot/2.40.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

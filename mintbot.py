@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.38.0 - a personal FCFS minting bot.
+MintBot v2.40.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2346,7 +2346,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.38.0"
+MINTBOT_USER_AGENT = "MintBot/2.40.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -7206,7 +7206,9 @@ async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # so they have no OpenSea fallback; v2.36.0 added bsc); the
 # chain-log detector below covers all fourteen chains in CHAINS.
 _copy_stats = {"watchlist": {}, "copied": [], "skips": [], "log_chains": {},
-               "log_range_blocks": {}, "alerts": [], "log_gaps": {}}
+               "log_range_blocks": {}, "alerts": [], "log_gaps": {},
+               "sell_alerts": {"enabled": True, "seen": [], "muted": [],
+                               "after": {}}}
 _COPY_LOCK = threading.Lock()
 COPY_STATS_FILE = os.path.join(_JOBS_DIR, "copy.json")
 # Deliberately NOT an env-configurable path (same reasoning as
@@ -7295,7 +7297,23 @@ def _copy_default():
     # (v2.33.1) log_range_blocks added alongside log_chains: the
     # per-chain adaptive scan range (see _copy_log_range_blocks).
     return {"watchlist": {}, "copied": [], "skips": [], "log_chains": {},
-            "log_range_blocks": {}, "alerts": [], "log_gaps": {}}
+            "log_range_blocks": {}, "alerts": [], "log_gaps": {},
+            # (v2.39.0) Copy-sell alerts: on by default (owner asked
+            # for them), dedupe keys, muted collections, per-wallet
+            # event cursors. Optional in old copy.json files.
+            "sell_alerts": {"enabled": True, "seen": [], "muted": [],
+                            "after": {}},
+            # (v2.40.0) Which of the owner's OWN wallets copy mints
+            # fire from. None = every wallet (the old behaviour,
+            # and what old copy.json files get); a list = exactly
+            # those addresses (lowercase), possibly empty = copy
+            # firing paused by selection. copy_guard is the
+            # anti-spam state: per-(chain, contract) cooldown
+            # claims, owner-muted collections, and collapsed
+            # failure-message stamps. Optional in old files.
+            "copy_wallets": None,
+            "copy_guard": {"cooldown_hours": 6, "recent": {},
+                           "muted": [], "fail_seen": {}}}
 
 
 def load_copy_stats():
@@ -7308,7 +7326,8 @@ def load_copy_stats():
             with open(COPY_STATS_FILE) as f:
                 loaded = json.load(f)
             for k in ("watchlist", "copied", "skips", "log_chains",
-                      "log_range_blocks", "alerts", "log_gaps"):
+                      "log_range_blocks", "alerts", "log_gaps",
+                      "sell_alerts", "copy_wallets", "copy_guard"):
                 loaded.setdefault(k, _copy_default()[k])
             _copy_stats = loaded
             return
@@ -7320,7 +7339,8 @@ def load_copy_stats():
         _sha, data = remote
         if isinstance(data, dict):
             for k in ("watchlist", "copied", "skips", "log_chains",
-                      "log_range_blocks", "alerts", "log_gaps"):
+                      "log_range_blocks", "alerts", "log_gaps",
+                      "sell_alerts", "copy_wallets", "copy_guard"):
                 data.setdefault(k, _copy_default()[k])
             _copy_stats = data
             try:
@@ -7525,6 +7545,328 @@ def _copy_remove_wallet(address):
     _COPY_FAIL_STATE.pop(low, None)
     _sync_copy_durable_background()
     return True, f"Stopped watching {_copy_label(removed.get('address') or address, removed)}. Tap Add wallet to replace it."
+
+
+
+# ---- v2.40.0: choose copy wallets + anti-spam guard --------------------
+# Live pain 2026-12-14: copy jobs #130-#132 fired from all 4 wallets,
+# every one insufficient-funds on Robinhood, and the same drop kept
+# re-firing (bot fleets mint one contract over and over; a failed
+# copy's dedup record is removed, so nothing stopped the next try).
+# Buttons are the primary path (Copy mint -> Copy wallets / muted
+# list / cooldown); /copywallets is only a typed fallback. Nothing
+# here polls or touches the fire path: selection + guard are checked
+# pre-arm in _copy_consider_candidate, failure collapse only decides
+# whether a finished copy job's result message is sent.
+COPY_COOLDOWN_CHOICES_HOURS = (1, 6, 24)
+COPY_GUARD_KEEP_SECS = 7 * 24 * 3600
+COPY_FUND_CACHE_SECS = 30
+_COPY_FUND_CACHE = {}
+
+
+def _copy_guard_state():
+    """Live copy_guard dict, shape-repaired. Caller holds _COPY_LOCK
+    when mutating. Never raises."""
+    st = _copy_stats.get("copy_guard")
+    if not isinstance(st, dict):
+        st = {}
+        _copy_stats["copy_guard"] = st
+    if st.get("cooldown_hours") not in COPY_COOLDOWN_CHOICES_HOURS:
+        st["cooldown_hours"] = 6
+    for k, v in (("recent", {}), ("muted", []), ("fail_seen", {})):
+        if not isinstance(st.get(k), type(v)):
+            st[k] = v
+    return st
+
+
+def _copy_cooldown_secs():
+    with _COPY_LOCK:
+        return int(_copy_guard_state()["cooldown_hours"]) * 3600
+
+
+def _copy_set_cooldown_hours(hours):
+    """Set the per-contract copy cooldown (button cycles 1/6/24h)."""
+    if hours not in COPY_COOLDOWN_CHOICES_HOURS:
+        return False
+    with _COPY_LOCK:
+        _copy_guard_state()["cooldown_hours"] = int(hours)
+        save_copy_stats_local()
+    _sync_copy_durable_background()
+    return True
+
+
+def _copy_contract_key(chain, contract):
+    return f"{chain}|{(contract or '').lower()}"
+
+
+def _copy_selected_addresses():
+    """None = every wallet (old behaviour); else the exact lowercase
+    address list the owner picked (possibly empty)."""
+    sel = _copy_stats.get("copy_wallets")
+    if sel is None:
+        return None
+    return [str(a).lower() for a in sel if a]
+
+
+def _copy_selected_wallets(all_wallets=None):
+    """The owner's wallets copy mints may fire from, in wallet
+    order. A stored address that no longer exists is dropped, never
+    invented. Never raises."""
+    try:
+        wallets = list(all_wallets if all_wallets is not None
+                       else load_wallets())
+    except Exception:
+        return []
+    sel = _copy_selected_addresses()
+    if sel is None:
+        return wallets
+    want = set(sel)
+    return [w for w in wallets if w["address"].lower() in want]
+
+
+def _copy_set_selected(addresses):
+    """Persist the copy-wallet selection. None = all wallets
+    (including any added later); a list = exactly those. Selecting
+    every current wallet stores None, so the common case stays the
+    old behaviour. Returns the stored value."""
+    if addresses is None:
+        stored = None
+    else:
+        stored = sorted({str(a).lower() for a in addresses if a})
+        try:
+            every = {w["address"].lower() for w in load_wallets()}
+        except Exception:
+            every = set()
+        if every and set(stored) == every:
+            stored = None
+    with _COPY_LOCK:
+        _copy_stats["copy_wallets"] = stored
+        save_copy_stats_local()
+    _sync_copy_durable_background()
+    return stored
+
+
+def _copy_toggle_selected_wallet(address, all_wallets=None):
+    """Flip one wallet in/out of the copy selection (button path).
+    Starting from 'all', toggling one off materialises the rest."""
+    wallets = list(all_wallets if all_wallets is not None
+                   else load_wallets())
+    addr = str(address or "").lower()
+    sel = _copy_selected_addresses()
+    current = ({w["address"].lower() for w in wallets}
+               if sel is None else set(sel))
+    if addr in current:
+        current.discard(addr)
+    else:
+        current.add(addr)
+    return _copy_set_selected(sorted(current))
+
+
+def _copy_selection_line(all_wallets=None):
+    """One line naming which wallets copy mints use. Pure-ish."""
+    wallets = list(all_wallets if all_wallets is not None
+                   else load_wallets())
+    sel = _copy_selected_addresses()
+    if sel is None:
+        return f"Copy wallets: all {len(wallets)}"
+    picked = _copy_selected_wallets(wallets)
+    if not picked:
+        return "Copy wallets: none selected (copy firing paused)"
+    names = ", ".join(wallet_label(wallets, w) for w in picked)
+    return f"Copy wallets: {names} ({len(picked)}/{len(wallets)})"
+
+
+def _copy_contract_muted(chain, contract):
+    key = _copy_contract_key(chain, contract)
+    with _COPY_LOCK:
+        return any(_copy_contract_key(m.get("chain"), m.get("contract"))
+                   == key for m in _copy_guard_state()["muted"]
+                   if isinstance(m, dict))
+
+
+def _copy_mute_contract(chain, contract, name=None):
+    """Mute a collection for copy minting until unmuted (button on
+    the copy result / Copy screen). Idempotent."""
+    if not chain or not contract:
+        return False
+    with _COPY_LOCK:
+        st = _copy_guard_state()
+        key = _copy_contract_key(chain, contract)
+        if not any(_copy_contract_key(m.get("chain"), m.get("contract"))
+                   == key for m in st["muted"] if isinstance(m, dict)):
+            st["muted"].append({"chain": chain,
+                                "contract": str(contract).lower(),
+                                "name": name,
+                                "at": int(time.time())})
+            save_copy_stats_local()
+    _sync_copy_durable_background()
+    return True
+
+
+def _copy_unmute_contract(chain, contract):
+    key = _copy_contract_key(chain, contract)
+    with _COPY_LOCK:
+        st = _copy_guard_state()
+        before = len(st["muted"])
+        st["muted"] = [m for m in st["muted"]
+                       if not isinstance(m, dict)
+                       or _copy_contract_key(m.get("chain"),
+                                             m.get("contract")) != key]
+        changed = len(st["muted"]) != before
+        if changed:
+            save_copy_stats_local()
+    if changed:
+        _sync_copy_durable_background()
+    return changed
+
+
+def _copy_muted_contracts():
+    with _COPY_LOCK:
+        return [dict(m) for m in _copy_guard_state()["muted"]
+                if isinstance(m, dict)]
+
+
+def _copy_contract_block(chain, contract, now_ts=None):
+    """(blocked, reason, remaining_secs): is another automatic copy
+    of this contract suppressed right now -- muted, or inside the
+    cooldown from the last copy attempt (armed, parked, unfunded or
+    failed: a failure must not reopen the spam door). Mint more and
+    Re-arm are manual and never consult this. Never raises."""
+    try:
+        now = int(now_ts if now_ts is not None else time.time())
+        if _copy_contract_muted(chain, contract):
+            return True, "muted", None
+        key = _copy_contract_key(chain, contract)
+        with _COPY_LOCK:
+            rec = _copy_guard_state()["recent"].get(key) or {}
+        at = int(rec.get("at") or 0)
+        remaining = at + _copy_cooldown_secs() - now
+        if at and remaining > 0:
+            return True, "cooldown", remaining
+        return False, "", 0
+    except Exception:
+        return False, "", 0
+
+
+def _copy_note_contract_attempt(chain, contract, job_id=None,
+                                watched=None, outcome="armed",
+                                now_ts=None):
+    """Claim the cooldown for this contract. Called when a copy job
+    arms/parks and when an attempt dies pre-arm (unfunded, preflight
+    or arm failure), so repeats collapse for the cooldown window
+    instead of re-firing. Prunes week-old claims. Never raises."""
+    try:
+        now = int(now_ts if now_ts is not None else time.time())
+        key = _copy_contract_key(chain, contract)
+        with _COPY_LOCK:
+            st = _copy_guard_state()
+            st["recent"][key] = {"at": now, "job_id": job_id,
+                                 "watched": watched,
+                                 "outcome": outcome,
+                                 "suppressed": 0}
+            for k in [k for k, v in st["recent"].items()
+                      if now - int((v or {}).get("at") or 0)
+                      > COPY_GUARD_KEEP_SECS]:
+                del st["recent"][k]
+            save_copy_stats_local()
+    except Exception as e:
+        print(f"[copy] could not note contract attempt: {e}",
+              flush=True)
+        return
+    _sync_copy_durable_background()
+
+
+def _copy_note_suppressed(chain, contract):
+    """Count a suppressed repeat (shown on the Copy screen). Local
+    save only -- a hundred repeats must not mean a hundred durable
+    syncs. Never raises."""
+    try:
+        key = _copy_contract_key(chain, contract)
+        with _COPY_LOCK:
+            rec = _copy_guard_state()["recent"].get(key)
+            if isinstance(rec, dict):
+                rec["suppressed"] = int(rec.get("suppressed") or 0) + 1
+                save_copy_stats_local()
+    except Exception:
+        pass
+
+
+def _copy_failure_message_allowed(chain, contract, reason,
+                                  now_ts=None):
+    """Failure-message collapse: the first failure for a
+    (chain, contract, reason) inside the cooldown window messages;
+    repeats inside the window do not. Records the stamp when
+    allowed. Successes never call this. Never raises (a bookkeeping
+    miss lets the message through)."""
+    try:
+        now = int(now_ts if now_ts is not None else time.time())
+        key = (_copy_contract_key(chain, contract)
+               + "|" + str(reason or "failed").strip().lower()[:80])
+        window = _copy_cooldown_secs()
+        with _COPY_LOCK:
+            st = _copy_guard_state()
+            last = int(st["fail_seen"].get(key) or 0)
+            if last and now - last < window:
+                return False
+            st["fail_seen"][key] = now
+            for k in [k for k, v in st["fail_seen"].items()
+                      if now - int(v or 0) > COPY_GUARD_KEEP_SECS]:
+                del st["fail_seen"][k]
+            save_copy_stats_local()
+        _sync_copy_durable_background()
+        return True
+    except Exception:
+        return True
+
+
+def _copy_funding_filter(w3, chain, wallets, all_wallets=None):
+    """Split selected copy wallets into (funded, unfunded_labels,
+    needed_wei, note) against the pre-signed gas ceiling
+    (funding_check's floor: PRESIGN_GAS_LIMIT x ceiling, price 0 --
+    a paid copy parks for confirm, so gas is the fire-now cost).
+    Balance-unknown wallets count as funded (never block on a failed
+    read); a wholly failed check returns everyone funded with the
+    note set. Cached 30s per (chain, wallet set) so a burst of
+    candidates costs one balance read. Sync: call in a thread."""
+    wallets = list(wallets or [])
+    if not wallets:
+        return [], [], 0, ""
+    all_wallets = list(all_wallets or wallets)
+    cache_key = (chain, tuple(w["address"].lower() for w in wallets))
+    now = time.monotonic()
+    hit = _COPY_FUND_CACHE.get(cache_key)
+    if hit and now - hit[0] < COPY_FUND_CACHE_SECS:
+        short_addrs, needed, note = hit[1], hit[2], hit[3]
+    else:
+        short, lines, note = funding_check(
+            w3, chain, [(w, 0) for w in wallets])
+        short_addrs = {w["address"].lower() for w, _bal, _n in short}
+        needed = max([int(n) for _w, _bal, n in lines] or [0])
+        _COPY_FUND_CACHE[cache_key] = (now, short_addrs, needed, note)
+    if note:
+        return wallets, [], needed, note
+    funded = [w for w in wallets
+              if w["address"].lower() not in short_addrs]
+    unfunded = [wallet_label(all_wallets, w) for w in wallets
+                if w["address"].lower() in short_addrs]
+    return funded, unfunded, needed, ""
+
+
+def _copy_unfunded_text(chain, contract, watched, selected_labels,
+                        needed_wei):
+    """The ONE concise message when no selected copy wallet can
+    cover gas on this chain -- replacing the old per-wallet
+    insufficient-funds failure spam. Pure."""
+    cfg = CHAINS.get(chain) or {}
+    need = Web3.from_wei(int(needed_wei or 0), "ether")
+    return (f"👯 Copy skipped: {_copy_label(watched)} minted "
+            f"{_short_addr(contract)} on {cfg.get('name', chain)}, but "
+            f"none of your copy wallets ({', '.join(selected_labels)}) "
+            f"can cover gas there (needs about {need} "
+            f"{cfg.get('symbol', 'ETH')} each). Fund one, or pick "
+            f"different copy wallets on the Copy mint screen. "
+            f"Repeats of this drop stay quiet for "
+            f"{_copy_cooldown_secs() // 3600}h.")
 
 
 # ---- v2.38.0: copy wallet names + on-demand activity -------------------
@@ -7774,6 +8116,514 @@ def _copy_refresh_activity_sync(only_low=None):
     return "\n".join(lines)
 
 
+# ---- v2.39.0: copy-sell alerts -----------------------------------------
+# Owner request 2026-12-14: alert when a copied wallet lists or sells
+# something he also holds -- the exit signal from someone he copies.
+# Holdings-matched only (their other sales are spam), buttons first:
+# List mine / Mute collection / Dismiss on every alert, toggle on the
+# Copy screen, /copysell only as a typed fallback. Polling is one
+# low-frequency pass (5 min) over watched wallets x chains he holds
+# on, in a thread, quiet during mint windows; the mint/copy fire
+# path is never touched and nothing is ever listed without his tap
+# at a price he saw or typed.
+COPY_SELL_POLL_SECS = 300        # one pass every 5 minutes
+COPY_SELL_FIRST_DELAY_SECS = 60  # first pass 1 min after start
+COPY_SELL_SEEN_MAX = 500         # dedupe keys kept in copy.json
+COPY_SELL_MAX_PER_PASS = 5       # alert messages per pass, rest counted
+COPY_SELL_FIRST_LOOKBACK_SECS = 3600  # first pass: last hour only
+
+
+def _copy_sell_state():
+    """The sell_alerts dict, created with defaults when an old
+    copy.json (or a hand-edited one) lacks it. Caller holds
+    _COPY_LOCK when mutating."""
+    st = _copy_stats.get("sell_alerts")
+    if not isinstance(st, dict):
+        st = {"enabled": True, "seen": [], "muted": [], "after": {}}
+        _copy_stats["sell_alerts"] = st
+    st.setdefault("enabled", True)
+    st.setdefault("seen", [])
+    st.setdefault("muted", [])
+    st.setdefault("after", {})
+    return st
+
+
+def _copy_sell_alerts_enabled():
+    with _COPY_LOCK:
+        return bool(_copy_sell_state().get("enabled", True))
+
+
+def _copy_sell_set_enabled(enabled):
+    """Toggle copy-sell alerts (Copy screen button / /copysell).
+    Returns the owner-facing message."""
+    with _COPY_LOCK:
+        _copy_sell_state()["enabled"] = bool(enabled)
+        save_copy_stats_local()
+    _sync_copy_durable_background()
+    if enabled:
+        return ("Copy-sell alerts ON. I'll ping when a copied wallet "
+                "lists or sells a collection your mint wallets hold "
+                "(checked every 5 minutes, quiet during mints).")
+    return "Copy-sell alerts OFF. No sell-side polling while off."
+
+
+def _copy_sell_mute_key(chain, contract):
+    return f"{chain}:{(contract or '').lower()}"
+
+
+def _copy_sell_mute(chain, contract, name=None):
+    """Mute sell alerts for one collection. Returns the message."""
+    key = _copy_sell_mute_key(chain, contract)
+    with _COPY_LOCK:
+        st = _copy_sell_state()
+        if key not in st["muted"]:
+            st["muted"].append(key)
+            save_copy_stats_local()
+    _sync_copy_durable_background()
+    return (f"Muted sell alerts for {name or _short_addr(contract)} "
+            f"on {_chain_name(chain)}. /copysell unmute clears all mutes.")
+
+
+def _copy_sell_holdings():
+    """{(chain, contract_lower): {"name", "tokens": [{addr,
+    token_id, listed}]}} for collections the bot's wallets minted
+    (done jobs), the same local proxy _copy_already_held uses --
+    deliberately no live ownerOf sweep in a background poll. A token
+    sent away or sold by hand can linger here; List mine re-verifies
+    ownerOf before it lists anything, and the NFTs-held screen stays
+    the live source of truth. Never raises."""
+    listed = {(l.get("chain"), (l.get("contract") or "").lower(),
+               str(l.get("token_id")))
+              for l in (globals().get("listings") or [])
+              if l.get("status") == "active"}
+    out = {}
+    seen = set()
+    try:
+        job_list = list((globals().get("jobs") or {}).values())
+    except Exception:
+        job_list = []
+    for job in job_list:
+        if job.get("status") != "done" or not job.get("contract"):
+            continue
+        chain = job.get("chain")
+        contract_low = str(job["contract"]).lower()
+        for rec in _job_minted_tokens(job):
+            addr = str(rec.get("addr") or "")
+            if not addr:
+                continue
+            for tid in rec.get("token_ids") or []:
+                key = (chain, contract_low, str(tid))
+                if key in seen:
+                    continue
+                seen.add(key)
+                slot = out.setdefault((chain, contract_low),
+                                      {"name": job.get("name"),
+                                       "tokens": []})
+                if not slot.get("name"):
+                    slot["name"] = job.get("name")
+                slot["tokens"].append(
+                    {"addr": addr, "token_id": str(tid),
+                     "listed": key in listed})
+    return out
+
+
+def _parse_sell_event(ev, watched_address):
+    """One OpenSea v2 account event -> a sell-side dict ({kind:
+    "sale"|"listing", contract, token_id, price_wei, symbol, slug,
+    ts, tx}) or None. Only the watched wallet's OWN exits count: a
+    sale where they are the buyer is not an exit, and a listing by
+    someone else never alerts. Defensive like _parse_sale_event:
+    tries the known key variants, never raises, an unrecognised
+    shape is just not a match."""
+    try:
+        if not isinstance(ev, dict):
+            return None
+        kind = ev.get("event_type")
+        if kind not in ("sale", "listing"):
+            return None
+        watched = str(watched_address or "").lower()
+        seller = str(ev.get("seller") or ev.get("maker")
+                     or ev.get("from_address") or "").lower()
+        buyer = str(ev.get("buyer") or ev.get("taker")
+                    or ev.get("to_address") or "").lower()
+        if seller:
+            if seller != watched:
+                return None
+        elif buyer == watched:
+            return None  # they bought; direction unknown, not an exit
+        nft = ev.get("nft") or ev.get("asset") or {}
+        contract = (nft.get("contract") or nft.get("contract_address")
+                    or ev.get("contract_address") or "")
+        token_id = (nft.get("identifier") if nft.get("identifier") is not None
+                    else nft.get("token_id"))
+        if not contract or token_id is None:
+            return None
+        payment = ev.get("payment") or {}
+        price_raw = payment.get("quantity")
+        symbol = payment.get("symbol") or payment.get("currency")
+        if price_raw is None:
+            for key in ("price", "start_price", "current_price",
+                        "listing_price"):
+                val = ev.get(key)
+                if isinstance(val, dict):
+                    price_raw = val.get("value") or val.get("quantity")
+                    symbol = symbol or val.get("currency") or val.get("symbol")
+                elif val is not None:
+                    price_raw = val
+                if price_raw is not None:
+                    break
+        if price_raw is None:
+            return None
+        ts = ev.get("event_timestamp") or ev.get("closing_date") \
+            or ev.get("created_date")
+        try:
+            ts = int(float(ts)) if ts is not None else None
+        except Exception:
+            ts = None
+        return {"kind": kind, "contract": str(contract).lower(),
+                "token_id": str(token_id),
+                "price_wei": int(price_raw),
+                "symbol": symbol or "ETH",
+                "slug": nft.get("collection"),
+                "ts": ts,
+                "tx": ev.get("transaction") or ev.get("transaction_hash")}
+    except Exception:
+        return None
+
+
+def _copy_sell_event_key(low, chain, parsed):
+    """Dedupe key: the same listing re-seen never re-alerts; a
+    re-list at a new price (or a new sale) is a new signal."""
+    return (f"{parsed['kind']}:{low}:{chain}:{parsed['contract']}:"
+            f"{parsed['token_id']}:{parsed['price_wei']}:"
+            f"{parsed.get('tx') or parsed.get('ts') or ''}")
+
+
+def _copy_sell_poll_sync(now_ts=None):
+    """One sell-alert pass (sync; run in a thread). Watched wallets
+    x chains the owner holds on, one OpenSea page each, sale+listing
+    events since the per-wallet cursor. Holdings-matched, unmuted,
+    unseen events become alerts; seen keys and cursors persist in
+    copy.json. A 429 stops the pass and keeps what was read -- the
+    cursor of the rate-limited wallet does not advance, so nothing
+    is lost. Returns (alerts, rate_limited). Never raises."""
+    now_ts = int(now_ts or time.time())
+    if not _copy_sell_alerts_enabled():
+        return [], False
+    holdings = _copy_sell_holdings()
+    if not holdings:
+        return [], False
+    held_chains = {chain for chain, _c in holdings
+                   if chain in OPENSEA_API_CHAINS}
+    if not held_chains:
+        return [], False
+    with _COPY_LOCK:
+        items = [(k, dict(v)) for k, v in
+                 _copy_stats.get("watchlist", {}).items()]
+        st = _copy_sell_state()
+        seen = set(st.get("seen") or [])
+        muted = set(st.get("muted") or [])
+        cursors = dict(st.get("after") or {})
+    alerts = []
+    rate_limited = False
+    for low, entry in items:
+        if rate_limited:
+            break
+        address = entry.get("address") or low
+        chains = entry.get("chains") or list(OPENSEA_API_CHAINS)
+        chains = [c for c in chains if c in held_chains]
+        if not chains:
+            continue
+        after_ts = int(cursors.get(low)
+                       or (now_ts - COPY_SELL_FIRST_LOOKBACK_SECS))
+        newest = after_ts
+        wallet_ok = True
+        for chain_key in chains:
+            api_chain = OPENSEA_API_CHAINS[chain_key]["opensea_api_chain"]
+            path = (f"/events/accounts/{address}?event_type=sale"
+                    f"&event_type=listing&chain={api_chain}&limit=50"
+                    f"&after={after_ts}")
+            try:
+                status, data, _raw = _opensea_request("GET", path,
+                                                      timeout=15)
+            except Exception:
+                status, data = 0, None
+            if status == 429:
+                rate_limited = True
+                wallet_ok = False
+                break
+            if status != 200 or not isinstance(data, dict):
+                wallet_ok = False
+                continue
+            for ev in data.get("asset_events") or []:
+                parsed = _parse_sell_event(ev, address)
+                if parsed is None:
+                    continue
+                if parsed.get("ts") and parsed["ts"] > newest:
+                    newest = parsed["ts"]
+                slot = holdings.get((chain_key, parsed["contract"]))
+                if slot is None:
+                    continue  # not held: their other sales are spam
+                if _copy_sell_mute_key(chain_key,
+                                       parsed["contract"]) in muted:
+                    continue
+                key = _copy_sell_event_key(low, chain_key, parsed)
+                if key in seen:
+                    continue
+                seen.add(key)
+                alerts.append({
+                    "kind": parsed["kind"], "wallet": low,
+                    "entry": entry, "chain": chain_key,
+                    "contract": parsed["contract"],
+                    "token_id": parsed["token_id"],
+                    "price_wei": parsed["price_wei"],
+                    "symbol": parsed["symbol"],
+                    "name": slot.get("name") or parsed.get("slug"),
+                    "held": len(slot["tokens"]),
+                    "ts": parsed.get("ts"), "key": key,
+                    "link": (f"https://opensea.io/assets/{api_chain}/"
+                             f"{parsed['contract']}/{parsed['token_id']}"),
+                })
+        if wallet_ok and newest > after_ts:
+            cursors[low] = newest
+    with _COPY_LOCK:
+        st = _copy_sell_state()
+        st["seen"] = sorted(seen)[-COPY_SELL_SEEN_MAX:]
+        st["after"] = cursors
+        save_copy_stats_local()
+    if alerts:
+        _sync_copy_durable_background()
+    return alerts, rate_limited
+
+
+def _copy_sell_alert_text(alert):
+    """The alert message body. Plain text (links stay tappable)."""
+    label = _copy_label(alert.get("wallet"), alert.get("entry"))
+    name = alert.get("name") or _short_addr(alert.get("contract"))
+    price = Web3.from_wei(int(alert.get("price_wei") or 0), "ether")
+    verb = "listed" if alert.get("kind") == "listing" else "sold"
+    lines = [f"🏷 Copy-sell alert: {label} {verb} {name} "
+             f"#{alert.get('token_id')} at {price} "
+             f"{alert.get('symbol') or 'ETH'} on "
+             f"{_chain_name(alert.get('chain'))}.",
+             f"You hold {alert.get('held')} of this collection in "
+             f"your mint wallets.",
+             alert.get("link") or ""]
+    if alert.get("chain") not in OPENSEA_LISTING_CHAINS:
+        lines.append(f"List mine is not wired for "
+                     f"{_chain_name(alert.get('chain'))} yet -- "
+                     f"list manually if you want out.")
+    return "\n".join(l for l in lines if l)
+
+
+def _copy_sell_alert_rows(alert):
+    """Buttons for one alert: List mine (where listing is wired),
+    Mute collection, Dismiss. Payload rides a UI handle; the token
+    actually listed is re-picked fresh at tap time."""
+    payload = {"chain": alert.get("chain"),
+               "contract": alert.get("contract"),
+               "name": alert.get("name"),
+               "price_wei": str(alert.get("price_wei") or 0),
+               "symbol": alert.get("symbol") or "ETH"}
+    tok = _ui_handle(payload)
+    row = []
+    if alert.get("chain") in OPENSEA_LISTING_CHAINS:
+        row.append(_btn("🏷 List mine", "cselllist", tok))
+    row.append(_btn("🔕 Mute collection", "csellmute", tok))
+    row.append(_btn("✖ Dismiss", "cselldismiss"))
+    return [row]
+
+
+async def _copy_sell_check_once(app):
+    """One alert pass: no network while off, quiet during mint
+    windows (cursor untouched, retried next pass), at most
+    COPY_SELL_MAX_PER_PASS messages. Never raises."""
+    try:
+        if not _copy_sell_alerts_enabled():
+            return
+        with _COPY_LOCK:
+            watching = bool(_copy_stats.get("watchlist"))
+        if not watching:
+            return
+        if _mint_window_active():
+            print("[copy-sell] pass held: a mint window is active",
+                  flush=True)
+            return
+        alerts, rate_limited = await asyncio.to_thread(
+            _copy_sell_poll_sync)
+        if rate_limited:
+            print("[copy-sell] OpenSea rate-limited the pass; "
+                  "showing what was read, retrying next pass",
+                  flush=True)
+        batch = alerts[:COPY_SELL_MAX_PER_PASS]
+        for i, alert in enumerate(batch):
+            text = _copy_sell_alert_text(alert)
+            if i == len(batch) - 1 and len(alerts) > len(batch):
+                text += (f"\n…and {len(alerts) - len(batch)} more "
+                         f"sell-side moves in held collections "
+                         f"this pass.")
+            try:
+                await app.bot.send_message(
+                    chat_id=OWNER_ID, text=text,
+                    reply_markup=InlineKeyboardMarkup(
+                        _copy_sell_alert_rows(alert)))
+            except Exception as e:
+                print(f"[copy-sell] alert not sent: "
+                      f"{_redact_urls_in_text(str(e))[:120]}",
+                      flush=True)
+    except Exception as e:
+        print(f"[copy-sell] check failed: "
+              f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+
+
+async def _copy_sell_loop(app):
+    """Low-frequency sell-alert poller (v2.39.0): first pass a
+    minute after start, then every COPY_SELL_POLL_SECS. Same
+    no-fire-path-lock shape as the discovery loop; all HTTP work in
+    a thread, zero network while alerts are off."""
+    await asyncio.sleep(COPY_SELL_FIRST_DELAY_SECS)
+    while True:
+        try:
+            await _copy_sell_check_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[copy-sell] loop error: "
+                  f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
+        await asyncio.sleep(COPY_SELL_POLL_SECS)
+
+
+def _copy_list_mine_sync(chain, contract, price_wei, name=None):
+    """List one held token of a collection on OpenSea at the price
+    the owner tapped/typed. Sync; run in a thread. Reuses the
+    auto-sell primitives (approval, fees, Seaport order, post) but
+    never the fire path. ownerOf is verified first: a token that
+    already left the wallet is refused, never listed blind.
+    Returns (ok, message). Never raises."""
+    try:
+        price_wei = int(price_wei)
+    except Exception:
+        return False, "That price did not parse."
+    if price_wei <= 0:
+        return False, "Price must be above 0."
+    cfg = OPENSEA_LISTING_CHAINS.get(chain)
+    if cfg is None:
+        return False, (f"Listing is not wired for {_chain_name(chain)} "
+                       f"yet -- list manually on OpenSea.")
+    if not OPENSEA_API_KEY:
+        return False, ("OPENSEA_API_KEY is not set in the host "
+                       "Environment tab, so I cannot post a listing.")
+    slot = _copy_sell_holdings().get((chain, str(contract).lower()))
+    candidates = [t for t in (slot or {}).get("tokens") or []
+                  if not t.get("listed")]
+    if not candidates:
+        return False, ("No unlisted token of this collection left in "
+                       "your mint wallets (already listed, sent, or "
+                       "sold). Check NFTs held.")
+    token = candidates[0]
+    key = wallet_key_for(token["addr"])
+    if not key:
+        return False, "The holding wallet's key is not on this bot."
+    try:
+        w3 = get_w3(chain)
+        owner = _owner_of(w3, contract, token["token_id"])
+    except Exception as e:
+        return False, (f"Could not verify ownership on "
+                       f"{_chain_name(chain)} "
+                       f"({_redact_urls_in_text(str(e))[:100]}). "
+                       f"Nothing listed.")
+    if (owner or "").lower() != token["addr"].lower():
+        return False, (f"Token #{token['token_id']} is no longer in "
+                       f"{_short_addr(token['addr'])} -- nothing listed. "
+                       f"Check NFTs held for what is actually there.")
+    acct = w3.eth.account.from_key(key)
+    approved = _opensea_is_approved_for_all(
+        w3, acct.address, cfg["conduit_address"], contract)
+    if approved is None:
+        return False, ("Could not read the collection's approval "
+                       "status (RPC did not answer). Nothing listed.")
+    if not approved:
+        try:
+            appr_hash, appr_receipt = _opensea_send_approval(
+                w3, chain, contract, cfg["conduit_address"], key)
+        except Exception as e:
+            return False, (f"Approval tx failed "
+                           f"({_redact_urls_in_text(str(e))[:120]}). "
+                           f"Nothing listed; gas was spent on the "
+                           f"failed attempt if it broadcast.")
+        if appr_receipt is None or appr_receipt.get("status") != 1:
+            return False, (f"Approval tx {appr_hash} did not confirm "
+                           f"as successful. Nothing listed.")
+    fees = _opensea_collection_fees(cfg["opensea_api_chain"], contract)
+    try:
+        counter_raw = eth_call(
+            w3, SEAPORT_1_6_ADDRESS,
+            selector("getCounter(address)") + enc_addr(acct.address))
+        counter = (int.from_bytes(counter_raw[-32:], "big")
+                   if counter_raw else 0)
+    except Exception:
+        counter = 0
+    order = _opensea_build_listing_order(
+        chain, contract, token["token_id"], acct.address,
+        price_wei, fees, counter)
+    try:
+        signature = _sign_seaport_order(
+            acct, CHAINS[chain]["chain_id"], order)
+    except Exception as e:
+        return False, (f"Signing failed "
+                       f"({_redact_urls_in_text(str(e))[:100]}). "
+                       f"Nothing listed.")
+    order_hash, listing_url, err = _opensea_post_listing(
+        cfg["opensea_api_chain"], order, signature)
+    if err:
+        return False, f"Listing failed ({err[:150]}). Nothing listed."
+    listings.append({
+        "token_id": token["token_id"], "order_hash": order_hash,
+        "listing_url": listing_url, "price_wei": str(price_wei),
+        "chain": chain, "contract": contract, "name": name,
+        "wallet": token["addr"], "status": "active",
+        "job_id": None, "via": "copy-sell",
+    })
+    save_listings()
+    price = Web3.from_wei(price_wei, "ether")
+    return True, (f"Listed {name or _short_addr(contract)} "
+                  f"#{token['token_id']} at {price} "
+                  f"{CHAINS[chain]['symbol']} from "
+                  f"{_short_addr(token['addr'])} -> {listing_url}")
+
+
+async def cmd_copysell(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.39.0) /copysell [on|off|unmute] -- typed fallback; the
+    Copy screen toggle button is the primary path."""
+    if not await _owner_only(update):
+        return
+    args = [str(a).lower() for a in (context.args or [])]
+    if args and args[0] in ("on", "off"):
+        await update.message.reply_text(
+            _copy_sell_set_enabled(args[0] == "on"))
+        return
+    if args and args[0] == "unmute":
+        with _COPY_LOCK:
+            _copy_sell_state()["muted"] = []
+            save_copy_stats_local()
+        _sync_copy_durable_background()
+        await update.message.reply_text(
+            "All muted collections unmuted for sell alerts.")
+        return
+    if args:
+        await update.message.reply_text(
+            "Usage: /copysell [on|off|unmute]")
+        return
+    with _COPY_LOCK:
+        st = dict(_copy_sell_state())
+    await update.message.reply_text(
+        f"Copy-sell alerts are {'ON' if st.get('enabled', True) else 'OFF'} "
+        f"(checked every {COPY_SELL_POLL_SECS // 60} minutes, "
+        f"holdings-matched only). "
+        f"Muted collections: {len(st.get('muted') or [])}. "
+        f"/copysell on|off|unmute, or use the Copy mint buttons.")
+
+
 def _copy_arm_lock(chain, contract):
     """(v2.35.0) One asyncio lock per (chain, contract) so two
     watched wallets minting the same drop in one scan serialize
@@ -7950,6 +8800,10 @@ def _copy_record_outcome(job, status):
     marked done; a FAILED copy's record is REMOVED, so the token
     can be re-copied if the watched wallet mints it again (a
     transient RPC failure must not permanently burn the copy).
+    (v2.40.0) The per-contract cooldown claim is NOT removed on
+    failure, though: that removal was exactly what let the same
+    failing drop re-fire a hundred times. After the cooldown the
+    token can be copied again; Mint more / Re-arm override sooner.
     A cancelled copy keeps its record -- the copy was deliberately
     stopped, and re-copying it would be a surprise. Never raises."""
     try:
@@ -8142,6 +8996,24 @@ def _copylist_text():
                          f"(from {_copy_label(s.get('wallet') or '')}): "
                          f"{s.get('reason')}")
     lines.append("")
+    with _COPY_LOCK:
+        _sell_st = dict(_copy_sell_state())
+    lines.append(f"Copy-sell alerts: "
+                 f"{'ON' if _sell_st.get('enabled', True) else 'OFF'} "
+                 f"(muted collections: {len(_sell_st.get('muted') or [])}) "
+                 f"-- /copysell on|off|unmute")
+    # (v2.40.0) Which own wallets copy, and the anti-spam guard.
+    lines.append(_copy_selection_line()
+                 + " -- Copy mint -> Copy wallets, or /copywallets")
+    with _COPY_LOCK:
+        _guard = _copy_guard_state()
+        _supp = sum(int((r or {}).get("suppressed") or 0)
+                    for r in _guard["recent"].values())
+        lines.append(
+            f"Copy guard: one copy per collection per "
+            f"{_guard['cooldown_hours']}h · "
+            f"{len(_guard['muted'])} muted collection(s) · "
+            f"{_supp} repeat(s) suppressed")
     lines.append("Synced to a durable store outside this server."
                  if _github_configured() else
                  "Local only -- set GITHUB_TOKEN/GITHUB_REPO to survive "
@@ -8347,6 +9219,35 @@ async def cmd_copyactivity(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
+async def cmd_copywallets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.40.0) /copywallets [all|none|1,2] -- typed fallback; the
+    button path is Copy mint -> Copy wallets."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    wallets = load_wallets()
+    if not args:
+        await update.message.reply_text(
+            _copy_selection_line(wallets)
+            + "\nTap Copy mint -> Copy wallets to pick, or send "
+              "/copywallets all, /copywallets none, or "
+              "/copywallets 1,2.")
+        return
+    arg = ",".join(args).lower()
+    if arg == "all":
+        _copy_set_selected(None)
+    elif arg == "none":
+        _copy_set_selected([])
+    else:
+        addrs, err = parse_wallet_selection(arg, wallets)
+        if err:
+            await update.message.reply_text(err)
+            return
+        _copy_set_selected(addrs)
+    await update.message.reply_text(
+        _copy_selection_line(wallets) + ". Copy mints use only these.")
+
+
 def _parse_mint_transfer_event(ev, watched_address):
     """One OpenSea v2 account event -> a mint-transfer dict ({chain
     filled in by the caller, contract, token_id, tx, event_ts}), or
@@ -8515,9 +9416,20 @@ async def _copy_after_arm(app, entry, job, arm_text, chain, contract,
     recorded)."""
     jid = job.get("id")
     if jid is None:
+        # (v2.40.0) An arm refusal still claims the cooldown: the
+        # same drop re-detected a minute later must not re-arm and
+        # re-fail in a loop.
+        _copy_note_contract_attempt(chain, contract, watched=watched,
+                                    outcome="arm-refused")
         _copy_record_skip(chain, contract, watched,
                           _redact_urls_in_text(str(arm_text))[:150])
         return True
+    # (v2.40.0) One automatic copy per contract per cooldown window,
+    # whoever minted it: claim it now, at arm/park time.
+    _copy_note_contract_attempt(
+        chain, contract, job_id=jid, watched=watched,
+        outcome="parked" if job.get("status") == "needs-confirm"
+        else "armed")
     for tid in token_ids:
         _copy_record_copied(chain, contract, tid, jid, watched)
     _copy_note_copy_fired(entry)
@@ -8574,7 +9486,8 @@ async def _copy_after_arm(app, entry, job, arm_text, chain, contract,
     return True
 
 
-async def _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
+async def _copy_try_calldata_fallback(app, entry, cand, w3, wallets,
+                                      unfunded_labels=None):
     """(v2.35.0) Item 8a: copy a custom-function mint by reusing the
     watched transaction's own input data. Fetches the watched tx
     via eth_getTransactionByHash, sanitises its calldata per wallet
@@ -8615,12 +9528,18 @@ async def _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
     mode = entry.get("mode", "free")
     if value > 0:
         if mode != "paid":
+            _copy_note_contract_attempt(chain, contract,
+                                        watched=watched,
+                                        outcome="skipped-paid")
             _copy_record_skip(chain, contract, watched,
                               f"paid mint ({Web3.from_wei(value, 'ether')} ETH) skipped "
                               f"-- this wallet is watched free-only")
             return True
         cap_wei = int(entry.get("max_price_wei") or 0)
         if value > cap_wei:
+            _copy_note_contract_attempt(chain, contract,
+                                        watched=watched,
+                                        outcome="skipped-paid")
             _copy_record_skip(chain, contract, watched,
                               f"paid mint ({Web3.from_wei(value, 'ether')} ETH) is over "
                               f"the {Web3.from_wei(cap_wei, 'ether')} ETH cap, skipped")
@@ -8652,7 +9571,9 @@ async def _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
         "per_wallet_calldata": per_wallet_calldata,
         "start_utc": datetime.now(timezone.utc).isoformat(),
         "wait_open": False,
-        "wallets": None,
+        # (v2.40.0) Only the owner's selected, funded copy wallets.
+        "wallets": [w["address"] for w in wallets],
+        "copy_unfunded_skipped": list(unfunded_labels or []),
         "status": "scheduled",
         "autosend": False,
         "result": "",
@@ -8682,9 +9603,18 @@ async def _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
     async with lock:
         if _copy_already_copied(chain, contract, token_id):
             return True
+        # (v2.40.0) Another watched wallet may have claimed this
+        # contract while this candidate preflighted.
+        _blocked, _why, _rem = _copy_contract_block(chain, contract)
+        if _blocked:
+            _copy_note_suppressed(chain, contract)
+            return True
         try:
             text = await arm_job(app, job, OWNER_ID)
         except Exception as e:
+            _copy_note_contract_attempt(chain, contract,
+                                        watched=watched,
+                                        outcome="arm-failed")
             _copy_record_skip(chain, contract, watched,
                               f"calldata arm failed: {_redact_urls_in_text(str(e))[:120]}")
             return True
@@ -8737,6 +9667,21 @@ async def _copy_consider_candidate(app, entry, cand):
     # The sighting itself is recorded even when the candidate is
     # skipped below -- /copylist shows when a wallet last minted.
     _copy_note_mint_seen(entry, chain, contract)
+    # (v2.40.0) Anti-spam guard, before any RPC: a muted collection,
+    # or a contract already copied/attempted inside the cooldown
+    # window, is suppressed silently (counted on the Copy screen) --
+    # bot fleets minting the same drop a hundred times now cost one
+    # copy attempt per window, not a hundred jobs and messages.
+    # Alert-only wallets are exempt: they never fire, and their
+    # alerts are already deduped per token. Mint more / Re-arm are
+    # manual overrides and never pass through here.
+    if not entry.get("alert_only"):
+        _blocked, _why, _rem = _copy_contract_block(chain, contract)
+        if _blocked:
+            _copy_note_suppressed(chain, contract)
+            print(f"[copy] suppressed repeat: {contract} on {chain} "
+                  f"({_why})", flush=True)
+            return
     # (v2.35.4) Liquidity-position mints are never copied: a
     # NonfungiblePositionManager mint() needs the caller to deposit
     # pool tokens, which a copy wallet never supplies (copy job #30
@@ -8789,9 +9734,48 @@ async def _copy_consider_candidate(app, entry, cand):
         _copy_record_skip(chain, contract, watched,
                           f"chain unreachable: {_redact_urls_in_text(str(e))[:80]}")
         return
-    wallets = load_wallets()
-    if not wallets:
+    all_wallets = load_wallets()
+    if not all_wallets:
         _copy_record_skip(chain, contract, watched, "no mint wallets configured")
+        return
+    # (v2.40.0) Only the wallets the owner picked for copy minting
+    # (Copy mint -> Copy wallets; default all, the old behaviour).
+    selected = _copy_selected_wallets(all_wallets)
+    if not selected:
+        _copy_record_skip(chain, contract, watched,
+                          "no copy wallets selected (copy firing "
+                          "paused by selection)")
+        return
+    # (v2.40.0) Funding check BEFORE firing: a selected wallet that
+    # cannot cover the pre-signed gas ceiling on this chain is
+    # skipped with one line on the result, not fired into an
+    # insufficient-funds failure. If none can cover it, ONE concise
+    # message (collapsed per contract+reason) and the cooldown
+    # claim stops the repeat spam -- jobs #130-#132 were exactly
+    # this, four failures at a time, over and over.
+    wallets, unfunded_labels, _needed, _fund_note = \
+        await asyncio.to_thread(_copy_funding_filter, w3, chain,
+                                selected, all_wallets)
+    if not wallets:
+        _copy_note_contract_attempt(chain, contract, watched=watched,
+                                    outcome="unfunded")
+        _copy_record_skip(
+            chain, contract, watched,
+            "no selected copy wallet can cover gas on this chain "
+            f"({', '.join(unfunded_labels)})")
+        if _copy_failure_message_allowed(chain, contract,
+                                         "insufficient funds"):
+            try:
+                await app.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=_copy_unfunded_text(
+                        chain, contract, watched,
+                        [wallet_label(all_wallets, w)
+                         for w in selected], _needed))
+            except Exception as e:
+                print(f"[copy] unfunded message not sent: "
+                      f"{_redact_urls_in_text(str(e))[:120]}",
+                      flush=True)
         return
     forced_selector = entry.get("selector") or None
     # Preflight loop (items 1+6): the first wallet whose preflight
@@ -8856,16 +9840,25 @@ async def _copy_consider_candidate(app, entry, cand):
         # when it took responsibility; False means it could not
         # even try, and the original preflight skip stands.
         if _copy_problems_mean_no_selector([first_problems or ""]):
-            if await _copy_try_calldata_fallback(app, entry, cand, w3, wallets):
+            if await _copy_try_calldata_fallback(
+                    app, entry, cand, w3, wallets,
+                    unfunded_labels=unfunded_labels):
                 return
         # Covers the unsupported-mint-method case too (no mint()
         # selector and no SeaDrop match): skipped quietly, per spec.
+        # (v2.40.0) The failure claims the cooldown too: re-detecting
+        # the same unmintable drop must not re-preflight it all day.
+        _copy_note_contract_attempt(chain, contract, watched=watched,
+                                    outcome="preflight-failed")
         _copy_record_skip(chain, contract, watched, first_problems or "preflight failed for every wallet")
         return
     price_wei = passing_check["onchain_price_wei"]
     mode = entry.get("mode", "free")
     if price_wei > 0:
         if mode != "paid":
+            _copy_note_contract_attempt(chain, contract,
+                                        watched=watched,
+                                        outcome="skipped-paid")
             _copy_record_skip(
                 chain, contract, watched,
                 f"paid mint ({Web3.from_wei(price_wei, 'ether')} ETH) skipped "
@@ -8873,6 +9866,9 @@ async def _copy_consider_candidate(app, entry, cand):
             return
         cap_wei = int(entry.get("max_price_wei") or 0)
         if price_wei > cap_wei:
+            _copy_note_contract_attempt(chain, contract,
+                                        watched=watched,
+                                        outcome="skipped-paid")
             _copy_record_skip(
                 chain, contract, watched,
                 f"paid mint ({Web3.from_wei(price_wei, 'ether')} ETH) is over "
@@ -8887,7 +9883,10 @@ async def _copy_consider_candidate(app, entry, cand):
         "selector": selector_used,
         "start_utc": datetime.now(timezone.utc).isoformat(),
         "wait_open": False,
-        "wallets": None,
+        # (v2.40.0) Only the owner's selected, funded copy wallets;
+        # arm_job's per-wallet preflight still skips any that fail.
+        "wallets": [w["address"] for w in wallets],
+        "copy_unfunded_skipped": list(unfunded_labels),
         "status": "scheduled",
         "autosend": False,
         "result": "",
@@ -8930,9 +9929,18 @@ async def _copy_consider_candidate(app, entry, cand):
     async with lock:
         if _copy_already_copied(chain, contract, token_id):
             return
+        # (v2.40.0) Two watched wallets, same drop, one scan: the
+        # first arm claimed the cooldown, this one suppresses.
+        _blocked, _why, _rem = _copy_contract_block(chain, contract)
+        if _blocked:
+            _copy_note_suppressed(chain, contract)
+            return
         try:
             text = await arm_job(app, job, OWNER_ID, preflight_cache=preflight_cache)
         except Exception as e:
+            _copy_note_contract_attempt(chain, contract,
+                                        watched=watched,
+                                        outcome="arm-failed")
             _copy_record_skip(chain, contract, watched,
                               f"arm failed: {_redact_urls_in_text(str(e))[:120]}")
             return
@@ -15752,30 +16760,56 @@ async def run_job(app, jid):
             _caddr = job.get("contract") or ""
             _copy_line = (f"\nCopied from {_copy_label(job['copy_source'])} — "
                           f"{_cname} · {_caddr}")
+            # (v2.40.0) One line for selected wallets skipped pre-fire
+            # for gas, instead of a failure line each.
+            if job.get("copy_unfunded_skipped"):
+                _copy_line += ("\nSkipped (no gas on this chain): "
+                               + ", ".join(job["copy_unfunded_skipped"]))
         _msg = (f"Job #{jid}{name_txt} {headline}:\n\n"
                 + "\n".join(_quiet_lines) + _copy_line + _early_line)
         # (v2.19.0) Formatted result (still a NEW message, so the
         # phone buzzes). Any HTML problem falls back to the plain
         # message above, so a result can never be lost.
+        # (v2.40.0) Failure-message collapse for copy jobs: the same
+        # contract failing the same way inside the cooldown window
+        # messages once, then stays quiet (the job record and log
+        # keep every failure; only the Telegram ping collapses).
+        # Successes and manual Mint more jobs always message.
+        _suppress_result = False
+        if (job.get("copy_source") and not job.get("mintmore_of")
+                and not any_minted):
+            _reason_sig = ",".join(sorted({
+                _short_failure_reason(st.get("last_error"))
+                for st in states
+                if not st.get("minted") and not st.get("skip_reason")}))
+            if not _copy_failure_message_allowed(
+                    job.get("chain"), job.get("contract"),
+                    _reason_sig or "failed"):
+                _suppress_result = True
+                job["_copy_failure_suppressed"] = True
+                print(f"[copy] collapsed repeat failure message: "
+                      f"job #{jid} {job.get('contract')} "
+                      f"({_reason_sig})", flush=True)
         _sent_html = False
-        try:
-            _dbg = list(_stage_lines) + list(_rpc_lines[:_RPC_RESULT_TELEGRAM_MAX])
-            _html_msg, _html_rows = _fire_result_html(job, jid, states, cfg,
-                                                      any_minted, _dbg)
-            _html_msg = _ui_clean(_html_msg)
-            if len(_html_msg) <= TELEGRAM_CHUNK_CHARS:
-                await app.bot.send_message(
-                    chat_id=chat_id, text=_html_msg, parse_mode="HTML",
-                    reply_markup=(InlineKeyboardMarkup(_html_rows)
-                                  if _html_rows else None),
-                    **_NO_PREVIEW)
-                _sent_html = True
-        except Exception as e:
-            print(f"[telegram] job #{jid} formatted result not sent, using "
-                  f"plain: {_redact_urls_in_text(str(e))[:150]}", flush=True)
-        if not _sent_html:
-            await say(_msg,
-                      markup=rearm_kb() if headline == "FAILED" else None)
+        if not _suppress_result:
+            try:
+                _dbg = list(_stage_lines) + list(_rpc_lines[:_RPC_RESULT_TELEGRAM_MAX])
+                _html_msg, _html_rows = _fire_result_html(job, jid, states, cfg,
+                                                          any_minted, _dbg)
+                _html_msg = _ui_clean(_html_msg)
+                if len(_html_msg) <= TELEGRAM_CHUNK_CHARS:
+                    await app.bot.send_message(
+                        chat_id=chat_id, text=_html_msg, parse_mode="HTML",
+                        reply_markup=(InlineKeyboardMarkup(_html_rows)
+                                      if _html_rows else None),
+                        **_NO_PREVIEW)
+                    _sent_html = True
+            except Exception as e:
+                print(f"[telegram] job #{jid} formatted result not sent, using "
+                      f"plain: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+            if not _sent_html:
+                await say(_msg,
+                          markup=rearm_kb() if headline == "FAILED" else None)
     finally:
         # (v2.29.0) Stop the fire-early poll on EVERY exit too,
         # before the probe: a job that fails or aborts mid-wait
@@ -16774,6 +17808,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/uncopy <wallet>  stop watching a wallet\n"
         "/copyname <n> <name>  name a copied wallet (or use Copy mint buttons)\n"
         "/copyactivity  check copied wallets are still active\n"
+        "/copysell [on|off|unmute]  sell alerts for held collections\n"
+        "/copywallets [all|none|1,2]  which wallets copy mints use\n"
         "/leaders [chain]  top 5 mint wallets by recent activity (default ethereum)\n"
         "/gas  mint wallet balances vs their gas reserve, every chain\n"
         "/watchfloor <contract> <price_eth> [chain]  ping when a floor crosses that price\n"
@@ -17515,6 +18551,10 @@ async def _post_job_balance_check(app, jid):
     """After a job that sent a tx: check its wallets on its chain and
     warn only when one is low. Never raises."""
     job = jobs.get(jid) or {}
+    # (v2.40.0) A collapsed repeat copy failure must not ping again
+    # through the low-balance warning either.
+    if job.get("_copy_failure_suppressed"):
+        return
     try:
         text, low = await asyncio.to_thread(
             _low_balance_report, [job["chain"]], job.get("wallets") or None)
@@ -20206,7 +21246,7 @@ UI_SLOW = {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
            "drops", "dropsfree",
            "replace", "wnew", "wfund",
            "leaderschain", "gas", "fwlist", "copyact", "copywact",
-           "mmgo"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
+           "mmgo", "csellgo"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
            # buttons; "leaders" renamed "leaderschain" in v2.34.3 (it is now
            # the network-bound report step, reached after the new, instant,
            # no-network chain-picker step "leaderspick" -- deliberately NOT
@@ -21129,12 +22169,45 @@ def _scr_copy(notice=""):
         for c in copied:
             lines.append(f"- job #{c.get('job_id')} · {H(_chain_name(c.get('chain')))} · "
                          f"{H(_short_addr(c.get('contract')))}#{H(str(c.get('token_id')))}")
+    with _COPY_LOCK:
+        _sell_st = dict(_copy_sell_state())
+    _sell_on = bool(_sell_st.get("enabled", True))
+    _muted_n = len(_sell_st.get("muted") or [])
+    lines.append("")
+    lines.append(f"🏷 Sell alerts: {'ON' if _sell_on else 'OFF'} -- ping "
+                 f"when a copied wallet lists/sells a collection you hold"
+                 + (f" · {_muted_n} muted" if _muted_n else ""))
+    # (v2.40.0) Own-wallet selection + anti-spam guard status.
+    lines.append(f"👛 {H(_copy_selection_line())}")
+    with _COPY_LOCK:
+        _guard = _copy_guard_state()
+        _cool_h = _guard["cooldown_hours"]
+        _guard_muted = [dict(m) for m in _guard["muted"]
+                        if isinstance(m, dict)]
+        _supp = sum(int((r or {}).get("suppressed") or 0)
+                    for r in _guard["recent"].values())
+    lines.append(f"🛡 One copy per collection per {_cool_h}h"
+                 + (f" · {_supp} repeat(s) suppressed" if _supp else ""))
+    if _guard_muted:
+        lines.append("🔕 Muted for copying:")
+        for _m in _guard_muted:
+            lines.append(f"- {H(str(_m.get('name') or _short_addr(_m.get('contract'))))}"
+                         f" · {H(_chain_name(_m.get('chain')))}")
     buttons = [_btn(f"👤 {_copy_display_name(entry) or _short_addr(entry.get('address') or low)}",
                     "copyw", low[-6:])
                for low, entry in wl.items()]
     rows = _grid(buttons, per_row=2)
     if wl:
         rows.append([_btn("🔄 Check activity + names", "copyact")])
+    rows.append([_btn("🔕 Turn sell alerts off" if _sell_on
+                      else "🔔 Turn sell alerts on", "cselltoggle")])
+    rows.append([_btn("👛 Copy wallets", "copywallets"),
+                 _btn(f"⏱ Cooldown: {_cool_h}h", "copycool")])
+    if _guard_muted:
+        rows += _grid([_btn(f"🔔 Unmute {str(_m.get('name') or _short_addr(_m.get('contract')))[:18]}",
+                            "copyunmute", _i)
+                       for _i, _m in enumerate(_guard_muted)],
+                      per_row=2)
     rows.append([_btn("➕ Add wallet", "copyadd")])
     rows.append(_nav())
     return "\n".join(lines), rows
@@ -21152,6 +22225,35 @@ def _copy_wallet_by_suffix(suf):
             if low.endswith(suf):
                 return low, dict(entry)
     return None, None
+
+
+def _scr_copy_wallets(notice=""):
+    """(v2.40.0) Pick which of the owner's wallets copy mints fire
+    from: tap to toggle, All / None shortcuts. Saved immediately in
+    copy.json; the next copy candidate uses the new selection."""
+    wallets = load_wallets()
+    picked = {w["address"].lower()
+              for w in _copy_selected_wallets(wallets)}
+    lines = ["<b>👛 Copy wallets</b>"]
+    if notice:
+        lines.append(f"<i>{H(notice)}</i>")
+    lines.append("Copy mints fire only from the ticked wallets. "
+                 "A ticked wallet with no gas on a chain is skipped "
+                 "for that copy, with one line on the result.")
+    lines.append(H(_copy_selection_line(wallets)))
+    if not picked:
+        lines.append("⚠️ None selected: copy firing is paused until "
+                     "you tick at least one.")
+    btns = []
+    for i, w in enumerate(wallets, start=1):
+        mark = "✅" if w["address"].lower() in picked else "⬜"
+        btns.append(_btn(f"{mark} {wallet_label(wallets, w)}",
+                         "copywtoggle", i))
+    rows = _grid(btns, per_row=2)
+    rows.append([_btn("👛 All wallets", "copywall"),
+                 _btn("🚫 None", "copywnone")])
+    rows.append(_nav(back=("copy",)))
+    return "\n".join(lines), rows
 
 
 def _scr_copy_wallet(suf, notice=""):
@@ -21316,6 +22418,57 @@ async def mintmore_button(update, context):
                        *_scr_home(f"Job #{jid} is gone."))
         return
     await _ui_send(context.bot, _chat_id_of(update), *_scr_mintmore_qty(jid))
+
+
+async def copymute_button(update, context):
+    """(v2.40.0) Mute collection button on a copy result message:
+    stop automatic copies of that contract until unmuted on the
+    Copy mint screen. Manual mints / Mint more are unaffected."""
+    query = update.callback_query
+    await query.answer()
+    if not await _owner_only(update):
+        return
+    try:
+        jid = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        return
+    job = jobs.get(jid)
+    if job is None or not job.get("contract"):
+        await _ui_send(context.bot, _chat_id_of(update),
+                       *_scr_home(f"Job #{jid} is gone."))
+        return
+    name = job.get("copy_collection_name") or job.get("name")
+    _copy_mute_contract(job.get("chain"), job.get("contract"), name)
+    await _ui_send(
+        context.bot, _chat_id_of(update),
+        *_scr_copy(f"Muted {name or _short_addr(job.get('contract'))} "
+                   f"for copy minting. Unmute it below any time."))
+
+
+def _scr_csell_list(tok, payload, price_wei=None):
+    """(v2.39.0) List-mine confirm screen: the price is shown (the
+    copied wallet's price, or the owner's typed price) and nothing
+    lists until the List button is tapped."""
+    price_wei = int(price_wei if price_wei is not None
+                    else payload.get("price_wei") or 0)
+    payload = dict(payload, price_wei=str(price_wei))
+    _UI_HANDLES[tok] = (payload, time.monotonic())
+    name = payload.get("name") or _short_addr(payload.get("contract"))
+    price = Web3.from_wei(price_wei, "ether")
+    symbol = payload.get("symbol") or "ETH"
+    slot = _copy_sell_holdings().get(
+        (payload.get("chain"), str(payload.get("contract") or "").lower()))
+    held = len((slot or {}).get("tokens") or [])
+    lines = [f"<b>🏷 List mine — {H(str(name))}</b>",
+             f"{H(_chain_name(payload.get('chain')))} · you hold {held}",
+             f"List one at <b>{price} {H(symbol)}</b>? Ownership is "
+             f"re-checked on-chain first; creator fees come out of "
+             f"the price, same as auto-sell."]
+    rows = [[_btn(f"🏷 List at {price} {symbol}", "csellgo", tok)],
+            [_btn("✏️ Set my price", "csellcustom", tok),
+             _btn("✖ Cancel", "cselldismiss")],
+            _nav(back=("copy",))]
+    return "\n".join(lines), rows
 
 
 def _probe_text(chain_key="robinhood"):
@@ -21849,6 +23002,91 @@ async def _ui_dispatch(update, context, query, a, p):
             return await _ui_edit(query, *_scr_copy("That wallet is already off the watchlist."))
         _ok, msg = _copy_remove_wallet(entry.get("address"))
         return await _ui_edit(query, *_scr_copy(msg))
+    if a == "cselltoggle":
+        _copy_sell_set_enabled(not _copy_sell_alerts_enabled())
+        return await _ui_edit(query, *_scr_copy(
+            "Sell alerts " + ("on." if _copy_sell_alerts_enabled()
+                              else "off.")))
+    if a == "copywallets":
+        return await _ui_edit(query, *_scr_copy_wallets())
+    if a == "copywtoggle":
+        wallets = load_wallets()
+        try:
+            w = wallets[int(p[0]) - 1]
+        except (IndexError, ValueError):
+            return await _ui_edit(query, *_scr_copy_wallets())
+        _copy_toggle_selected_wallet(w["address"], wallets)
+        return await _ui_edit(query, *_scr_copy_wallets(
+            _copy_selection_line(wallets) + "."))
+    if a == "copywall":
+        _copy_set_selected(None)
+        return await _ui_edit(query, *_scr_copy_wallets(
+            "Copy mints use every wallet."))
+    if a == "copywnone":
+        _copy_set_selected([])
+        return await _ui_edit(query, *_scr_copy_wallets(
+            "Copy firing paused: no wallet selected."))
+    if a == "copycool":
+        with _COPY_LOCK:
+            cur = _copy_guard_state()["cooldown_hours"]
+        nxt = {1: 6, 6: 24, 24: 1}.get(cur, 6)
+        _copy_set_cooldown_hours(nxt)
+        return await _ui_edit(query, *_scr_copy(
+            f"Copy cooldown: one copy per collection per {nxt}h."))
+    if a == "copyunmute":
+        muted = _copy_muted_contracts()
+        try:
+            m = muted[int(p[0])]
+        except (IndexError, ValueError):
+            return await _ui_edit(query, *_scr_copy())
+        _copy_unmute_contract(m.get("chain"), m.get("contract"))
+        return await _ui_edit(query, *_scr_copy(
+            f"Unmuted {m.get('name') or _short_addr(m.get('contract'))} "
+            f"for copy minting."))
+    if a == "cselldismiss":
+        return await _ui_edit(query, "Dismissed.", [_nav(back=("copy",))])
+    if a == "csellmute":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_copy(
+                "That alert expired. Mute from the next one, or "
+                "/copysell unmute clears mutes."))
+        msg = _copy_sell_mute(payload.get("chain"),
+                              payload.get("contract"),
+                              payload.get("name"))
+        return await _ui_edit(query, H(msg), [_nav(back=("copy",))])
+    if a == "cselllist":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_copy(
+                "That alert expired. Open NFTs held to list manually."))
+        return await _ui_edit(query, *_scr_csell_list(p[0], payload))
+    if a == "csellcustom":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_copy(
+                "That alert expired. Open NFTs held to list manually."))
+        context.user_data["awaiting"] = ("copy_sell_price", p[0])
+        return await _ui_edit(
+            query,
+            f"Send your list price in {H(payload.get('symbol') or 'ETH')} "
+            f"(e.g. 0.05). You'll confirm on the next screen -- "
+            f"nothing lists from the typed number alone.\n\n"
+            f"Send /cancel to back out.",
+            [_nav(back=("copy",))])
+    if a == "csellgo":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_copy(
+                "That alert expired. Open NFTs held to list manually."))
+        _UI_HANDLES.pop(p[0], None)
+        _ok, msg = await asyncio.to_thread(
+            _copy_list_mine_sync, payload.get("chain"),
+            payload.get("contract"), payload.get("price_wei"),
+            payload.get("name"))
+        return await _ui_edit(query, H(msg),
+                              [[_btn("📜 Listings", "listings")],
+                               _nav(back=("copy",))], must=True)
     if a == "mmqty":
         try:
             jid, qty = int(p[0]), int(p[1])
@@ -21925,6 +23163,24 @@ async def _awaiting_text_router(update, context):
     if kind == "copy_add":
         context.args = text.split()
         await cmd_copy(update, context)
+        return
+    if kind == "copy_sell_price":
+        payload = _ui_payload(extra)
+        if payload is None:
+            await update.message.reply_text(
+                "That alert expired. Open NFTs held to list manually.")
+            return
+        try:
+            price_wei = int(Web3.to_wei(text, "ether"))
+            if price_wei <= 0:
+                raise ValueError
+        except Exception:
+            await update.message.reply_text(
+                "That price did not parse. Tap List mine and try "
+                "again, e.g. 0.05")
+            return
+        await _ui_send(context.bot, _chat_id_of(update),
+                       *_scr_csell_list(extra, payload, price_wei))
         return
     if kind == "copy_name":
         _ok, msg = _copy_set_alias(extra, text)
@@ -22091,6 +23347,11 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
         _caddr = job.get("contract") or ""
         lines.append(f"👯 Copied from {_copy_label(job['copy_source'])} — "
                      f"{H(str(_cname))} · <code>{H(str(_caddr))}</code>")
+        # (v2.40.0) Selected wallets skipped pre-fire for gas: one
+        # line, not a failure line each.
+        if job.get("copy_unfunded_skipped"):
+            lines.append("⏭ Skipped (no gas on this chain): "
+                         + H(", ".join(job["copy_unfunded_skipped"])))
     url_btns = []
     for st in states:
         label = H(str(st.get("label") or f"wallet {st.get('wi')}"))
@@ -22141,9 +23402,17 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
             callback_data=f"details:{jid}:{'hide' if show_details else 'show'}")])
     if not any_minted:
         rows.append([InlineKeyboardButton("🔁 Re-arm this job", callback_data=f"rearm:{jid}")])
-    if any_minted and job.get("copy_source"):
-        # (v2.38.0) Mint more of a successful copy, all buttons.
-        rows.append([InlineKeyboardButton("➕ Mint more", callback_data=f"mintmore:{jid}")])
+    if job.get("copy_source"):
+        _copy_row = []
+        if any_minted:
+            # (v2.38.0) Mint more of a successful copy, all buttons.
+            _copy_row.append(InlineKeyboardButton(
+                "➕ Mint more", callback_data=f"mintmore:{jid}"))
+        # (v2.40.0) Mute this collection for copy minting, straight
+        # from the result -- success or failure.
+        _copy_row.append(InlineKeyboardButton(
+            "🔕 Mute collection", callback_data=f"copymute:{jid}"))
+        rows.append(_copy_row)
     return "\n".join(lines), rows
 
 
@@ -24817,7 +26086,10 @@ def _build_app():
     # Copy mint buttons are the primary path).
     app.add_handler(CommandHandler("copyname", cmd_copyname))
     app.add_handler(CommandHandler("copyactivity", cmd_copyactivity))
+    app.add_handler(CommandHandler("copysell", cmd_copysell))
+    app.add_handler(CommandHandler("copywallets", cmd_copywallets))
     app.add_handler(CallbackQueryHandler(mintmore_button, pattern="^mintmore:"))
+    app.add_handler(CallbackQueryHandler(copymute_button, pattern="^copymute:"))
     # (v2.34.0) Five-tools bundle.
     app.add_handler(CommandHandler("leaders", cmd_leaders))
     app.add_handler(CommandHandler("gas", cmd_gas))
@@ -24943,6 +26215,12 @@ def _build_app():
         _dst = asyncio.create_task(_discovery_loop(app))
         _BACKGROUND_TASKS.add(_dst)
         _dst.add_done_callback(_BACKGROUND_TASKS.discard)
+        # (v2.39.0) Copy-sell alerts: one low-frequency task, 5-min
+        # cadence, zero network while off or while nothing is held,
+        # quiet during mint windows -- never touches the fire path.
+        _cst = asyncio.create_task(_copy_sell_loop(app))
+        _BACKGROUND_TASKS.add(_cst)
+        _cst.add_done_callback(_BACKGROUND_TASKS.discard)
         # (v2.17.16) Tell the owner about any state file that could
         # not be read at startup, instead of starting silently empty.
         for _p, _keep in list(_UNREADABLE_STATE_FILES.items()):

@@ -248,8 +248,8 @@ check("mmgo arms via arm_job, paid parks with Confirm (source)",
 check("mintmore handler registered", 'pattern="^mintmore:"' in SRC)
 
 # ---- wiring / version ----------------------------------------------
-check("version 2.38.0", B.MINTBOT_USER_AGENT == "MintBot/2.38.0"
-      and "MintBot v2.38.0" in SRC)
+check("version 2.38.0", B.MINTBOT_USER_AGENT == "MintBot/2.40.0"
+      and "MintBot v2.40.0" in SRC)
 check("fallback commands registered",
       'CommandHandler("copyname", cmd_copyname)' in SRC
       and 'CommandHandler("copyactivity", cmd_copyactivity)' in SRC)

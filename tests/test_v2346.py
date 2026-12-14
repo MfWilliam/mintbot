@@ -568,9 +568,9 @@ check("the fire path never touches the leaders code: run_job has no "
 check("the leaders change touches no mint-flow function: mint_entry "
       "has no leaders references",
       "_leaders" not in seg("mint_entry"))
-check("User-Agent is MintBot/2.38.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
+check("User-Agent is MintBot/2.40.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

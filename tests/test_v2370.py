@@ -410,8 +410,8 @@ finally:
     BOT_MOD.save_discovery_state = saved_save
 
 # ---- wiring ---------------------------------------------------------
-check("version 2.38.0", BOT_MOD._version() == "2.38.0")
-check("header names v2.38.0", "MintBot v2.38.0" in SRC)
+check("version 2.40.0", BOT_MOD._version() == "2.40.0")
+check("header names v2.40.0", "MintBot v2.40.0" in SRC)
 check("/drops handler registered",
       'CommandHandler("drops", cmd_drops)' in SRC)
 home_rows = BOT_MOD._scr_home()[1]

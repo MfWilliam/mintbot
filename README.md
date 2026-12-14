@@ -1,4 +1,4 @@
-# MintBot v2.38.0 — your personal FCFS minting bot
+# MintBot v2.40.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -252,6 +252,32 @@ main wallet (like the Unicorn sale) is not included; `/pnl` says so
 in a permanent footnote. An OpenSea fetch failure fails the whole
 command with a plain line ("OpenSea sales check failed, try again"),
 never a half-filled table, never a crash.
+
+**Copy wallets + anti-spam guard (v2.40.0).** Copy mint -> **Copy
+wallets** picks which of your own wallets copy mints fire from (tap
+to toggle, All / None shortcuts; default all, saved in `copy.json`;
+`/copywallets all|none|1,2` fallback). A selected wallet that cannot
+cover the pre-signed gas ceiling on that chain is skipped before
+firing with one line on the result; if none can cover it, one concise
+message replaces the per-wallet insufficient-funds spam. One
+automatic copy per collection per cooldown window (default 6h, tap
+**Cooldown** on the Copy screen to cycle 1/6/24h) -- repeats from bot
+fleets minting the same drop, or several watched wallets on it, are
+suppressed silently and counted on the Copy screen, and repeat
+failure messages for the same contract+reason collapse to one.
+**Mute collection** on a copy result stops automatic copies of it
+until unmuted on the Copy screen. Mint more and Re-arm are manual
+overrides and ignore the guard and the selection.
+
+**Copy-sell alerts (v2.39.0).** When a copied wallet lists or sells
+a collection the mint wallets hold, the bot pings once (name, price,
+chain, link, how many you hold) with **List mine / Mute collection /
+Dismiss** buttons. Checked every 5 minutes over held chains only,
+quiet during mint windows, on by default; toggle on the Copy mint
+screen (`/copysell on|off|unmute` fallback). List mine shows the
+price first (theirs, or your typed price) and lists only on your
+confirm tap, after an on-chain ownership re-check. Nothing is ever
+listed automatically.
 
 **Storage and sync: reuses what's already there, nothing new.** A new
 local file, `pnl.json` (next to `winrate.json`), holds the minted

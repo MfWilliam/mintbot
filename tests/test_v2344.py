@@ -459,9 +459,9 @@ check("_leaders_text still defaults to ethereum (the picker/button "
       and _seen["chain_key"] == "ethereum"
       and _seen["api_chain"] == "ethereum")
 
-check("User-Agent is MintBot/2.38.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
+check("User-Agent is MintBot/2.40.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

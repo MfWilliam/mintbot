@@ -529,7 +529,7 @@ def make_once_ns(scan_result=None, wallets=None, preflight_result=None,
                                  else [{"address": "0xAAAABBBBCCCCDDDDEEEEFFFF0000111122223333"}]),
         "jobs": {}, "InlineKeyboardMarkup": lambda rows: rows,
         "_btn": lambda label, *parts: label,
-        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
+        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, "_copy_sell_state": lambda: {"enabled": True, "muted": []}, "_copy_contract_block": lambda chain, contract, now_ts=None: (False, "", 0), "_copy_note_suppressed": lambda chain, contract: None, "_copy_note_contract_attempt": lambda *a, **k: None, "_copy_selected_wallets": lambda all_wallets=None: list(all_wallets or []), "_copy_funding_filter": lambda w3, chain, wallets, all_wallets=None: (list(wallets), [], 0, ""), "_copy_failure_message_allowed": lambda *a, **k: True, "_copy_unfunded_text": lambda *a, **k: "unfunded", "_copy_selection_line": lambda all_wallets=None: "Copy wallets: all", "_copy_guard_state": lambda: {"cooldown_hours": 6, "recent": {}, "muted": [], "fail_seen": {}}, "wallet_label": lambda wallets, w: "wallet 1", 
         "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
     }
     lift(ns, "_copy_default", "load_copy_stats", "save_copy_stats_local",
@@ -642,7 +642,7 @@ copylist_ns = {
     "Web3": _FakeWeb3, "CHAINS": FAKE_CHAINS,
     "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
-    "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
+    "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, "_copy_sell_state": lambda: {"enabled": True, "muted": []}, "_copy_contract_block": lambda chain, contract, now_ts=None: (False, "", 0), "_copy_note_suppressed": lambda chain, contract: None, "_copy_note_contract_attempt": lambda *a, **k: None, "_copy_selected_wallets": lambda all_wallets=None: list(all_wallets or []), "_copy_funding_filter": lambda w3, chain, wallets, all_wallets=None: (list(wallets), [], 0, ""), "_copy_failure_message_allowed": lambda *a, **k: True, "_copy_unfunded_text": lambda *a, **k: "unfunded", "_copy_selection_line": lambda all_wallets=None: "Copy wallets: all", "_copy_guard_state": lambda: {"cooldown_hours": 6, "recent": {}, "muted": [], "fail_seen": {}}, "wallet_label": lambda wallets, w: "wallet 1", 
     "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
     "_github_configured": lambda: False,
     "COPY_WATCHLIST_MAX": 10,
@@ -651,6 +651,7 @@ lift(copylist_ns, "_copylist_text", "_copy_log_fallback_active")
 copylist_ns["_copy_stats"] = {"watchlist": {}, "copied": [], "skips": [],
                               "alerts": [], "log_chains": {}, "log_gaps": {}}
 copylist_ns["_COPY_LOG_FAIL_STATE"] = {}
+copylist_ns["_COPY_LOCK"] = threading.Lock()
 
 empty_text = copylist_ns["_copylist_text"]()
 check("/copylist's empty-state text now says detection is seconds, "
@@ -672,12 +673,12 @@ check("/copylist names a chain with no OpenSea fallback (added in "
 # =================================================================
 # PART 8 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.38.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
+check("User-Agent is MintBot/2.40.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.0", ns_v["_version"]() == "2.33.0")
-check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
+check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
 
 check("no new file: copy.json is still the one file this feature "
       "writes (COPY_STATS_FILE / GITHUB_COPY_PATH are unchanged "
@@ -760,13 +761,14 @@ check("the six OpenSea-indexed chains are a SUBSET of the 14 -- "
       and len(REAL_OPENSEA_LISTING_CHAINS) < len(REAL_CHAINS)
       and "elysium" in REAL_CHAINS and "elysium" not in REAL_OPENSEA_LISTING_CHAINS)
 
-check("copy.json's default shape grew by exactly four keys "
-      "(log_chains, log_range_blocks, alerts, log_gaps) -- watchlist/copied/skips are unchanged",
+check("copy.json's default shape grew by exactly five keys "
+      "(log_chains, log_range_blocks, alerts, log_gaps, sell_alerts) -- watchlist/copied/skips are unchanged",
       # The literal is split across two lines in mintbot.py
       # (_copy_default's return), so match it in two fragments:
       # the exact start and the exact end of the dict.
       '{"watchlist": {}, "copied": [], "skips": [], "log_chains": {},' in SRC
-      and '"log_range_blocks": {}, "alerts": [], "log_gaps": {}}' in SRC)
+      and '"log_range_blocks": {}, "alerts": [], "log_gaps": {},' in SRC
+      and '"sell_alerts": {"enabled": True, "seen": [], "muted": []' in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:
