@@ -243,9 +243,9 @@ check("_fee_fields presigned still fails closed on BSC when "
 
 # ------------------------------------------------------------ regression
 check("version is 2.36.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC
-      and "MintBot v2.37.0 - a personal FCFS minting bot." in SRC)
-check("_version() reports 2.37.0", BOT_MOD._version() == "2.37.0")
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC
+      and "MintBot v2.38.0 - a personal FCFS minting bot." in SRC)
+check("_version() reports 2.38.0", BOT_MOD._version() == "2.38.0")
 check("v2.35.1 live-send gas floor intact (300k)",
       BOT_MOD.LIVE_SEND_GAS_FLOOR == 300000)
 check("v2.35.3 Ethereum RPC list unchanged",

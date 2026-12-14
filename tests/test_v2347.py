@@ -297,7 +297,7 @@ def make_report_ns(fetch_stub, floor_by_contract, histories_by_wallet):
           "CHAINS": FAKE_CHAINS,
           "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
           "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
-          "_short_addr": short_addr_stub,
+          "_short_addr": short_addr_stub, "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
           "_redact_urls_in_text": redact_stub,
           "print": lambda *a, **k: None, "quote": lambda s: s,
           "H": html_lib.escape}
@@ -502,7 +502,7 @@ def make_guard_harness(balances, wallets):
           "re": re, "CHAINS": FAKE_CHAINS,
           "GAS_GUARD_REPING_SECS": 24 * 3600,
           "GAS_GUARD_ROBINHOOD_RESERVE_WEI": 10 ** 15,
-          "_short_addr": short_addr_stub,
+          "_short_addr": short_addr_stub, "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
           "_redact_urls_in_text": redact_stub,
           "OWNER_ID": 999, "asyncio": asyncio,
           "print": lambda *a, **k: None}
@@ -648,9 +648,9 @@ check("the fire path never touches the leaders code: run_job has no "
 check("the gas-guard change touches no mint-flow function: "
       "mint_entry has no gas-guard references",
       "gas_guard" not in seg("mint_entry"))
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

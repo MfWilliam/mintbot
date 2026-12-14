@@ -196,7 +196,7 @@ def make_copy_ns(preflight_result=None, arm_result=None,
         "ZERO_ADDRESS": ZERO_ADDRESS,
         "InlineKeyboardMarkup": _FakeMarkup,
         "_btn": _btn_stub,
-        "_short_addr": lambda a: (a or "?")[:10],
+        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
         "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
         "_redact_urls_in_text": lambda t: t,
         "_github_configured": lambda: False,
@@ -504,12 +504,12 @@ check("the poller takes no fire-path lock by name (only its own "
 # ---------------------------------------------------------------
 # Part 12: version bump everywhere v2.30.0 was named
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.31.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.31.0", ns_v["_version"]() == "2.31.0")
-check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
+check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

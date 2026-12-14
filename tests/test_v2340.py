@@ -188,7 +188,7 @@ leaders_ns = {
     "timezone": timezone, "timedelta": timedelta, "ZERO_ADDRESS": ZERO_ADDRESS,
     "CHAINS": FAKE_CHAINS, "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
-    "_short_addr": short_addr_stub, "_redact_urls_in_text": redact_stub,
+    "_short_addr": short_addr_stub, "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False,  "_redact_urls_in_text": redact_stub,
     "print": lambda *a, **k: None, "quote": lambda s: s, "re": re,
     "H": html_lib.escape,
 }
@@ -323,7 +323,7 @@ gg_jobs = {}
 gas_guard_ns = {
     "Web3": FakeWeb3, "Decimal": Decimal, "ROUND_HALF_UP": ROUND_HALF_UP, "time": FakeTime, "threading": __import__("threading"),
     "os": os, "json": json, "CHAINS": FAKE_CHAINS, "jobs": gg_jobs,
-    "_short_addr": short_addr_stub, "_redact_urls_in_text": redact_stub,
+    "_short_addr": short_addr_stub, "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False,  "_redact_urls_in_text": redact_stub,
     "wallet_label": wallet_label_stub, "asyncio": asyncio,
     "print": lambda *a, **k: None,
 }
@@ -440,7 +440,7 @@ floorwatch_ns = {
     "threading": __import__("threading"), "os": os, "json": json, "re": re,
     "CHAINS": FAKE_CHAINS, "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
-    "jobs": fw_jobs, "_short_addr": short_addr_stub, "_redact_urls_in_text": redact_stub,
+    "jobs": fw_jobs, "_short_addr": short_addr_stub, "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False,  "_redact_urls_in_text": redact_stub,
     "asyncio": asyncio, "print": lambda *a, **k: None,
 }
 lift(floorwatch_ns, "_floorwatch_parse_watch_args", "_floorwatch_key")
@@ -619,12 +619,12 @@ check("a new day sends the digest again (the no-double-send guard is "
 # =================================================================
 # PART 5 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.34.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.34.0", ns_v["_version"]() == "2.34.0")
-check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
+check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
 
 check("owner-only gate on every new command (/leaders, /gas, "
       "/watchfloor, /unwatchfloor, /watchlist)",

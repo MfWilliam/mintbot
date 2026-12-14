@@ -529,7 +529,7 @@ def make_once_ns(scan_result=None, wallets=None, preflight_result=None,
                                  else [{"address": "0xAAAABBBBCCCCDDDDEEEEFFFF0000111122223333"}]),
         "jobs": {}, "InlineKeyboardMarkup": lambda rows: rows,
         "_btn": lambda label, *parts: label,
-        "_short_addr": lambda a: (a or "?")[:10],
+        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
         "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
     }
     lift(ns, "_copy_default", "load_copy_stats", "save_copy_stats_local",
@@ -642,7 +642,7 @@ copylist_ns = {
     "Web3": _FakeWeb3, "CHAINS": FAKE_CHAINS,
     "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
     "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
-    "_short_addr": lambda a: (a or "?")[:10],
+    "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
     "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
     "_github_configured": lambda: False,
     "COPY_WATCHLIST_MAX": 10,
@@ -672,12 +672,12 @@ check("/copylist names a chain with no OpenSea fallback (added in "
 # =================================================================
 # PART 8 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.0"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.0", ns_v["_version"]() == "2.33.0")
-check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
+check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
 
 check("no new file: copy.json is still the one file this feature "
       "writes (COPY_STATS_FILE / GITHUB_COPY_PATH are unchanged "

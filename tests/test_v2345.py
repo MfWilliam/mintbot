@@ -287,7 +287,7 @@ def make_report_ns(fetch_stub, histories_by_wallet=None):
           "CHAINS": FAKE_CHAINS,
           "OPENSEA_LISTING_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
           "OPENSEA_API_CHAINS": FAKE_OPENSEA_LISTING_CHAINS,
-          "_short_addr": short_addr_stub,
+          "_short_addr": short_addr_stub, "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
           "_redact_urls_in_text": redact_stub,
           "print": lambda *a, **k: None, "quote": lambda s: s,
           "H": html_lib.escape}
@@ -526,9 +526,9 @@ check("the LP filter and the ranker are never called from the fire "
       "_is_lp_position_collection" not in seg("arm_job")
       and "_is_lp_position_collection" not in seg("run_job"))
 
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

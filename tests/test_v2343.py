@@ -500,7 +500,7 @@ settings_ns = {"html": html, "H": html.escape, "InlineKeyboardButton": Btn,
                "UI_CB_MAX": 64, "CHAINS": REAL_CHAINS, "ENV": {}, "os": os,
                "load_wallets": lambda: [], "CLOCK_ALIGN_MODE": "bounded",
                "LOW_BALANCE_CHAINS": [], "LOW_BALANCE_HOUR": 9,
-               "MAIN_WALLET": "", "MINTBOT_USER_AGENT": "MintBot/2.37.0"}
+               "MAIN_WALLET": "", "MINTBOT_USER_AGENT": "MintBot/2.38.0"}
 lift(settings_ns, "_cb", "_btn", "_nav", "_env_set", "_version", "_scr_settings")
 _, settings_rows = settings_ns["_scr_settings"]()
 settings_cbs = cbs_of(settings_rows)
@@ -519,9 +519,9 @@ check("the Floor watcher sub-menu (Watch/Unwatch/List) is byte-for-byte "
 # =================================================================
 # Part 10: version bump everywhere this file's own convention touches
 # =================================================================
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.37.0" in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.38.0" in SRC)
 
 fails = [n for n, ok in RESULTS if not ok]
 for n, ok in RESULTS:

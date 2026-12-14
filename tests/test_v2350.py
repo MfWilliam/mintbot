@@ -227,7 +227,7 @@ def make_copy_ns(plan=None, arm_price_wei=0, wallets=None, tx_by_hash=None):
         "ZERO_ADDRESS": ZERO_ADDRESS,
         "InlineKeyboardMarkup": _FakeMarkup,
         "_btn": _btn_stub,
-        "_short_addr": lambda a: (a or "?")[:10],
+        "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
         "_chain_name": lambda c: FAKE_CHAINS.get(c, {}).get("name", c),
         "_redact_urls_in_text": lambda t: t,
         "_github_configured": lambda: False,
@@ -881,7 +881,7 @@ def make_pnl_ns():
           "MAIN_WALLET": None,
           "Web3": _FakeWeb3, "Decimal": Decimal,
           "quote": __import__("urllib.parse", fromlist=["quote"]).quote,
-          "_short_addr": lambda a: (a or "?")[:10],
+          "_short_addr": lambda a: (a or "?")[:10], "_copy_label": lambda a, e=None: (str(a or "?"))[:10], "_copy_display_name": lambda e: None, "_copy_activity_line": lambda e, now_ts=None: "activity: stub", "_copy_is_inactive": lambda e, now_ts=None: False, 
           "_github_configured": lambda: False,
           "_github_get_pnl": lambda: None,
           "_github_put_pnl": lambda obj: False,
@@ -1048,10 +1048,10 @@ check("the +6s start delay is NOT implemented (deferred: the spec "
 # ---------------------------------------------------------------
 # Part 13: regression -- version, no duplicates, guards intact
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.37.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC)
+check("User-Agent is MintBot/2.38.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC)
 check("_version() reports 2.36.0",
-      "MintBot v2.37.0" in SRC)
+      "MintBot v2.38.0" in SRC)
 # No duplicate top-level definitions left from the build (the
 # patch scripts wrote some helpers twice; they were deduped).
 _top_names = {}

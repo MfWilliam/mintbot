@@ -99,7 +99,7 @@ ns = {"re": re, "html_lib": html, "H": html.escape,
       "CHAINS": {"ethereum": dict(CHAIN_CFG),
                  "robinhood": {"name": "Robinhood Chain",
                                "explorer": "https://robinhoodchain.blockscout.com"}},
-      "_opensea_request": fake_os_req}
+      "_opensea_request": fake_os_req, "_copy_label": lambda a, e=None: (str(a or "?"))[:10]}
 for _n in ("_short_addr", "_shorten_addrs", "_tid_short", "_grid",
            "_short_failure_reason", "_fire_result_html",
            "_copy_opensea_collection_name"):
@@ -240,8 +240,8 @@ check("wiring: plain fallback and parked message name the NFT too",
 
 # ---- regression: version bump, v2.35.1 gas floor intact, chains untouched
 check("version is 2.36.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.37.0"' in SRC
-      and "MintBot v2.37.0 - a personal FCFS minting bot." in SRC)
+      'MINTBOT_USER_AGENT = "MintBot/2.38.0"' in SRC
+      and "MintBot v2.38.0 - a personal FCFS minting bot." in SRC)
 check("v2.35.1 gas floor intact (300k, live-send estimate branch)",
       "LIVE_SEND_GAS_FLOOR = 300000" in SRC
       and "max(int(gas * 1.2), LIVE_SEND_GAS_FLOOR)" in

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.37.0 - a personal FCFS minting bot.
+MintBot v2.38.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2346,7 +2346,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.37.0"
+MINTBOT_USER_AGENT = "MintBot/2.38.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -7468,6 +7468,14 @@ def _copy_add_wallet(address, mode=None, max_eth=None, selector=None,
             "alert_only": bool(alert_only) if alert_only is not None else bool(old.get("alert_only")),
             "last_mint_seen": old.get("last_mint_seen"),
             "last_copy_at": old.get("last_copy_at"),
+            # (v2.38.0) Names + cached activity. alias is owner-set;
+            # os_name is the cached OpenSea username / ENS fallback;
+            # activity is the last on-demand check's summary. All
+            # optional: old copy.json entries without them load fine.
+            "alias": old.get("alias"),
+            "os_name": old.get("os_name"),
+            "os_name_at": old.get("os_name_at"),
+            "activity": old.get("activity"),
         }
         if mode == "paid":
             if max_eth is not None:
@@ -7495,10 +7503,10 @@ def _copy_add_wallet(address, mode=None, max_eth=None, selector=None,
     suffix = (" (" + "; ".join(extra) + ")") if extra else ""
     if mode == "paid":
         cap = max_eth if max_eth is not None else Web3.from_wei(int(entry.get("max_price_wei") or 0), "ether")
-        return True, (f"Watching {_short_addr(addr_cs)}: paid mode, up to "
+        return True, (f"Watching {_copy_label(addr_cs)}: paid mode, up to "
                       f"{cap} ETH per mint. Paid copies always park for "
                       f"/confirm -- they never auto-fire.{suffix}")
-    return True, f"Watching {_short_addr(addr_cs)}: free mints only.{suffix}"
+    return True, f"Watching {_copy_label(addr_cs)}: free mints only.{suffix}"
 
 
 def _copy_remove_wallet(address):
@@ -7516,7 +7524,254 @@ def _copy_remove_wallet(address):
         save_copy_stats_local()
     _COPY_FAIL_STATE.pop(low, None)
     _sync_copy_durable_background()
-    return True, f"Stopped watching {_short_addr(removed.get('address') or address)}."
+    return True, f"Stopped watching {_copy_label(removed.get('address') or address, removed)}. Tap Add wallet to replace it."
+
+
+# ---- v2.38.0: copy wallet names + on-demand activity -------------------
+# Buttons are the primary path (Copy mint screen -> tap a wallet ->
+# Set name / Activity / Uncopy; "Check activity + names" for all).
+# /copyname and /copyactivity exist only as typed fallbacks. Nothing
+# here polls in the background or touches the fire path: name and
+# activity lookups run only when the owner taps, in a thread.
+COPY_INACTIVE_DAYS = 14
+COPY_NAME_MAX = 40
+COPY_ACTIVITY_WINDOW_DAYS = 30
+
+
+def _copy_entry_for(address):
+    """Watchlist entry (live dict) for an address, or None."""
+    low = str(address or "").lower()
+    with _COPY_LOCK:
+        return _copy_stats.get("watchlist", {}).get(low)
+
+
+def _copy_display_name(entry_or_addr):
+    """Best name for a watched wallet: owner alias, else cached
+    OpenSea username / ENS, else None. Pure, never raises."""
+    try:
+        entry = entry_or_addr if isinstance(entry_or_addr, dict) else _copy_entry_for(entry_or_addr)
+        if not entry:
+            return None
+        for key in ("alias", "os_name"):
+            name = str(entry.get(key) or "").strip()
+            if name:
+                return name[:COPY_NAME_MAX]
+    except Exception:
+        pass
+    return None
+
+
+def _copy_label(address, entry=None):
+    """'Name (0x1234…abcd)' when a name is known, else the short
+    address alone -- the one label every copy surface uses."""
+    addr = (entry or {}).get("address") or address or ""
+    name = _copy_display_name(entry if entry is not None else address)
+    short = _short_addr(addr)
+    return f"{name} ({short})" if name else short
+
+
+def _copy_resolve_ref(ref):
+    """Resolve a typed reference -- 1-based watchlist index, full
+    address, or address suffix -- to (low, entry) or (None, None)."""
+    ref = str(ref or "").strip()
+    with _COPY_LOCK:
+        items = list(_copy_stats.get("watchlist", {}).items())
+    if ref.isdigit():
+        i = int(ref)
+        if 1 <= i <= len(items):
+            return items[i - 1]
+        return None, None
+    low = ref.lower()
+    for k, entry in items:
+        if k == low or (len(low) >= 4 and k.endswith(low)):
+            return k, entry
+    return None, None
+
+
+def _copy_set_alias(ref, alias):
+    """Set/clear a wallet's owner alias. Returns (ok, message).
+    Shared by the Set-name button flow and /copyname."""
+    low, entry = _copy_resolve_ref(ref)
+    if entry is None:
+        return False, "That wallet is not on the watchlist. See /copylist."
+    alias = " ".join(str(alias or "").split())[:COPY_NAME_MAX]
+    if alias.lower() in ("clear", "none", "-"):
+        alias = ""
+    with _COPY_LOCK:
+        cur = _copy_stats["watchlist"].get(low)
+        if cur is None:
+            return False, "That wallet is not on the watchlist. See /copylist."
+        cur["alias"] = alias or None
+        save_copy_stats_local()
+        label = _copy_label(cur.get("address"), cur)
+    _sync_copy_durable_background()
+    if alias:
+        return True, f"Named {label}. It shows everywhere this wallet appears."
+    return True, f"Name cleared for {label}."
+
+
+def _copy_fetch_os_name(address):
+    """OpenSea username for an address, else ENS reverse name, else
+    None. Sync, on-demand only, short timeouts, never raises."""
+    try:
+        status, data, _raw = _opensea_request(
+            "GET", f"/accounts/{address}", timeout=5)
+        if status == 200 and isinstance(data, dict):
+            for key in ("username", "display_name", "name"):
+                name = str(data.get(key) or "").strip()
+                # OpenSea echoes the address itself for unnamed
+                # accounts; that is not a name.
+                if name and name.lower() != str(address).lower():
+                    return name[:COPY_NAME_MAX]
+    except Exception:
+        pass
+    try:
+        w3 = get_w3("ethereum")
+        ens = getattr(w3, "ens", None)
+        if ens is not None:
+            name = ens.name(Web3.to_checksum_address(address))
+            if name:
+                return str(name)[:COPY_NAME_MAX]
+    except Exception:
+        pass
+    return None
+
+
+def _copy_activity_summarize(mint_ts_list, now_ts):
+    """Pure: mint timestamps -> {last_mint_ts, mints_7d, mints_30d}."""
+    ts = sorted(int(t) for t in mint_ts_list if t)
+    return {
+        "last_mint_ts": ts[-1] if ts else None,
+        "mints_7d": sum(1 for t in ts if t >= now_ts - 7 * 86400),
+        "mints_30d": sum(1 for t in ts if t >= now_ts - 30 * 86400),
+    }
+
+
+def _copy_last_active_ts(entry, now_ts=None):
+    """Newest known mint time for a wallet: the cached activity
+    check first, else the pollers' last_mint_seen stamp."""
+    act = (entry or {}).get("activity") or {}
+    if act.get("last_mint_ts"):
+        return int(act["last_mint_ts"])
+    seen = (entry or {}).get("last_mint_seen") or {}
+    try:
+        return int(datetime.fromisoformat(seen["at"]).timestamp())
+    except Exception:
+        return None
+
+
+def _copy_is_inactive(entry, now_ts=None):
+    """True when a wallet shows no mint for COPY_INACTIVE_DAYS.
+    A wallet never checked and never seen minting counts inactive
+    only once it has been watched that long -- a fresh add is not
+    flagged on day one."""
+    now_ts = int(now_ts or time.time())
+    last = _copy_last_active_ts(entry, now_ts)
+    if last:
+        return now_ts - last >= COPY_INACTIVE_DAYS * 86400
+    try:
+        added = int(datetime.fromisoformat(entry["added"]).timestamp())
+    except Exception:
+        return False
+    return now_ts - added >= COPY_INACTIVE_DAYS * 86400
+
+
+def _copy_ago(ts, now_ts=None):
+    if not ts:
+        return "never"
+    secs = max(0, int(now_ts or time.time()) - int(ts))
+    if secs < 3600:
+        return f"{max(1, secs // 60)}m ago"
+    if secs < 86400:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def _copy_activity_line(entry, now_ts=None):
+    """One activity line for /copylist and the Copy screen."""
+    now_ts = int(now_ts or time.time())
+    act = (entry or {}).get("activity") or {}
+    last = _copy_last_active_ts(entry, now_ts)
+    flag = " · ⚠️ INACTIVE" if _copy_is_inactive(entry, now_ts) else ""
+    if act.get("checked_at"):
+        chain = act.get("last_chain")
+        where = f" on {_chain_name(chain)}" if chain else ""
+        return (f"activity: last mint {_copy_ago(last, now_ts)}{where} · "
+                f"{act.get('mints_7d', 0)} mint(s) 7d · "
+                f"{act.get('mints_30d', 0)} mint(s) 30d{flag}")
+    return f"activity: not checked yet · last mint seen {_copy_ago(last, now_ts)}{flag}"
+
+
+def _copy_refresh_activity_sync(only_low=None):
+    """On-demand activity + name refresh (sync; run in a thread).
+    One OpenSea page per wallet per mapped chain, 30-day window,
+    plus one username lookup per wallet. A 429 stops the pass and
+    keeps whatever was already read -- never hammers. Updates the
+    cached os_name/activity on each entry and persists copy.json.
+    Returns a plain-text report. Never raises."""
+    now_ts = int(time.time())
+    after_ts = now_ts - COPY_ACTIVITY_WINDOW_DAYS * 86400
+    with _COPY_LOCK:
+        items = [(k, dict(v)) for k, v in _copy_stats.get("watchlist", {}).items()
+                 if only_low is None or k == only_low]
+    if not items:
+        return "No wallets watched yet."
+    lines = []
+    rate_limited = False
+    for low, entry in items:
+        address = entry.get("address") or low
+        mint_ts, last_chain, last_ts = [], None, 0
+        chains = entry.get("chains") or list(OPENSEA_API_CHAINS)
+        for chain_key in chains:
+            cfg = OPENSEA_API_CHAINS.get(chain_key) or {}
+            api_chain = cfg.get("opensea_api_chain")
+            if not api_chain or chain_key not in CHAINS:
+                continue
+            path = (f"/events/accounts/{address}?event_type=transfer"
+                    f"&event_type=mint&chain={api_chain}&limit=50"
+                    f"&after={after_ts}")
+            try:
+                status, data, _raw = _opensea_request("GET", path, timeout=15)
+            except Exception:
+                status, data = 0, None
+            if status == 429:
+                rate_limited = True
+                break
+            if status != 200 or not isinstance(data, dict):
+                continue
+            for ev in data.get("asset_events") or []:
+                parsed = _parse_mint_transfer_event(ev, address)
+                if parsed is None:
+                    continue
+                try:
+                    ts = int(parsed.get("event_ts") or 0)
+                except Exception:
+                    ts = 0
+                if ts:
+                    mint_ts.append(ts)
+                    if ts > last_ts:
+                        last_ts, last_chain = ts, chain_key
+        summary = _copy_activity_summarize(mint_ts, now_ts)
+        summary["last_chain"] = last_chain
+        summary["checked_at"] = datetime.now(timezone.utc).isoformat()
+        os_name = None if rate_limited else _copy_fetch_os_name(address)
+        with _COPY_LOCK:
+            cur = _copy_stats["watchlist"].get(low)
+            if cur is not None:
+                cur["activity"] = summary
+                if os_name:
+                    cur["os_name"] = os_name
+                    cur["os_name_at"] = summary["checked_at"]
+                save_copy_stats_local()
+                entry = dict(cur)
+        lines.append(f"- {_copy_label(address, entry)}: "
+                     f"{_copy_activity_line(entry, now_ts)}")
+        if rate_limited:
+            lines.append("OpenSea rate-limited the check -- showing what "
+                         "was read before it stopped. Try again in a bit.")
+            break
+    _sync_copy_durable_background()
+    return "\n".join(lines)
 
 
 def _copy_arm_lock(chain, contract):
@@ -7801,7 +8056,7 @@ def _copylist_text():
         lines.append(f"Watching {len(wl)}/{COPY_WATCHLIST_MAX} wallet(s):")
         copied_all = _copy_stats.get("copied") or []
         skips_all = _copy_stats.get("skips") or []
-        for low, entry in wl.items():
+        for idx, (low, entry) in enumerate(wl.items(), start=1):
             mode = entry.get("mode", "free")
             added = str(entry.get("added") or "?")[:10]
             if mode == "paid":
@@ -7817,7 +8072,8 @@ def _copylist_text():
                            if (c.get("watched_wallet") or "").lower() == low)
             n_skipped = sum(1 for s in skips_all
                             if (s.get("wallet") or "").lower() == low)
-            lines.append(f"- {_short_addr(addr)} · {mode_txt} · added {added}")
+            lines.append(f"{idx}. {_copy_label(addr, entry)} · {mode_txt} · added {added}")
+            lines.append(f"  {_copy_activity_line(entry)}")
             lines.append(f"  copies: {n_copied} · skips: {n_skipped}")
             settings = []
             if entry.get("alert_only"):
@@ -7853,7 +8109,7 @@ def _copylist_text():
             outcome_txt = f" · {outcome}" if outcome else ""
             lines.append(f"- job #{c.get('job_id')} · {_chain_name(c.get('chain'))} · "
                          f"{_short_addr(c.get('contract'))}#{c.get('token_id')} "
-                         f"(from {_short_addr(c.get('watched_wallet'))}){outcome_txt}")
+                         f"(from {_copy_label(c.get('watched_wallet'))}){outcome_txt}")
     log_fallback_chains = [c for c in CHAINS if _copy_log_fallback_active(c)]
     if log_fallback_chains:
         lines.append("")
@@ -7883,7 +8139,7 @@ def _copylist_text():
         for s in skips:
             lines.append(f"- {_chain_name(s.get('chain'))} "
                          f"{_short_addr(s.get('contract') or '')} "
-                         f"(from {_short_addr(s.get('wallet') or '')}): "
+                         f"(from {_copy_label(s.get('wallet') or '')}): "
                          f"{s.get('reason')}")
     lines.append("")
     lines.append("Synced to a durable store outside this server."
@@ -7903,7 +8159,7 @@ def _copyskips_text():
     for s in skips:
         lines.append(f"- {_chain_name(s.get('chain'))} "
                      f"{_short_addr(s.get('contract') or '')} "
-                     f"(from {_short_addr(s.get('wallet') or '')}): "
+                     f"(from {_copy_label(s.get('wallet') or '')}): "
                      f"{s.get('reason')}")
     return "\n".join(lines)
 
@@ -8063,6 +8319,32 @@ async def cmd_uncopy(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ok, msg = _copy_remove_wallet(args[0])
     await update.message.reply_text(msg)
+
+
+async def cmd_copyname(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.38.0) /copyname <number|wallet> <name> -- typed fallback;
+    the button path is Copy mint -> tap wallet -> Set name."""
+    if not await _owner_only(update):
+        return
+    args = list(context.args or [])
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /copyname <watchlist number or wallet> <name>\n"
+            "Or tap Copy mint, tap the wallet, then Set name. "
+            "/copyname <number> clear removes a name.")
+        return
+    _ok, msg = _copy_set_alias(args[0], " ".join(args[1:]))
+    await update.message.reply_text(msg)
+
+
+async def cmd_copyactivity(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.38.0) /copyactivity -- typed fallback for the Copy
+    screen's Check activity + names button. On-demand only."""
+    if not await _owner_only(update):
+        return
+    await update.message.reply_text("Checking activity + names…")
+    text = await asyncio.to_thread(_copy_refresh_activity_sync)
+    await update.message.reply_text(text)
 
 
 def _parse_mint_transfer_event(ev, watched_address):
@@ -8276,7 +8558,7 @@ async def _copy_after_arm(app, entry, job, arm_text, chain, contract,
             _caddr = job.get("contract") or contract
             await app.bot.send_message(
                 chat_id=OWNER_ID,
-                text=(f"👯 Copy from {_short_addr(watched)}: a PAID mint parked as "
+                text=(f"👯 Copy from {_copy_label(watched)}: a PAID mint parked as "
                       f"job #{jid} ({CHAINS[chain]['name']}), {price_txt} ETH. "
                       f"{_cname} · {_caddr}. "
                       f"/confirm {jid} to arm it, or /cancel {jid} to drop it."),
@@ -8494,7 +8776,7 @@ async def _copy_consider_candidate(app, entry, cand):
             try:
                 await app.bot.send_message(
                     chat_id=OWNER_ID,
-                    text=(f"👀 {_short_addr(watched)} minted "
+                    text=(f"👀 {_copy_label(watched)} minted "
                           f"{CHAINS[chain]['name']} {Web3.to_checksum_address(contract)[:10]}… "
                           f"token #{token_id} (alert-only, not copied)."))
             except Exception as e:
@@ -8679,7 +8961,7 @@ async def _copy_poll_one_wallet(app, low, entry):
             try:
                 await app.bot.send_message(
                     chat_id=OWNER_ID,
-                    text=f"✅ Copy watch on {_short_addr(entry.get('address'))} is "
+                    text=f"✅ Copy watch on {_copy_label(entry.get('address'), entry)} is "
                          f"reachable again.")
             except Exception:
                 pass
@@ -8692,7 +8974,7 @@ async def _copy_poll_one_wallet(app, low, entry):
             try:
                 await app.bot.send_message(
                     chat_id=OWNER_ID,
-                    text=(f"⚠️ Copy watch on {_short_addr(entry.get('address'))}: "
+                    text=(f"⚠️ Copy watch on {_copy_label(entry.get('address'), entry)}: "
                           f"OpenSea has not answered in {st['consec_fail']} tries. "
                           f"Still watching quietly -- I'll say when it recovers."))
             except Exception as e:
@@ -8748,7 +9030,7 @@ async def _copy_poll_loop(app):
                     await _copy_poll_one_wallet(app, low, entry)
                 except Exception as e:
                     print(f"[copy] poll failed for "
-                          f"{_short_addr(entry.get('address'))}: "
+                          f"{_copy_label(entry.get('address'), entry)}: "
                           f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
                 await asyncio.sleep(COPY_POLL_STAGGER_SECS)
             remaining = COPY_POLL_INTERVAL_SECS - COPY_POLL_STAGGER_SECS * len(wallets)
@@ -15468,7 +15750,7 @@ async def run_job(app, jid):
             _cname = (job.get("copy_collection_name") or job.get("name")
                       or "Unknown collection")
             _caddr = job.get("contract") or ""
-            _copy_line = (f"\nCopied from {_short_addr(job['copy_source'])} — "
+            _copy_line = (f"\nCopied from {_copy_label(job['copy_source'])} — "
                           f"{_cname} · {_caddr}")
         _msg = (f"Job #{jid}{name_txt} {headline}:\n\n"
                 + "\n".join(_quiet_lines) + _copy_line + _early_line)
@@ -16490,6 +16772,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/copy <wallet> [paid [max ETH]]  watch a wallet, copy its mints\n"
         "/copylist  the watchlist, recent copies and recent skips\n"
         "/uncopy <wallet>  stop watching a wallet\n"
+        "/copyname <n> <name>  name a copied wallet (or use Copy mint buttons)\n"
+        "/copyactivity  check copied wallets are still active\n"
         "/leaders [chain]  top 5 mint wallets by recent activity (default ethereum)\n"
         "/gas  mint wallet balances vs their gas reserve, every chain\n"
         "/watchfloor <contract> <price_eth> [chain]  ping when a floor crosses that price\n"
@@ -19921,7 +20205,8 @@ UI_LIST_SHOWN = 10
 UI_SLOW = {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
            "drops", "dropsfree",
            "replace", "wnew", "wfund",
-           "leaderschain", "gas", "fwlist"}  # (v2.34.2) new network-bound hub
+           "leaderschain", "gas", "fwlist", "copyact", "copywact",
+           "mmgo"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
            # buttons; "leaders" renamed "leaderschain" in v2.34.3 (it is now
            # the network-bound report step, reached after the new, instant,
            # no-network chain-picker step "leaderspick" -- deliberately NOT
@@ -20822,6 +21107,7 @@ def _scr_copy(notice=""):
                      "stages and slower drops.")
     else:
         lines.append(f"Watching {len(wl)}/{COPY_WATCHLIST_MAX}:")
+        lines.append("Tap a wallet to name it, check activity, or uncopy it.")
         for low, entry in wl.items():
             mode = entry.get("mode", "free")
             if mode == "paid":
@@ -20832,8 +21118,10 @@ def _scr_copy(notice=""):
                 mode_txt = f"paid up to {cap} ETH"
             else:
                 mode_txt = "free only"
-            lines.append(f"- <code>{H(_short_addr(entry.get('address') or low))}</code>"
-                         f" · {H(mode_txt)}")
+            _flag = " · ⚠️ INACTIVE" if _copy_is_inactive(entry) else ""
+            lines.append(f"- {H(_copy_label(entry.get('address') or low, entry))}"
+                         f" · {H(mode_txt)}{_flag}")
+            lines.append(f"  {H(_copy_activity_line(entry))}")
     copied = list(reversed(_copy_stats.get("copied") or []))[:5]
     if copied:
         lines.append("")
@@ -20841,9 +21129,12 @@ def _scr_copy(notice=""):
         for c in copied:
             lines.append(f"- job #{c.get('job_id')} · {H(_chain_name(c.get('chain')))} · "
                          f"{H(_short_addr(c.get('contract')))}#{H(str(c.get('token_id')))}")
-    buttons = [_btn(f"❌ {_short_addr(entry.get('address') or low)}", "copyun", low[-6:])
+    buttons = [_btn(f"👤 {_copy_display_name(entry) or _short_addr(entry.get('address') or low)}",
+                    "copyw", low[-6:])
                for low, entry in wl.items()]
     rows = _grid(buttons, per_row=2)
+    if wl:
+        rows.append([_btn("🔄 Check activity + names", "copyact")])
     rows.append([_btn("➕ Add wallet", "copyadd")])
     rows.append(_nav())
     return "\n".join(lines), rows
@@ -20861,6 +21152,170 @@ def _copy_wallet_by_suffix(suf):
             if low.endswith(suf):
                 return low, dict(entry)
     return None, None
+
+
+def _scr_copy_wallet(suf, notice=""):
+    """(v2.38.0) One watched wallet: name, activity, and the three
+    button actions -- Set name, Check activity, Uncopy."""
+    low, entry = _copy_wallet_by_suffix(suf)
+    if entry is None:
+        return _scr_copy("That wallet is already off the watchlist.")
+    addr = entry.get("address") or low
+    lines = [f"<b>👤 {H(_copy_label(addr, entry))}</b>"]
+    if notice:
+        lines.append(f"<i>{H(notice)}</i>")
+    lines.append(f"<code>{H(addr)}</code>")
+    name = _copy_display_name(entry)
+    lines.append(f"Name: {H(name) if name else 'none yet'}"
+                 + (" (your alias)" if entry.get("alias")
+                    else " (OpenSea/ENS)" if entry.get("os_name") else ""))
+    lines.append(H(_copy_activity_line(entry)))
+    seen = entry.get("last_mint_seen") or {}
+    if seen:
+        lines.append(f"Last mint seen: {H(str(seen.get('at') or '?')[:16])} · "
+                     f"{H(_chain_name(seen.get('chain')))}")
+    if _copy_is_inactive(entry):
+        lines.append(f"⚠️ No mint in {COPY_INACTIVE_DAYS}+ days. "
+                     "Uncopy it and add a replacement.")
+    rows = [[_btn("✏️ Set name", "copyname", low[-6:]),
+             _btn("📊 Check activity", "copywact", low[-6:])],
+            [_btn("❌ Uncopy", "copyunask", low[-6:])],
+            _nav(back=("copy",))]
+    return "\n".join(lines), rows
+
+
+def _scr_copy_unask(suf):
+    low, entry = _copy_wallet_by_suffix(suf)
+    if entry is None:
+        return _scr_copy("That wallet is already off the watchlist.")
+    label = _copy_label(entry.get("address") or low, entry)
+    lines = [f"<b>Stop watching {H(label)}?</b>",
+             "You can add a replacement straight after."]
+    rows = [[_btn("❌ Yes, uncopy", "copyun", low[-6:]),
+             _btn("↩️ Keep it", "copyw", low[-6:])],
+            _nav(back=("copy",))]
+    return "\n".join(lines), rows
+
+
+def _scr_copy_activity(report):
+    """(v2.38.0) Activity report screen: inactive wallets get a
+    one-tap Uncopy button each, plus Add replacement."""
+    lines = ["<b>📊 Copy wallet activity</b>", f"<pre>{H(report)}</pre>"]
+    wl = _copy_stats.get("watchlist") or {}
+    inactive = [(low, e) for low, e in wl.items() if _copy_is_inactive(e)]
+    rows = []
+    if inactive:
+        lines.append(f"⚠️ {len(inactive)} inactive (no mint in "
+                     f"{COPY_INACTIVE_DAYS}+ days):")
+        rows += _grid([_btn(f"❌ {_copy_display_name(e) or _short_addr(e.get('address') or low)}",
+                            "copyunask", low[-6:]) for low, e in inactive],
+                      per_row=2)
+    rows.append([_btn("🔄 Check again", "copyact"),
+                 _btn("➕ Add wallet", "copyadd")])
+    rows.append(_nav(back=("copy",)))
+    return "\n".join(lines), rows
+
+
+# ---- v2.38.0: Mint more after a successful copy ------------------------
+# The success message carries a "Mint more" button. Tapping it opens
+# qty -> wallets -> arm, all buttons. Arming goes through arm_job
+# with price_eth=0 exactly like a copy: preflight reads the real
+# on-chain price per wallet (per-wallet limits / already-minted
+# wallets are skipped there), a free mint arms, a paid mint parks as
+# needs-confirm with the exact price -- never auto-paid. Auto-send
+# and auto-sell stay off.
+MINTMORE_QTYS = (1, 2, 3, 5)
+
+
+def _mintmore_job(orig, qty, wallet_addrs):
+    """Build the mint-more job from the finished copy job. Pure."""
+    job = {
+        "chain": orig.get("chain"),
+        "contract": orig.get("contract"),
+        "qty": int(qty),
+        "price_eth": 0.0,
+        "selector": orig.get("selector") or DEFAULT_MINT_SELECTOR,
+        "start_utc": datetime.now(timezone.utc).isoformat(),
+        "wait_open": False,
+        "wallets": list(wallet_addrs) or None,
+        "status": "scheduled",
+        "autosend": False,
+        "result": "",
+        "max_fee_wei": orig.get("max_fee_wei"),
+        "max_total_wei": orig.get("max_total_wei"),
+        "tip_wei": None,
+        "sell_target_wei": None,
+        "copy_source": orig.get("copy_source"),
+        "copy_collection_name": orig.get("copy_collection_name"),
+        "mintmore_of": orig.get("id"),
+    }
+    if orig.get("mode") == "calldata":
+        # Same calldata, same value: qty is baked into the calldata,
+        # so a calldata mint-more is always one more.
+        job.update({"mode": "calldata", "qty": 1,
+                    "mint_data": orig.get("mint_data"),
+                    "per_wallet_calldata": orig.get("per_wallet_calldata") or {},
+                    "price_eth": orig.get("price_eth") or 0.0,
+                    "price_wei": orig.get("price_wei")})
+    elif orig.get("mode") == "opensea":
+        job.update({"mode": "opensea", "slug": orig.get("slug"),
+                    "stage_uuid": orig.get("stage_uuid"),
+                    "stage_label": orig.get("stage_label"),
+                    "stage_type": orig.get("stage_type"),
+                    "stage_price_wei": orig.get("stage_price_wei"),
+                    "name": orig.get("name")})
+    return job
+
+
+def _scr_mintmore_qty(jid):
+    job = jobs.get(jid)
+    if job is None:
+        return _scr_home(f"Job #{jid} is gone.")
+    name = job.get("copy_collection_name") or job.get("name") or "this drop"
+    lines = [f"<b>➕ Mint more — {H(str(name))}</b>",
+             f"{H(_chain_name(job.get('chain')))} · "
+             f"<code>{H(str(job.get('contract') or ''))}</code>",
+             "How many more per wallet? The price is re-read on-chain: "
+             "free arms straight away, paid parks for your confirm."]
+    rows = [_grid([_btn(f"{q} more", "mmqty", jid, q) for q in MINTMORE_QTYS],
+                  per_row=4)[0],
+            _nav()]
+    return "\n".join(lines), rows
+
+
+def _scr_mintmore_wallets(tok, payload):
+    wallets = load_wallets()
+    picked = set(payload.get("wallets") or [])
+    lines = [f"<b>➕ Mint {payload.get('qty')} more — pick wallets</b>",
+             "Tap to toggle. Wallets at their per-wallet limit are "
+             "skipped automatically at arm time."]
+    btns = []
+    for i, w in enumerate(wallets, start=1):
+        mark = "✅" if w["address"].lower() in picked else "⬜"
+        btns.append(_btn(f"{mark} {wallet_label(wallets, w)}", "mmw", tok, i))
+    rows = _grid(btns, per_row=2)
+    rows.append([_btn("👛 All wallets", "mmall", tok),
+                 _btn("🚀 Mint more", "mmgo", tok)])
+    rows.append(_nav())
+    return "\n".join(lines), rows
+
+
+async def mintmore_button(update, context):
+    """Entry: the Mint more button on a copy success message."""
+    query = update.callback_query
+    await query.answer()
+    if not await _owner_only(update):
+        return
+    try:
+        jid = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        return
+    job = jobs.get(jid)
+    if job is None or not job.get("copy_source"):
+        await _ui_send(context.bot, _chat_id_of(update),
+                       *_scr_home(f"Job #{jid} is gone."))
+        return
+    await _ui_send(context.bot, _chat_id_of(update), *_scr_mintmore_qty(jid))
 
 
 def _probe_text(chain_key="robinhood"):
@@ -21364,12 +21819,83 @@ async def _ui_dispatch(update, context, query, a, p):
             "Paid mode: <code>&lt;address&gt; paid &lt;max ETH&gt;</code>\n\n"
             "Send /cancel to back out.",
             [_nav(back=("copy",))])
+    if a == "copyw":
+        return await _ui_edit(query, *_scr_copy_wallet(p[0] if p else ""))
+    if a == "copyname":
+        low, entry = _copy_wallet_by_suffix(p[0] if p else "")
+        if entry is None:
+            return await _ui_edit(query, *_scr_copy("That wallet is already off the watchlist."))
+        context.user_data["awaiting"] = ("copy_name", low[-6:])
+        return await _ui_edit(
+            query,
+            f"Send the name for {_copy_label(entry.get('address'), entry)} "
+            f"(or send 'clear' to remove it).\n\nSend /cancel to back out.",
+            [_nav(back=("copyw", low[-6:]))])
+    if a == "copyact":
+        report = await asyncio.to_thread(_copy_refresh_activity_sync)
+        return await _ui_edit(query, *_scr_copy_activity(report), must=True)
+    if a == "copywact":
+        low, entry = _copy_wallet_by_suffix(p[0] if p else "")
+        if entry is None:
+            return await _ui_edit(query, *_scr_copy("That wallet is already off the watchlist."))
+        await asyncio.to_thread(_copy_refresh_activity_sync, low)
+        return await _ui_edit(query, *_scr_copy_wallet(low[-6:], "Activity checked."),
+                              must=True)
+    if a == "copyunask":
+        return await _ui_edit(query, *_scr_copy_unask(p[0] if p else ""))
     if a == "copyun":
         low, entry = _copy_wallet_by_suffix(p[0] if p else "")
         if entry is None:
             return await _ui_edit(query, *_scr_copy("That wallet is already off the watchlist."))
         _ok, msg = _copy_remove_wallet(entry.get("address"))
         return await _ui_edit(query, *_scr_copy(msg))
+    if a == "mmqty":
+        try:
+            jid, qty = int(p[0]), int(p[1])
+        except (IndexError, ValueError):
+            return await _ui_edit(query, *_scr_home("That button is from an older version."))
+        if jobs.get(jid) is None:
+            return await _ui_edit(query, *_scr_home(f"Job #{jid} is gone."))
+        wallets = load_wallets()
+        payload = {"jid": jid, "qty": qty,
+                   "wallets": [wallets[0]["address"].lower()] if wallets else []}
+        tok = _ui_handle(payload)
+        return await _ui_edit(query, *_scr_mintmore_wallets(tok, payload))
+    if a in ("mmw", "mmall"):
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_home("That Mint more screen expired. Tap Mint more again."))
+        wallets = load_wallets()
+        if a == "mmall":
+            payload["wallets"] = [w["address"].lower() for w in wallets]
+        else:
+            try:
+                w = wallets[int(p[1]) - 1]
+            except (IndexError, ValueError):
+                return await _ui_edit(query, *_scr_mintmore_wallets(p[0], payload))
+            picked = set(payload.get("wallets") or [])
+            addr = w["address"].lower()
+            picked.discard(addr) if addr in picked else picked.add(addr)
+            payload["wallets"] = sorted(picked)
+        return await _ui_edit(query, *_scr_mintmore_wallets(p[0], payload))
+    if a == "mmgo":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_home("That Mint more screen expired. Tap Mint more again."))
+        orig = jobs.get(payload.get("jid"))
+        if orig is None:
+            return await _ui_edit(query, *_scr_home("That job is gone."))
+        if not payload.get("wallets"):
+            return await _ui_edit(query, *_scr_mintmore_wallets(p[0], payload))
+        _UI_HANDLES.pop(p[0], None)
+        job = _mintmore_job(orig, payload.get("qty") or 1, payload["wallets"])
+        text = await arm_job(context.application, job, _chat_id_of(update))
+        rows = [_nav(back=("copy",))]
+        if job.get("status") == "needs-confirm" and job.get("id") is not None:
+            # Paid (or price changed): exact-price confirm, never auto-pay.
+            rows = [[_btn("✅ Confirm", "confirm", job["id"]),
+                     _btn("❌ Cancel", "cancel", job["id"])]] + rows
+        return await _ui_edit(query, f"<pre>{H(text)}</pre>", rows, must=True)
     return await _ui_edit(query, *_scr_home("That button is from an older version."))
 
 
@@ -21399,6 +21925,10 @@ async def _awaiting_text_router(update, context):
     if kind == "copy_add":
         context.args = text.split()
         await cmd_copy(update, context)
+        return
+    if kind == "copy_name":
+        _ok, msg = _copy_set_alias(extra, text)
+        await update.message.reply_text(msg)
         return
     if kind == "mintcalldata":
         context.args = text.split()
@@ -21559,7 +22089,7 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
         _cname = (job.get("copy_collection_name") or job.get("name")
                   or "Unknown collection")
         _caddr = job.get("contract") or ""
-        lines.append(f"👯 Copied from {_short_addr(job['copy_source'])} — "
+        lines.append(f"👯 Copied from {_copy_label(job['copy_source'])} — "
                      f"{H(str(_cname))} · <code>{H(str(_caddr))}</code>")
     url_btns = []
     for st in states:
@@ -21611,6 +22141,9 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
             callback_data=f"details:{jid}:{'hide' if show_details else 'show'}")])
     if not any_minted:
         rows.append([InlineKeyboardButton("🔁 Re-arm this job", callback_data=f"rearm:{jid}")])
+    if any_minted and job.get("copy_source"):
+        # (v2.38.0) Mint more of a successful copy, all buttons.
+        rows.append([InlineKeyboardButton("➕ Mint more", callback_data=f"mintmore:{jid}")])
     return "\n".join(lines), rows
 
 
@@ -22615,7 +23148,9 @@ def _leaders_report_text(chain_key, api_chain):
                      "excluded from realised profit.)")
     lines.append("")
     for i, r in enumerate(top, start=1):
-        lines.append(f"{i}. <code>{r['addr']}</code>")
+        _lname = _copy_display_name(r['addr'])
+        lines.append(f"{i}. {H(_lname) + ' ' if _lname else ''}<code>{r['addr']}</code>"
+                     + (" · 👯 watching" if _lname else ""))
         st = f"{r['sell_through'] * 100:.0f}%"
         realised_txt = f"${_usd2(r['realised_usd'])}"
         avg_txt = (f"${_usd2(r['avg_profit_usd'])}" if r["avg_profit_usd"] is not None else "n/a")
@@ -24278,6 +24813,11 @@ def _build_app():
     app.add_handler(CommandHandler("copylist", cmd_copylist))
     app.add_handler(CommandHandler("copyskips", cmd_copyskips))
     app.add_handler(CommandHandler("uncopy", cmd_uncopy))
+    # (v2.38.0) Copy wallet names + activity (typed fallbacks; the
+    # Copy mint buttons are the primary path).
+    app.add_handler(CommandHandler("copyname", cmd_copyname))
+    app.add_handler(CommandHandler("copyactivity", cmd_copyactivity))
+    app.add_handler(CallbackQueryHandler(mintmore_button, pattern="^mintmore:"))
     # (v2.34.0) Five-tools bundle.
     app.add_handler(CommandHandler("leaders", cmd_leaders))
     app.add_handler(CommandHandler("gas", cmd_gas))

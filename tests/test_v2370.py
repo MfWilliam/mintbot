@@ -1,4 +1,4 @@
-"""v2.37.0 checks: drop discovery (/drops, Drops button, free-drop
+"""v2.38.0 checks: drop discovery (/drops, Drops button, free-drop
 alerts).
 
 Owner-approved 2026-12-12 after the Mintooor (koslabs) comparison:
@@ -49,7 +49,7 @@ network, no real RPC):
     holds the alert without marking it alerted
   - wiring: /drops handler registered, Drops button on home,
     ui dispatch branches, discovery loop started in _rearm,
-    state loaded at startup, help text, version 2.37.0
+    state loaded at startup, help text, version 2.38.0
   - regressions: 14 chains, BSC present, digest untouched shape
 
 Run: python tests/test_v2370.py   (or set MINTBOT_DIR)
@@ -410,8 +410,8 @@ finally:
     BOT_MOD.save_discovery_state = saved_save
 
 # ---- wiring ---------------------------------------------------------
-check("version 2.37.0", BOT_MOD._version() == "2.37.0")
-check("header names v2.37.0", "MintBot v2.37.0" in SRC)
+check("version 2.38.0", BOT_MOD._version() == "2.38.0")
+check("header names v2.38.0", "MintBot v2.38.0" in SRC)
 check("/drops handler registered",
       'CommandHandler("drops", cmd_drops)' in SRC)
 home_rows = BOT_MOD._scr_home()[1]

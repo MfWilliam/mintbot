@@ -1,4 +1,4 @@
-# MintBot v2.37.0 — your personal FCFS minting bot
+# MintBot v2.38.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
