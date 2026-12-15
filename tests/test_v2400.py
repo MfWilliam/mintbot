@@ -338,8 +338,8 @@ check("consider checks guard before preflight, funding pre-fire",
       < seg("_copy_consider_candidate").find("_copy_preflight_one")
       and "_copy_funding_filter" in seg("_copy_consider_candidate")
       and "_copy_selected_wallets" in seg("_copy_consider_candidate"))
-check("version 2.40.0", B.MINTBOT_USER_AGENT == "MintBot/2.40.0"
-      and "MintBot v2.40.0" in SRC)
+check("version 2.40.0", B.MINTBOT_USER_AGENT == "MintBot/2.41.0"
+      and "MintBot v2.41.0" in SRC)
 check("14 chains intact", len(B.CHAINS) == 14)
 
 failed = [n for n, ok in RESULTS if not ok]

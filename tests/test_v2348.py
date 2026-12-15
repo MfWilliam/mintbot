@@ -188,9 +188,9 @@ check("a 429: the loop keeps its normal cadence (stagger then "
       _run_loop({"a": {"address": "0xabc"}}, True, 2) == [5, 25])
 
 # --- Part 4: regression ---
-check("User-Agent is MintBot/2.40.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
-check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
+check("User-Agent is MintBot/2.41.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.41.0"' in SRC)
+check("the header names v2.36.0", "MintBot v2.41.0" in SRC)
 check("the chain-log detector is untouched: still 5s per chain",
       LOG_POLL == 5)
 check("the copy decision tree is untouched: _copy_consider_candidate "

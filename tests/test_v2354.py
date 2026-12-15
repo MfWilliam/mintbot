@@ -438,8 +438,8 @@ check("wiring: LP skip returns before arm_job can run",
 
 # ---------------------------------------------------------------- regression
 check("version is 2.36.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC
-      and "MintBot v2.40.0 - a personal FCFS minting bot." in SRC)
+      'MINTBOT_USER_AGENT = "MintBot/2.41.0"' in SRC
+      and "MintBot v2.41.0 - a personal FCFS minting bot." in SRC)
 check("v2.35.1 gas floor intact (300k, live-send estimate branch)",
       "LIVE_SEND_GAS_FLOOR = 300000" in SRC
       and "max(int(gas * 1.2), LIVE_SEND_GAS_FLOOR)" in SRC)

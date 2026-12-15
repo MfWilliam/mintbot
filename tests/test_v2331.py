@@ -619,11 +619,11 @@ check("once a last-checked block exists, a normal (non-first) poll "
 # =================================================================
 # PART 8 -- hard-rule checks + version bump
 # =================================================================
-check("User-Agent is MintBot/2.40.0", 'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
+check("User-Agent is MintBot/2.41.0", 'MINTBOT_USER_AGENT = "MintBot/2.41.0"' in SRC)
 ns_v = {"MINTBOT_USER_AGENT": "MintBot/2.33.1"}
 lift(ns_v, "_version")
 check("_version() reports 2.33.1", ns_v["_version"]() == "2.33.1")
-check("the header names v2.36.0", "MintBot v2.40.0" in SRC)
+check("the header names v2.36.0", "MintBot v2.41.0" in SRC)
 
 check("no new secret or env var was introduced for either fix "
       "(no COPY_LOG_RPC_*, no new ENV/os.environ pattern tied to "

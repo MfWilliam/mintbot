@@ -188,10 +188,10 @@ check("a fixed gas_limit still passes through when the estimate "
 # ---------------------------------------------------------------
 # Regression -- version bump, and nothing else touched
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.40.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
+check("User-Agent is MintBot/2.41.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.41.0"' in SRC)
 check("_version() reports 2.36.0",
-      "MintBot v2.40.0" in SRC)
+      "MintBot v2.41.0" in SRC)
 _mint_src = seg("_mint_tx_dict")
 check("the estimate branch clamps with max(..., "
       "LIVE_SEND_GAS_FLOOR)",

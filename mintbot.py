@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.40.0 - a personal FCFS minting bot.
+MintBot v2.42.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2346,7 +2346,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.40.0"
+MINTBOT_USER_AGENT = "MintBot/2.42.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -6095,13 +6095,23 @@ def _listings_text(active_only=True):
     lines = []
     for l in rows:
         cfg = CHAINS.get(l.get("chain"), {})
-        price = Web3.from_wei(int(l.get("price_wei") or 0), "ether")
+        # (v2.41.0) A Sell-flow listing can be priced in an ERC20
+        # (USDG on Robinhood): price_wei then holds that token's
+        # smallest units, so display with its own decimals/symbol.
+        _dec = l.get("currency_decimals")
+        if _dec is not None and l.get("currency_symbol"):
+            price = (Decimal(int(l.get("price_wei") or 0))
+                     / (Decimal(10) ** int(_dec)))
+            price = f"{price} {l['currency_symbol']}"
+        else:
+            price = (f"{Web3.from_wei(int(l.get('price_wei') or 0), 'ether')} "
+                     f"{cfg.get('symbol', 'ETH')}")
         wallet = l.get("wallet") or "?"
         short_wallet = f"{wallet[:6]}...{wallet[-4:]}" if len(wallet) > 10 else wallet
         name = l.get("name") or l.get("contract", "?")
         lines.append(
             f"{name} #{l.get('token_id')} on {cfg.get('name', l.get('chain'))}\n"
-            f"  Wallet: {short_wallet}  Price: {price} {cfg.get('symbol', 'ETH')}\n"
+            f"  Wallet: {short_wallet}  Price: {price}\n"
             f"  {l.get('listing_url') or '(no URL)'}")
     return "\n\n".join(lines)
 
@@ -8400,11 +8410,15 @@ def _copy_sell_alert_text(alert):
     """The alert message body. Plain text (links stay tappable)."""
     label = _copy_label(alert.get("wallet"), alert.get("entry"))
     name = alert.get("name") or _short_addr(alert.get("contract"))
-    price = Web3.from_wei(int(alert.get("price_wei") or 0), "ether")
+    # (v2.42.0) price_wei holds the payment token's smallest units:
+    # USDG/USDC/USDT are 6 decimals, so from_wei(ether) turned a
+    # 0.04 USDG sale into "4E-14 USDG". Use the decimals-aware
+    # formatter /pnl already uses.
+    price = _pnl_fmt_eth(alert.get("price_wei") or 0,
+                         alert.get("symbol") or "ETH")
     verb = "listed" if alert.get("kind") == "listing" else "sold"
     lines = [f"🏷 Copy-sell alert: {label} {verb} {name} "
-             f"#{alert.get('token_id')} at {price} "
-             f"{alert.get('symbol') or 'ETH'} on "
+             f"#{alert.get('token_id')} at {price} on "
              f"{_chain_name(alert.get('chain'))}.",
              f"You hold {alert.get('held')} of this collection in "
              f"your mint wallets.",
@@ -8537,6 +8551,17 @@ def _copy_list_mine_sync(chain, contract, price_wei, name=None):
                        f"{_short_addr(token['addr'])} -- nothing listed. "
                        f"Check NFTs held for what is actually there.")
     acct = w3.eth.account.from_key(key)
+    locked, detail = _sell_transfer_lock_check(
+        w3, contract, token["token_id"], acct.address,
+        cfg["conduit_address"])
+    if locked:
+        return False, (f"{name or _short_addr(contract)} "
+                       f"#{token['token_id']} is soulbound/locked: "
+                       f"approval and transfer revert on-chain "
+                       f"({detail}), so it cannot be listed or "
+                       f"transferred at all. Nothing listed, no gas "
+                       f"spent. This is also why OpenSea's own "
+                       f"approval failed.")
     approved = _opensea_is_approved_for_all(
         w3, acct.address, cfg["conduit_address"], contract)
     if approved is None:
@@ -8622,6 +8647,413 @@ async def cmd_copysell(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"holdings-matched only). "
         f"Muted collections: {len(st.get('muted') or [])}. "
         f"/copysell on|off|unmute, or use the Copy mint buttons.")
+
+
+# ---- v2.41.0: standalone Sell flow -------------------------------------
+# Owner request 2026-12-14: copy-minted Reind33r X (floor 2.05 USDG)
+# could not be listed in the OpenSea app/web (sponsored-execution and
+# approval failures), and the bot had no standalone sell -- listing
+# existed only as List mine on copy-sell alerts and auto-sell set at
+# arm time, neither of which can list an already-held token. Flow:
+# Sell button -> pick wallet -> holdings -> tap NFT -> price (floor
+# suggested, or typed) -> confirm -> list via the same approval /
+# Seaport primitives. Button-first; /sell opens the same screen.
+# On-demand reads only (no polling, fire path untouched), nothing
+# lists without the confirm tap, ownerOf re-verified first.
+#
+# Currency safety is the whole ballgame here: Robinhood collections
+# list in USDG, an ERC20. The listing currency is READ from the
+# collection (pricing_currencies) and the order's consideration is
+# built in that token; if the currency cannot be read, listing is
+# refused rather than guessed -- pricing 2.05 USDG as 2.05 native ETH
+# would be a ~$3,000 mistake.
+SELL_HOLDINGS_SHOWN = 24
+
+
+def _parse_opensea_account_nfts(data, chain_key, addr, wallet_no):
+    """OpenSea GET /chain/{chain}/account/{addr}/nfts body -> holding
+    dicts (same shape _holdings returns). ERC-721 only when the
+    standard is stated; defensive, never raises."""
+    out = []
+    if not isinstance(data, dict):
+        return out
+    for nft in data.get("nfts") or []:
+        if not isinstance(nft, dict):
+            continue
+        std = str(nft.get("token_standard") or "").lower()
+        if std and "721" not in std:
+            continue
+        contract = nft.get("contract") or nft.get("contract_address")
+        tid = nft.get("identifier", nft.get("token_id"))
+        if not contract or tid is None:
+            continue
+        out.append({"chain": chain_key, "contract": str(contract),
+                    "token_id": str(tid), "addr": addr,
+                    "wallet_no": wallet_no,
+                    "name": str(nft.get("collection")
+                                or nft.get("name") or ""),
+                    "source": "opensea", "jid": None})
+    return out
+
+
+def _opensea_account_nfts(chain_key, addr, wallet_no):
+    """(items, status): one page (50) of a wallet's NFTs on one chain
+    from OpenSea. Status is the HTTP status (None = no API mapping),
+    so the caller can stop on 429 instead of hammering."""
+    api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get(
+        "opensea_api_chain")
+    if not api_chain:
+        return [], None
+    status, data, _raw = _opensea_request(
+        "GET", f"/chain/{api_chain}/account/{addr}/nfts?limit=50",
+        timeout=15)
+    if status != 200:
+        return [], status
+    return _parse_opensea_account_nfts(data, chain_key, addr,
+                                       wallet_no), status
+
+
+def _sell_merge_holdings(local_items, os_items):
+    """Merge local minted-jobs holdings with OpenSea account NFTs,
+    deduped by (chain, contract, token_id); local name/source wins
+    (it is ownerOf-verified), already-listed tokens are flagged from
+    listings.json. Pure over its inputs + the listings global."""
+    listed = {(l.get("chain"), (l.get("contract") or "").lower(),
+               str(l.get("token_id")))
+              for l in (globals().get("listings") or [])
+              if l.get("status") == "active"}
+    merged = {}
+    for it in list(os_items or []) + list(local_items or []):
+        key = (it.get("chain"),
+               str(it.get("contract") or "").lower(),
+               str(it.get("token_id")))
+        cur = merged.get(key)
+        if cur is None:
+            merged[key] = dict(it)
+        else:
+            if it.get("name"):
+                cur["name"] = it["name"]
+            if it.get("source") == "mint":
+                cur["source"] = "mint"
+                cur["jid"] = it.get("jid")
+    out = list(merged.values())
+    for it in out:
+        it["listed"] = (it.get("chain"),
+                        str(it.get("contract") or "").lower(),
+                        str(it.get("token_id"))) in listed
+    out.sort(key=lambda x: (x.get("chain") or "",
+                            str(x.get("name") or "").lower(),
+                            str(x.get("token_id"))))
+    return out
+
+
+def _sell_holdings_for_wallet(addr, wallet_no):
+    """Sync; run in a thread. Local holdings (jobs.json mints,
+    ownerOf-verified by _holdings, plus its Robinhood explorer list)
+    merged with OpenSea account NFTs on the listing chains + BSC
+    (BSC shown so the refusal there is plain, not invisible). One
+    page per chain, sequential; a 429 stops the OpenSea reads and
+    says so. Returns (items, notes). Never raises."""
+    local, notes = _holdings(addr)
+    os_items = []
+    if OPENSEA_API_KEY:
+        for chain_key in list(OPENSEA_LISTING_CHAINS) + ["bsc"]:
+            try:
+                items, status = _opensea_account_nfts(
+                    chain_key, addr, wallet_no)
+            except Exception:
+                items, status = [], 0
+            if status == 429:
+                notes.append("OpenSea rate-limited the holdings "
+                             "check; showing what was read. Try "
+                             "again in a bit.")
+                break
+            os_items.extend(items)
+    return _sell_merge_holdings(local, os_items), notes
+
+
+def _opensea_listing_currency(opensea_api_chain, contract):
+    """{symbol, address, decimals} for a collection's listing
+    currency (pricing_currencies.listing_currency), or {} when it
+    cannot be read. Never raises, never guesses."""
+    try:
+        slug = _opensea_collection_slug_for_contract(
+            opensea_api_chain, contract)
+        if not slug:
+            return {}
+        status, data, _raw = _opensea_request(
+            "GET", f"/collections/{slug}", timeout=10)
+        if status != 200 or not isinstance(data, dict):
+            return {}
+        listing = ((data.get("pricing_currencies") or {})
+                   .get("listing_currency") or {})
+        if not listing.get("symbol"):
+            return {}
+        return {"symbol": str(listing["symbol"]).upper(),
+                "address": listing.get("address"),
+                "decimals": listing.get("decimals")}
+    except Exception:
+        return {}
+
+
+def _sell_item_info(payload):
+    """Sync; run in a thread. Enrich a tapped holding with listing
+    wiring, currency, floor and creator-fee total for the price /
+    confirm screens. Currency is resolved strictly: native only when
+    the collection actually lists in the native symbol, ERC20 only
+    with a read address+decimals, otherwise currency=None with a
+    plain error and listing stays blocked. Never raises."""
+    p = dict(payload)
+    chain = p.get("chain")
+    cfg = OPENSEA_LISTING_CHAINS.get(chain)
+    p["wired"] = cfg is not None
+    if cfg is None:
+        return p
+    native = (CHAINS.get(chain, {}).get("symbol") or "ETH")
+    floor = symbol = usd = None
+    try:
+        floor, symbol, usd, _slug = opensea_collection_floor(
+            cfg["opensea_api_chain"], p.get("contract"))
+    except Exception:
+        pass
+    try:
+        currency = _opensea_listing_currency(
+            cfg["opensea_api_chain"], p.get("contract"))
+    except Exception:
+        currency = {}
+    sym = (currency.get("symbol") or symbol or "").upper() or None
+    if sym and sym == native.upper():
+        p["currency"] = {"symbol": native, "address": None,
+                         "decimals": 18, "native": True}
+    elif sym and currency.get("address") \
+            and currency.get("decimals") is not None:
+        p["currency"] = {"symbol": sym,
+                         "address": currency["address"],
+                         "decimals": int(currency["decimals"]),
+                         "native": False}
+    else:
+        p["currency"] = None
+        p["currency_error"] = (
+            "Could not read this collection's listing currency from "
+            "OpenSea, so I will not guess it -- listing in the wrong "
+            "currency could price it wildly wrong. Try again in a "
+            "bit.")
+    if floor is not None and sym:
+        p["floor"] = str(floor)
+        p["floor_symbol"] = sym
+        if usd is not None:
+            p["floor_usd"] = str(usd)
+    # Soulbound/locked pre-check (eth_call simulation, no gas):
+    # warn on the item screen instead of failing at approval.
+    try:
+        locked, detail = _sell_transfer_lock_check(
+            get_w3(chain), p.get("contract"), p.get("token_id"),
+            p.get("addr") or "", cfg["conduit_address"])
+    except Exception:
+        locked, detail = None, ""
+    p["locked"] = locked
+    if locked:
+        p["lock_detail"] = detail
+    try:
+        fees = _opensea_collection_fees(cfg["opensea_api_chain"],
+                                        p.get("contract"))
+    except Exception:
+        fees = []
+    p["fees_bps"] = sum(int(b) for _r, b in fees or [])
+    return p
+
+
+def _sell_price_units(price_text, decimals):
+    """Typed price (whole currency units) -> integer smallest units,
+    or None when it does not parse, is not positive, or needs more
+    precision than the currency has."""
+    try:
+        amt = Decimal(str(price_text).strip())
+        if amt <= 0:
+            return None
+        units = amt * (Decimal(10) ** int(decimals))
+        if units != units.to_integral_value():
+            return None
+        return int(units)
+    except Exception:
+        return None
+
+
+SOULBOUND_SELECTOR = "a4420a95"  # Soulbound() custom error
+
+
+def _sell_transfer_lock_check(w3, contract, token_id, owner, conduit):
+    """Pre-simulate approval (eth_call, no gas) before any listing
+    attempt. Some collections are soulbound/locked: approve,
+    setApprovalForAll and transferFrom all revert Soulbound()
+    (0xa4420a95) -- verified live 2026-12-14 on Reind33r X
+    (0x6d3d0fc8be7e3e7daa06a8b579ff87ff8900cdd1, Robinhood), which is
+    why OpenSea's UI approval failed there. Returns (locked, detail):
+    locked True only on a positive soulbound/locked revert, False
+    when the simulation passes, None when it could not be read
+    (RPC trouble must not block a normal listing). Never raises,
+    never sends a transaction."""
+    calls = [
+        selector("setApprovalForAll(address,bool)")
+        + enc_addr(conduit) + enc_uint(1),
+        selector("approve(address,uint256)")
+        + enc_addr(conduit) + enc_uint(int(token_id)),
+    ]
+    for data in calls:
+        try:
+            w3.eth.call({"from": Web3.to_checksum_address(owner),
+                         "to": Web3.to_checksum_address(contract),
+                         "data": data})
+        except Exception as e:
+            blob = (str(e) + " " + str(getattr(e, "data", ""))
+                    + " " + str(getattr(e, "args", ""))).lower()
+            if SOULBOUND_SELECTOR in blob or "soulbound" in blob:
+                return True, "Soulbound() revert on approval simulation"
+            # A revert for another stated reason (paused, locked,
+            # not transferable) is still a hard stop worth naming;
+            # a transport/RPC error is not.
+            if "revert" in blob or "execution reverted" in blob:
+                return True, _redact_urls_in_text(str(e))[:120]
+            return None, _redact_urls_in_text(str(e))[:120]
+    return False, ""
+
+
+
+def _sell_list_sync(payload):
+    """List the exact tapped token at the confirmed price. Sync; run
+    in a thread. Reuses the auto-sell primitives (approval, fees,
+    Seaport order, post); ownerOf verified first, approval failures
+    reported with their reason (the step OpenSea's own UI failed at
+    for the owner). Returns (ok, message). Never raises."""
+    chain = payload.get("chain")
+    contract = payload.get("contract")
+    token_id = str(payload.get("token_id"))
+    addr = payload.get("addr") or ""
+    name = payload.get("name") or _short_addr(contract)
+    currency = payload.get("currency") or {}
+    symbol = currency.get("symbol") or "ETH"
+    try:
+        price_units = int(payload.get("price_units"))
+    except Exception:
+        return False, "That price did not parse. Nothing listed."
+    if price_units <= 0:
+        return False, "Price must be above 0. Nothing listed."
+    cfg = OPENSEA_LISTING_CHAINS.get(chain)
+    if cfg is None:
+        return False, (f"Listing is not wired for "
+                       f"{_chain_name(chain)} yet (its OpenSea "
+                       f"Seaport conduit is unverified) -- list "
+                       f"manually on OpenSea. Nothing listed.")
+    if not currency:
+        return False, ("Listing currency unknown, so nothing was "
+                       "listed. Open Sell again and retry.")
+    if not currency.get("native") and not currency.get("address"):
+        return False, (f"{symbol} listing needs the token address, "
+                       f"which could not be read. Nothing listed.")
+    if not OPENSEA_API_KEY:
+        return False, ("OPENSEA_API_KEY is not set in the host "
+                       "Environment tab, so I cannot post a listing.")
+    key = wallet_key_for(addr)
+    if not key:
+        return False, "The holding wallet's key is not on this bot."
+    try:
+        w3 = get_w3(chain)
+        owner = _owner_of(w3, contract, token_id)
+    except Exception as e:
+        return False, (f"Could not verify ownership on "
+                       f"{_chain_name(chain)} "
+                       f"({_redact_urls_in_text(str(e))[:100]}). "
+                       f"Nothing listed.")
+    if (owner or "").lower() != addr.lower():
+        return False, (f"{name} #{token_id} is no longer in "
+                       f"{_short_addr(addr)} -- nothing listed. "
+                       f"Open Sell again for what is actually there.")
+    acct = w3.eth.account.from_key(key)
+    locked, detail = _sell_transfer_lock_check(
+        w3, contract, token_id, acct.address, cfg["conduit_address"])
+    if locked:
+        return False, (f"{name} #{token_id} is soulbound/locked: "
+                       f"approval and transfer revert on-chain "
+                       f"({detail}), so it cannot be listed or "
+                       f"transferred at all. Nothing listed, no gas "
+                       f"spent. This is also why OpenSea's own "
+                       f"approval failed.")
+    approved = _opensea_is_approved_for_all(
+        w3, acct.address, cfg["conduit_address"], contract)
+    if approved is None:
+        return False, ("Could not read the collection's approval "
+                       "status (RPC did not answer). Nothing listed; "
+                       "try again in a bit.")
+    approval_note = ""
+    if not approved:
+        try:
+            appr_hash, appr_receipt = _opensea_send_approval(
+                w3, chain, contract, cfg["conduit_address"], key)
+        except Exception as e:
+            return False, (f"Approval tx failed "
+                           f"({_redact_urls_in_text(str(e))[:120]}). "
+                           f"This is the setApprovalForAll step "
+                           f"OpenSea's UI could not do either -- "
+                           f"usually the wallet needs a little "
+                           f"{CHAINS[chain]['symbol']} gas on "
+                           f"{_chain_name(chain)}. Nothing listed.")
+        if appr_receipt is None or appr_receipt.get("status") != 1:
+            return False, (f"Approval tx {appr_hash} did not confirm "
+                           f"as successful. Nothing listed; check "
+                           f"the explorer, then try Sell again.")
+        approval_note = f" Approved the collection first (tx {appr_hash})."
+    fees = _opensea_collection_fees(cfg["opensea_api_chain"], contract)
+    try:
+        counter_raw = eth_call(
+            w3, SEAPORT_1_6_ADDRESS,
+            selector("getCounter(address)") + enc_addr(acct.address))
+        counter = (int.from_bytes(counter_raw[-32:], "big")
+                   if counter_raw else 0)
+    except Exception:
+        counter = 0
+    order = _opensea_build_listing_order(
+        chain, contract, token_id, acct.address, price_units, fees,
+        counter,
+        currency_token=None if currency.get("native")
+        else currency.get("address"))
+    try:
+        signature = _sign_seaport_order(
+            acct, CHAINS[chain]["chain_id"], order)
+    except Exception as e:
+        return False, (f"Signing failed "
+                       f"({_redact_urls_in_text(str(e))[:100]}). "
+                       f"Nothing listed.")
+    order_hash, listing_url, err = _opensea_post_listing(
+        cfg["opensea_api_chain"], order, signature)
+    if err:
+        return False, (f"Listing failed ({err[:150]}). Nothing "
+                       f"listed." + approval_note)
+    listings.append({
+        "token_id": token_id, "order_hash": order_hash,
+        "listing_url": listing_url, "price_wei": str(price_units),
+        "chain": chain, "contract": contract, "name": name,
+        "wallet": addr, "status": "active", "job_id": None,
+        "via": "sell",
+        "currency_symbol": symbol,
+        "currency_decimals": int(currency.get("decimals") or 18),
+    })
+    save_listings()
+    price = (Decimal(price_units)
+             / (Decimal(10) ** int(currency.get("decimals") or 18)))
+    return True, (f"Listed {name} #{token_id} at {price} {symbol} "
+                  f"from {_short_addr(addr)} on "
+                  f"{_chain_name(chain)} -> {listing_url}"
+                  + approval_note)
+
+
+async def cmd_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.41.0) /sell -- typed fallback; the Sell button on the home
+    screen is the primary path. Opens the same wallet picker."""
+    if not await _owner_only(update):
+        return
+    await _ui_send_hub(context, _chat_id_of(update),
+                       *_scr_sell_wallets())
+
 
 
 def _copy_arm_lock(chain, contract):
@@ -14841,7 +15273,8 @@ def _opensea_collection_fees(opensea_api_chain, contract):
 
 def _opensea_build_listing_order(chain_key, contract, token_id, owner_addr,
                                  price_wei, creator_fees, counter,
-                                 duration_secs=7 * 24 * 3600):
+                                 duration_secs=7 * 24 * 3600,
+                                 currency_token=None):
     """(v2.25.0) Build a fixed-price Seaport OrderComponents dict
     for listing one ERC721 token. offer = the token; consideration
     = sell_target to the owner, plus one entry per creator fee
@@ -14860,9 +15293,16 @@ def _opensea_build_listing_order(chain_key, contract, token_id, owner_addr,
     match OpenSea's POST .../listings body exactly)."""
     cfg = OPENSEA_LISTING_CHAINS[chain_key]
     now = int(time.time())
+    # (v2.41.0) currency_token set = ERC20 consideration (itemType 1),
+    # e.g. USDG-priced Robinhood collections; price_wei then means
+    # that token's smallest units. Default None keeps the native
+    # shape every existing caller/test expects, byte for byte.
+    _item_type = 1 if currency_token else 0  # ERC20 vs NATIVE
+    _token = (Web3.to_checksum_address(currency_token) if currency_token
+              else "0x0000000000000000000000000000000000000000")
     consideration = [{
-        "itemType": 0,  # NATIVE
-        "token": "0x0000000000000000000000000000000000000000",
+        "itemType": _item_type,
+        "token": _token,
         "identifierOrCriteria": "0",
         "startAmount": str(price_wei),
         "endAmount": str(price_wei),
@@ -14878,8 +15318,8 @@ def _opensea_build_listing_order(chain_key, contract, token_id, owner_addr,
             continue
         remaining -= fee_wei
         consideration.append({
-            "itemType": 0,
-            "token": "0x0000000000000000000000000000000000000000",
+            "itemType": _item_type,
+            "token": _token,
             "identifierOrCriteria": "0",
             "startAmount": str(fee_wei),
             "endAmount": str(fee_wei),
@@ -17810,6 +18250,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/copyactivity  check copied wallets are still active\n"
         "/copysell [on|off|unmute]  sell alerts for held collections\n"
         "/copywallets [all|none|1,2]  which wallets copy mints use\n"
+        "/sell  list an NFT you hold (or tap Sell on the home screen)\n"
+        "/listings  your active listings\n"
         "/leaders [chain]  top 5 mint wallets by recent activity (default ethereum)\n"
         "/gas  mint wallet balances vs their gas reserve, every chain\n"
         "/watchfloor <contract> <price_eth> [chain]  ping when a floor crosses that price\n"
@@ -21246,7 +21688,7 @@ UI_SLOW = {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
            "drops", "dropsfree",
            "replace", "wnew", "wfund",
            "leaderschain", "gas", "fwlist", "copyact", "copywact",
-           "mmgo", "csellgo"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
+           "mmgo", "csellgo", "sellw", "sellitem", "sellgo"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
            # buttons; "leaders" renamed "leaderschain" in v2.34.3 (it is now
            # the network-bound report step, reached after the new, instant,
            # no-network chain-picker step "leaderspick" -- deliberately NOT
@@ -21377,7 +21819,8 @@ def _scr_home(notice=""):
     rows = [[InlineKeyboardButton("➕ New mint", callback_data="new_mint"), _btn("📋 Jobs", "jobs")],
             [_btn("🕘 History", "hist"), _btn("👛 Wallets", "wallets")],
             [_btn("📊 Status", "status"), _btn("⚙️ Settings", "settings")],
-            [_btn("👯 Copy mint", "copy"), _btn("🔭 Drops", "drops")]]
+            [_btn("👯 Copy mint", "copy"), _btn("🔭 Drops", "drops")],
+            [_btn("🏷 Sell", "sell"), _btn("📜 Listings", "listings")]]
     return "\n".join(lines), rows
 
 
@@ -22471,6 +22914,150 @@ def _scr_csell_list(tok, payload, price_wei=None):
     return "\n".join(lines), rows
 
 
+
+def _scr_sell_wallets(notice=""):
+    """(v2.41.0) Sell step 1: pick which wallet's holdings to list
+    from. Instant screen, no network."""
+    wallets = load_wallets()
+    lines = ["<b>🏷 Sell an NFT</b>",
+             "Pick a wallet. I'll show what it holds, you tap the "
+             "NFT, set a price, confirm. Nothing lists without "
+             "your confirm tap."]
+    if notice:
+        lines.append(f"<i>{H(notice)}</i>")
+    buttons = [_btn(f"{i}. {wallet_label(wallets, w)[:14]}",
+                    "sellw", *_wallet_parts(i, w))
+               for i, w in enumerate(wallets, start=1)]
+    rows = _grid(buttons, per_row=2)
+    rows.append([_btn("📜 Listings", "listings")])
+    rows.append(_nav())
+    return "\n".join(lines), rows
+
+
+def _scr_sell_holdings(items, notes, wallet_no):
+    """(v2.41.0) Sell step 2: the wallet's holdings as tap targets.
+    Already-listed tokens are marked; BSC tokens show with their
+    chain so the not-wired refusal is plain at tap time."""
+    lines = [f"<b>🏷 Sell — wallet {wallet_no} holdings</b>"]
+    if not items:
+        lines.append("Nothing found in this wallet (checked this "
+                     "bot's mints and OpenSea).")
+    else:
+        lines.append("")
+    buttons = []
+    for n, it in enumerate(items[:SELL_HOLDINGS_SHOWN], start=1):
+        name = it.get("name") or _short_addr(it.get("contract"))
+        lines.append(
+            f"{n}. <b>{H(str(name))}</b> "
+            f"#{H(_tid_short(it['token_id']))} · "
+            f"{H(_chain_name(it['chain']))}"
+            + (" · <i>already listed</i>" if it.get("listed") else ""))
+        buttons.append(_btn(f"🏷 {n}", "sellitem",
+                            _ui_handle(dict(it))))
+    if len(items) > SELL_HOLDINGS_SHOWN:
+        lines.append(f"<i>…and {len(items) - SELL_HOLDINGS_SHOWN} "
+                     f"more not shown.</i>")
+    for note in notes or []:
+        lines.append(f"<i>{H(note)}</i>")
+    rows = _grid(buttons, per_row=4) if buttons else []
+    rows.append(_nav(back=("sell",)))
+    return "\n".join(lines), rows
+
+
+def _scr_sell_item(tok, payload):
+    """(v2.41.0) Sell step 3: one NFT, floor suggestion + typed
+    price. BSC / unwired chains and unknown currency refuse plainly
+    here, before any price is taken."""
+    name = payload.get("name") or _short_addr(payload.get("contract"))
+    lines = [f"<b>🏷 Sell {H(str(name))} "
+             f"#{H(_tid_short(payload.get('token_id')))}</b>",
+             f"{H(_chain_name(payload.get('chain')))} · wallet "
+             f"{payload.get('wallet_no')} · "
+             f"<code>{H(_short_addr(payload.get('contract')))}</code>"]
+    if payload.get("listed"):
+        lines.append("<i>This token already has an active listing "
+                     "from this bot. Listing again would replace "
+                     "the price buyers see.</i>")
+    if not payload.get("wired"):
+        lines.append(f"Listing is not wired for "
+                     f"{H(_chain_name(payload.get('chain')))} yet "
+                     f"(its OpenSea Seaport conduit is unverified), "
+                     f"so I cannot list this one. List manually on "
+                     f"OpenSea.")
+        return "\n".join(lines), [_nav(back=("sell",))]
+    if payload.get("locked"):
+        lines.append("<b>This NFT is soulbound/locked.</b> Approval "
+                     "and transfer revert on-chain"
+                     + (f" ({H(payload['lock_detail'])})"
+                        if payload.get("lock_detail") else "")
+                     + ", so it cannot be listed or transferred. "
+                     "That is why OpenSea's approval failed too. "
+                     "Nothing to do here -- it stays in this "
+                     "wallet.")
+        return "\n".join(lines), [_nav(back=("sell",))]
+    if not payload.get("currency"):
+        lines.append(H(payload.get("currency_error")
+                       or "Listing currency unknown."))
+        return "\n".join(lines), [
+            [_btn("🔄 Try again", "sellitem", tok)],
+            _nav(back=("sell",))]
+    symbol = payload["currency"]["symbol"]
+    rows = []
+    if payload.get("floor"):
+        usd = payload.get("floor_usd")
+        lines.append(f"Floor: <b>{H(payload['floor'])} "
+                     f"{H(payload.get('floor_symbol') or symbol)}</b>"
+                     + (f" (~${H(usd)})" if usd else ""))
+        if (payload.get("floor_symbol") or symbol) == symbol:
+            rows.append([_btn(f"🏷 List at floor "
+                              f"{payload['floor']} {symbol}",
+                              "sellfloor", tok)])
+    else:
+        lines.append("No floor read for this collection right now.")
+    lines.append(f"Prices are in <b>{H(symbol)}</b>, this "
+                 f"collection's listing currency.")
+    rows.append([_btn("✏️ Set my price", "sellcustom", tok),
+                 _btn("✖ Cancel", "sell")])
+    rows.append(_nav(back=("sell",)))
+    return "\n".join(lines), rows
+
+
+def _scr_sell_confirm(tok, payload):
+    """(v2.41.0) Sell step 4: exact price + fee estimate; the List
+    tap is the only thing that lists."""
+    name = payload.get("name") or _short_addr(payload.get("contract"))
+    currency = payload.get("currency") or {}
+    symbol = currency.get("symbol") or "ETH"
+    price = payload.get("price") or "?"
+    lines = [f"<b>🏷 List {H(str(name))} "
+             f"#{H(_tid_short(payload.get('token_id')))}</b>",
+             f"{H(_chain_name(payload.get('chain')))} · wallet "
+             f"{payload.get('wallet_no')}",
+             f"List at <b>{H(str(price))} {H(symbol)}</b> for 7 days?"]
+    bps = int(payload.get("fees_bps") or 0)
+    if bps:
+        try:
+            fee = (Decimal(str(price)) * Decimal(bps)
+                   / Decimal(10000))
+            lines.append(f"Creator fees {bps / 100:g}% come out of "
+                         f"the price (~{fee.normalize()} {symbol}); "
+                         f"you keep the rest if it sells.")
+        except Exception:
+            lines.append(f"Creator fees {bps / 100:g}% come out of "
+                         f"the price.")
+    else:
+        lines.append("No creator fee read for this collection; "
+                     "fees, if any, come out of the price.")
+    lines.append("Ownership is re-checked on-chain first, and the "
+                 "collection approval is sent if needed (a little "
+                 "gas). Nothing has listed yet.")
+    rows = [[_btn(f"🏷 List at {price} {symbol}", "sellgo", tok)],
+            [_btn("✏️ Change price", "sellcustom", tok),
+             _btn("✖ Cancel", "sell")],
+            _nav(back=("sell",))]
+    return "\n".join(lines), rows
+
+
 def _probe_text(chain_key="robinhood"):
     _rpc_probe(chain_key)
     health = _rpc_health_lines(chain_key)
@@ -23087,6 +23674,68 @@ async def _ui_dispatch(update, context, query, a, p):
         return await _ui_edit(query, H(msg),
                               [[_btn("📜 Listings", "listings")],
                                _nav(back=("copy",))], must=True)
+    if a == "sell":
+        return await _ui_edit(query, *_scr_sell_wallets())
+    if a == "sellw":
+        found = _wallet_from(p)
+        if found is None:
+            return await _ui_edit(query, *_scr_sell_wallets(
+                "The wallet list changed. Pick again."))
+        i, w = found
+        items, notes = await asyncio.to_thread(
+            _sell_holdings_for_wallet, w["address"], i)
+        return await _ui_edit(
+            query, *_scr_sell_holdings(items, notes, i), must=True)
+    if a == "sellitem":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_sell_wallets(
+                "That holdings list expired. Pick the wallet again."))
+        payload = await asyncio.to_thread(_sell_item_info, payload)
+        _UI_HANDLES[p[0]] = (payload, time.monotonic())
+        return await _ui_edit(query, *_scr_sell_item(p[0], payload),
+                              must=True)
+    if a == "sellfloor":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None or not payload.get("floor") \
+                or not payload.get("currency"):
+            return await _ui_edit(query, *_scr_sell_wallets(
+                "That screen expired. Pick the wallet again."))
+        units = _sell_price_units(
+            payload["floor"], payload["currency"]["decimals"])
+        if units is None:
+            return await _ui_edit(query, *_scr_sell_item(p[0], payload))
+        payload = dict(payload, price=str(payload["floor"]),
+                       price_units=str(units))
+        _UI_HANDLES[p[0]] = (payload, time.monotonic())
+        return await _ui_edit(query, *_scr_sell_confirm(p[0], payload))
+    if a == "sellcustom":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None or not payload.get("currency"):
+            return await _ui_edit(query, *_scr_sell_wallets(
+                "That screen expired. Pick the wallet again."))
+        context.user_data["awaiting"] = ("sell_price", p[0])
+        symbol = payload["currency"]["symbol"]
+        return await _ui_edit(
+            query,
+            f"Send your list price in {H(symbol)} (e.g. 2.05). "
+            f"You'll confirm on the next screen -- nothing lists "
+            f"from the typed number alone.\n\n"
+            f"Send /cancel to back out.",
+            [_nav(back=("sell",))])
+    if a == "sellgo":
+        payload = _ui_payload(p[0]) if p else None
+        if payload is None:
+            return await _ui_edit(query, *_scr_sell_wallets(
+                "That screen expired. Nothing listed; start Sell "
+                "again."))
+        _UI_HANDLES.pop(p[0], None)
+        _ok, msg = await asyncio.to_thread(_sell_list_sync, payload)
+        return await _ui_edit(
+            query, H(msg),
+            [[_btn("📜 Listings", "listings"),
+              _btn("🏷 Sell another", "sell")],
+             _nav()], must=True)
     if a == "mmqty":
         try:
             jid, qty = int(p[0]), int(p[1])
@@ -23181,6 +23830,25 @@ async def _awaiting_text_router(update, context):
             return
         await _ui_send(context.bot, _chat_id_of(update),
                        *_scr_csell_list(extra, payload, price_wei))
+        return
+    if kind == "sell_price":
+        payload = _ui_payload(extra)
+        if payload is None or not payload.get("currency"):
+            await update.message.reply_text(
+                "That Sell screen expired. Tap Sell and start again.")
+            return
+        units = _sell_price_units(
+            text, payload["currency"]["decimals"])
+        if units is None:
+            await update.message.reply_text(
+                "That price did not parse. Tap Sell, pick the NFT, "
+                "and try again, e.g. 2.05")
+            return
+        payload = dict(payload, price=text.strip(),
+                       price_units=str(units))
+        _UI_HANDLES[extra] = (payload, time.monotonic())
+        await _ui_send(context.bot, _chat_id_of(update),
+                       *_scr_sell_confirm(extra, payload))
         return
     if kind == "copy_name":
         _ok, msg = _copy_set_alias(extra, text)
@@ -26072,6 +26740,7 @@ def _build_app():
     app.add_handler(CommandHandler("winrate", cmd_winrate))
     # (v2.25.0)
     app.add_handler(CommandHandler("listings", cmd_listings))
+    app.add_handler(CommandHandler("sell", cmd_sell))
     # (v2.30.0)
     app.add_handler(CommandHandler("pnl", cmd_pnl))
     # (v2.20.0)

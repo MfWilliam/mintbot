@@ -1,4 +1,4 @@
-# MintBot v2.40.0 — your personal FCFS minting bot
+# MintBot v2.42.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -252,6 +252,21 @@ main wallet (like the Unicorn sale) is not included; `/pnl` says so
 in a permanent footnote. An OpenSea fetch failure fails the whole
 command with a plain line ("OpenSea sales check failed, try again"),
 never a half-filled table, never a crash.
+
+**Sell (v2.41.0).** Tap **Sell** on the home screen (or `/sell`):
+pick a wallet, tap an NFT it holds (this bot's mints merged with
+OpenSea account NFTs), then list at the suggested floor or your own
+typed price after a confirm screen showing creator fees. The listing
+currency is read from the collection -- USDG-priced Robinhood
+collections list in USDG (ERC20), never guessed as native ETH, and
+listing is refused if the currency cannot be read. Ownership is
+re-checked on-chain and the collection approval is sent if needed,
+with the failure reason shown plainly. BSC holdings show but cannot
+list yet (unverified conduit). Nothing ever lists without the
+confirm tap; listings land in `/listings`. Soulbound/locked NFTs
+(approval/transfer revert `Soulbound()`, like Reind33r X) are caught
+by a no-gas approval simulation and refused with a plain warning
+instead of a cryptic approval failure.
 
 **Copy wallets + anti-spam guard (v2.40.0).** Copy mint -> **Copy
 wallets** picks which of your own wallets copy mints fire from (tap

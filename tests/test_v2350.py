@@ -1048,10 +1048,10 @@ check("the +6s start delay is NOT implemented (deferred: the spec "
 # ---------------------------------------------------------------
 # Part 13: regression -- version, no duplicates, guards intact
 # ---------------------------------------------------------------
-check("User-Agent is MintBot/2.40.0",
-      'MINTBOT_USER_AGENT = "MintBot/2.40.0"' in SRC)
+check("User-Agent is MintBot/2.41.0",
+      'MINTBOT_USER_AGENT = "MintBot/2.41.0"' in SRC)
 check("_version() reports 2.36.0",
-      "MintBot v2.40.0" in SRC)
+      "MintBot v2.41.0" in SRC)
 # No duplicate top-level definitions left from the build (the
 # patch scripts wrote some helpers twice; they were deduped).
 _top_names = {}
