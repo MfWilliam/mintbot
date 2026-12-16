@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MintBot v2.42.0 - a personal FCFS minting bot.
+MintBot v2.44.0 - a personal FCFS minting bot.
 
 What it does: you tell it a mint (chain, contract, how many, price,
 start time) over Telegram, and at launch it sends the mint transaction
@@ -2346,7 +2346,7 @@ def _broadcast_rpcs(chain_key):
 # the urllib fallback in _send_one_rpc; the warmed http.client
 # path sends no UA and is accepted as-is. Bump the version with
 # each release.
-MINTBOT_USER_AGENT = "MintBot/2.42.0"
+MINTBOT_USER_AGENT = "MintBot/2.44.0"
 
 
 def _jsonrpc_post(url, payload, timeout=10):
@@ -6084,11 +6084,17 @@ def save_listings():
               flush=True)
 
 
-def _listings_text(active_only=True):
+def _listings_text(active_only=True, page=None, per_page=10, query=None):
     """(v2.25.0) /listings' body: project (collection name when the
     job recorded one, else the contract), token, chain, wallet,
     price, URL, expiry. Pure, so it is testable without Telegram."""
     rows = [l for l in listings if not active_only or l.get("status") == "active"]
+    if query:
+        rows = [l for l in rows if _item_matches_ref(l, _parse_nft_ref(query))]
+        if not rows:
+            return f"No listings match '{query}'."
+    if page is not None:
+        rows, _pg, _pages = _page_slice(rows, page, per_page)
     if not rows:
         return ("No active auto-sell listings." if active_only else
                 "No listings recorded yet.")
@@ -6887,15 +6893,22 @@ def _pnl_collection_label(coll):
     return f"{name} ({cname})"
 
 
+def _slugify(text):
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
 def _pnl_matches_query(coll, query):
     q = (query or "").strip().lower()
     if not q:
         return False
     contract = (coll.get("contract") or "").lower()
     name = (coll.get("name") or "").lower()
+    slug = (coll.get("slug") or "").lower()
     q_bare = q[2:] if q.startswith("0x") else q
     c_bare = contract[2:] if contract.startswith("0x") else contract
-    return q == contract or (c_bare and q_bare == c_bare) or (name and q in name)
+    return (q == contract or (c_bare and q_bare and q_bare in c_bare)
+            or (name and q in name) or (slug and q in slug)
+            or (_slugify(q) and _slugify(q) in _slugify(name)))
 
 
 def _pnl_collection_totals(coll, sales_for_coll):
@@ -7159,6 +7172,447 @@ def _pnl_report(query=None):
     except Exception as e:
         print(f"[pnl] /pnl failed to build a report: {e}", flush=True)
         return "OpenSea sales check failed, try again"
+
+
+
+# ---- PnL share card (v2.43.0) ----
+# OG Moves / Rickbot-style per-collection card PNG. Read-only: reuses
+# _pnl_collection_totals + _pnl_fetch_sales_for_collections, renders
+# with Pillow in a thread, sends as a Telegram photo. Never touches
+# the fire path. Background: pnl_bg_profit.jpg / pnl_bg_loss.jpg /
+# pnl_bg_neutral.jpg if present in the bot folder, else pnl_bg.jpg
+# (bundled default), else a dark gradient. Pillow missing -> plain
+# text fallback, never a crash.
+
+_PNL_CARD_SIZE = 1080
+_PNL_CARD_ACCENTS = {"profit": (163, 230, 53), "loss": (248, 113, 113),
+                     "neutral": (250, 204, 21)}
+_PNL_CARD_FRAMING = {"profit": "PROFIT", "loss": "LOSS",
+                     "neutral": "BREAKEVEN / HOLDING"}
+
+
+def _pnl_card_variant(profit_raw, sold=0, holding=0):
+    """profit / loss / neutral card variant. Still holding with no
+    realised result yet (profit unknown) is neutral, as is zero."""
+    if profit_raw is None:
+        return "neutral"
+    if profit_raw > 0:
+        return "profit"
+    if profit_raw < 0:
+        return "loss"
+    return "neutral"
+
+
+def _pnl_card_bg_path(variant="neutral", base_dirs=None):
+    """First existing background for this variant, else the default
+    pnl_bg.*, else None (gradient). Bot folder first, then the jobs
+    dir (host installs may split them)."""
+    if base_dirs is None:
+        base_dirs = []
+        for d in (globals().get("_SCRIPT_DIR"), globals().get("_JOBS_DIR"),
+                  os.path.dirname(os.path.abspath(__file__))):
+            if d and d not in base_dirs:
+                base_dirs.append(d)
+    names = [f"pnl_bg_{variant}.jpg", f"pnl_bg_{variant}.png",
+             "pnl_bg.jpg", "pnl_bg.png"]
+    for d in base_dirs:
+        for name in names:
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def _pnl_card_data(coll, sales_for_coll, date_str=None):
+    """Pure card fields from the same totals /pnl renders. Big number
+    is profit in ONE currency only: chain-symbol profit when
+    computable; single-currency non-chain proceeds (e.g. USDG sales
+    on Robinhood) show as PROCEEDS, never minus ETH gas; no sales
+    yet shows realised -cost; unknown gas / mixed currencies show
+    n/a. USD approx only for dollar stables (peg), never guessed
+    for ETH -- this bot has no standalone ETH price fetch."""
+    totals = _pnl_collection_totals(coll, sales_for_coll)
+    chain_sym = _pnl_symbol_for_chain(coll.get("chain"))
+    proceeds = totals.get("proceeds_by_symbol") or {}
+    label, symbol, raw, pct = "PNL", chain_sym, None, None
+    if totals["profit_wei"] is not None:
+        raw = totals["profit_wei"]
+        if totals["cost_wei"]:
+            pct = 100 * raw / totals["cost_wei"]
+    elif len(proceeds) == 1 and totals["sold"]:
+        symbol, raw = next(iter(proceeds.items()))
+        label = "PROCEEDS"
+    elif (totals["sold"] == 0 and totals["unknown_gas"] < totals["minted"]
+          and totals["minted"]):
+        raw = -totals["cost_wei"]
+        pct = -100.0 if totals["cost_wei"] else 0.0
+    variant = _pnl_card_variant(raw if label == "PNL" else None,
+                                totals["sold"], totals["holding"])
+    if label == "PROCEEDS" and raw:
+        variant = "profit" if raw > 0 else "neutral"
+    if raw is None:
+        big = "n/a"
+    else:
+        decimals = _PNL_TOKEN_DECIMALS.get((symbol or "ETH").upper(), 18)
+        amt = Decimal(int(raw)) / Decimal(10 ** decimals)
+        sign = "+" if raw > 0 else ""
+        big = f"{sign}{amt:.4f}"
+    usd = None
+    if raw is not None and (symbol or "").upper() in (
+            "USDG", "USDC", "USDT", "DAI"):
+        decimals = _PNL_TOKEN_DECIMALS.get(symbol.upper(), 6)
+        usd = float(Decimal(int(raw)) / Decimal(10 ** decimals))
+    return {
+        "name": coll.get("name") or _short_addr(coll.get("contract")),
+        "chain": CHAINS.get(coll.get("chain"), {}).get(
+            "name", coll.get("chain") or ""),
+        "label": label, "symbol": symbol, "raw": raw, "big": big,
+        "pct": pct, "usd": usd, "variant": variant,
+        "framing": _PNL_CARD_FRAMING[variant],
+        "minted": totals["minted"], "holding": totals["holding"],
+        "sold": totals["sold"], "sent": totals["sent"],
+        "date": date_str or datetime.now(timezone.utc).strftime("%d %b %Y"),
+    }
+
+
+def _pnl_card_pillow():
+    from PIL import Image, ImageDraw, ImageFont
+    return Image, ImageDraw, ImageFont
+
+
+def _pnl_card_font(ImageFont, size, bold=True):
+    names = (["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf",
+              "NotoSans-Bold.ttf"] if bold else
+             ["DejaVuSans.ttf", "LiberationSans-Regular.ttf",
+              "NotoSans-Regular.ttf"])
+    dirs = ["/usr/share/fonts/truetype/dejavu",
+            "/usr/share/fonts/truetype/liberation",
+            "/usr/share/fonts/truetype/noto", "/usr/share/fonts"]
+    for d in dirs:
+        for n in names:
+            path = os.path.join(d, n)
+            if os.path.isfile(path):
+                try:
+                    return ImageFont.truetype(path, size)
+                except Exception:
+                    pass
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _pnl_card_fit(draw, text, ImageFont, max_w, start, bold=True):
+    size = start
+    while size > 18:
+        font = _pnl_card_font(ImageFont, size, bold)
+        if draw.textlength(text, font=font) <= max_w:
+            return font
+        size -= 6
+    return _pnl_card_font(ImageFont, 18, bold)
+
+
+_PNL_CARD_ICON_MAX_BYTES = 2_000_000
+_PNL_CARD_ICON_TIMEOUT = 5
+
+
+def _pnl_card_icon_cache_path(chain, contract, cache_dir=None):
+    """pnl_card_cache/<chain>_<contract>.img in the bot folder.
+    Extension-neutral: bytes are sniffed by Pillow at render."""
+    if cache_dir is None:
+        base = (globals().get("_SCRIPT_DIR")
+                or os.path.dirname(os.path.abspath(__file__)))
+        cache_dir = os.path.join(base, "pnl_card_cache")
+    safe = "".join(c if c.isalnum() or c in "-_" else "_"
+                   for c in f"{chain or 'chain'}_{contract or 'contract'}")
+    return os.path.join(cache_dir, safe.lower() + ".img")
+
+
+def _pnl_card_download(url, timeout=_PNL_CARD_ICON_TIMEOUT,
+                       max_bytes=_PNL_CARD_ICON_MAX_BYTES):
+    """Thumbnail bytes or None. Size-capped, timed out, never raises."""
+    try:
+        if not url or not str(url).startswith(("https://", "http://")):
+            return None
+        req = urllib.request.Request(url)
+        req.add_header("User-Agent", OPENSEA_USER_AGENT)
+        with urllib.request.build_opener().open(req, timeout=timeout) as r:
+            data = r.read(max_bytes + 1)
+        if not data or len(data) > max_bytes:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _pnl_card_fetch_icon(coll, cache_dir=None):
+    """Collection picture bytes for the card, or None on ANY failure
+    (no slug/image, download fail, oversize). Cached on disk so
+    repeat cards skip the download. Sync: call in a thread (the
+    card build already runs in one). Never raises."""
+    try:
+        chain = coll.get("chain")
+        contract = (coll.get("contract") or "").lower()
+        if not contract:
+            return None
+        path = _pnl_card_icon_cache_path(chain, contract, cache_dir)
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                with open(path, "rb") as f:
+                    data = f.read(_PNL_CARD_ICON_MAX_BYTES + 1)
+                if data and len(data) <= _PNL_CARD_ICON_MAX_BYTES:
+                    return data
+        except Exception:
+            pass
+        _name, _slug, image_url = _opensea_collection_info(chain, contract)
+        if not image_url:
+            return None
+        data = _pnl_card_download(image_url)
+        if not data:
+            return None
+        # Validate it is really an image before caching/rendering.
+        try:
+            Image, _d, _f = _pnl_card_pillow()
+            import io as _io
+            probe = Image.open(_io.BytesIO(data))
+            probe.verify()
+        except ImportError:
+            return None
+        except Exception:
+            return None
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except Exception:
+            pass  # cache is best-effort; card still renders
+        return data
+    except Exception:
+        return None
+
+
+def _pnl_card_icon_image(icon_bytes, size=120):
+    """Rounded-corner square RGBA icon, center-cropped, or None.
+    Handles transparency, non-square, first frame of animated."""
+    try:
+        Image, ImageDraw, _f = _pnl_card_pillow()
+        import io as _io
+        icon = Image.open(_io.BytesIO(icon_bytes))
+        try:
+            icon.seek(0)
+        except Exception:
+            pass
+        icon = icon.convert("RGBA")
+        side = min(icon.width, icon.height)
+        if side <= 0:
+            return None
+        x = (icon.width - side) // 2
+        y = (icon.height - side) // 2
+        icon = icon.crop((x, y, x + side, y + side)).resize(
+            (size, size), Image.LANCZOS)
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            [0, 0, size - 1, size - 1], radius=24, fill=255)
+        icon.putalpha(mask)
+        return icon
+    except Exception:
+        return None
+
+
+def _pnl_card_render(data, bg_path=None, icon_bytes=None):
+    """1080x1080 PNG bytes. Raises ImportError if Pillow is absent
+    (caller turns that into the text fallback). Pixel-art friendly:
+    background upscaled NEAREST, placed right side, faded into the
+    dark ground so text stays readable."""
+    Image, ImageDraw, ImageFont = _pnl_card_pillow()
+    import io as _io
+    S = _PNL_CARD_SIZE
+    accent = _PNL_CARD_ACCENTS.get(data.get("variant"), _PNL_CARD_ACCENTS["neutral"])
+    # Dark vertical gradient ground.
+    img = Image.new("RGB", (S, S), (10, 12, 16))
+    px = img.load()
+    for y in range(S):
+        t = y / S
+        r = int(16 + (4 - 16) * t); g = int(22 + (6 - 22) * t)
+        b = int(28 + (10 - 28) * t)
+        for x in range(0, S, 4):
+            for dx in range(4):
+                if x + dx < S:
+                    px[x + dx, y] = (r, g, b)
+    if bg_path is None:
+        bg_path = _pnl_card_bg_path(data.get("variant", "neutral"))
+    if bg_path and os.path.isfile(bg_path):
+        try:
+            bg = Image.open(bg_path).convert("RGB")
+            # Cover the right ~68% at full height, NEAREST for pixel art.
+            target_h = S
+            scale = max(target_h / bg.height, (S * 0.72) / bg.width)
+            nw, nh = int(bg.width * scale), int(bg.height * scale)
+            bg = bg.resize((nw, nh), Image.NEAREST)
+            x0, y0 = S - nw, 0
+            # Fade left + bottom edges into the ground.
+            mask = Image.new("L", (nw, nh), 255)
+            mp = mask.load()
+            fade_x = int(nw * 0.55); fade_y = int(nh * 0.30)
+            for yy in range(nh):
+                fy = 255
+                if yy > nh - fade_y:
+                    fy = int(255 * (nh - yy) / fade_y)
+                for xx in range(nw):
+                    fx = 255
+                    if xx < fade_x:
+                        fx = int(255 * xx / fade_x)
+                    mp[xx, yy] = min(fx, fy)
+            img.paste(bg, (x0, y0), mask)
+        except Exception as e:
+            print(f"[pnl] card background failed ({e}); gradient used",
+                  flush=True)
+    # Bottom dark strip for counts readability.
+    overlay = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for y in range(int(S * 0.52), S):
+        a = int(200 * (y - S * 0.52) / (S * 0.48))
+        od.line([(0, y), (S, y)], fill=(0, 0, 0, min(a, 205)))
+    img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    # Collection picture, OG Moves style: rounded square top-left,
+    # chain + name beside it. Bad/missing icon = old layout exactly.
+    icon = _pnl_card_icon_image(icon_bytes, 120) if icon_bytes else None
+    head_x = 64
+    if icon is not None:
+        img = img.convert("RGBA")
+        img.alpha_composite(icon, (64, 52))
+        img = img.convert("RGB")
+        head_x = 64 + 120 + 24
+    d = ImageDraw.Draw(img)
+    white, grey = (245, 247, 250), (165, 175, 185)
+    # Top-left: chain + name; top-right: date.
+    d.text((head_x, 56), str(data.get("chain") or "").upper(),
+           font=_pnl_card_font(ImageFont, 34, True), fill=grey)
+    date = str(data.get("date") or "")
+    f_date = _pnl_card_font(ImageFont, 32, True)
+    d.text((S - 64 - d.textlength(date, font=f_date), 56), date,
+           font=f_date, fill=grey)
+    name = str(data.get("name") or "Collection")
+    f_name = _pnl_card_fit(d, name, ImageFont, 620 - (head_x - 64), 72)
+    d.text((head_x, 108), name, font=f_name, fill=white)
+    d.rectangle([head_x, 196, head_x + 120, 206], fill=accent)
+    # PNL block, lower-left.
+    d.text((64, 560), str(data.get("label") or "PNL"),
+           font=_pnl_card_font(ImageFont, 40, True), fill=grey)
+    big = str(data.get("big") or "n/a")
+    f_big = _pnl_card_fit(d, big, ImageFont, 760, 190)
+    d.text((60, 606), big, font=f_big, fill=accent)
+    sub = str(data.get("symbol") or "")
+    bits = []
+    if data.get("pct") is not None:
+        bits.append(f"{data['pct']:+.1f}%")
+    if data.get("usd") is not None:
+        bits.append(f"\u2248 ${data['usd']:+,.2f}")
+    if bits:
+        sub = f"{sub}   " + "   ".join(bits)
+    d.text((64, 806), sub, font=_pnl_card_font(ImageFont, 42, True),
+           fill=white)
+    d.text((64, 862), str(data.get("framing") or ""),
+           font=_pnl_card_font(ImageFont, 30, True), fill=accent)
+    # Counts row.
+    counts = [("MINTED", data.get("minted", 0)),
+              ("HOLDING", data.get("holding", 0)),
+              ("SOLD", data.get("sold", 0))]
+    for i, (lab, val) in enumerate(counts):
+        x = 64 + i * 330
+        d.text((x, 930), lab, font=_pnl_card_font(ImageFont, 28, True),
+               fill=grey)
+        d.text((x, 964), str(val),
+               font=_pnl_card_font(ImageFont, 56, True), fill=white)
+    foot = "MintBot"
+    f_foot = _pnl_card_font(ImageFont, 30, True)
+    d.text((S - 64 - d.textlength(foot, font=f_foot), 1010), foot,
+           font=f_foot, fill=grey)
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _pnl_card_build(coll, sales_for_coll, bg_path=None, date_str=None,
+                    icon_bytes=None):
+    """(png_bytes_or_None, caption_or_error). Missing Pillow is a
+    plain explanation, never a crash."""
+    data = _pnl_card_data(coll, sales_for_coll, date_str=date_str)
+    caption = (f"{data['name']} ({data['chain']}) -- {data['label']} "
+               f"{data['big']} {data['symbol']}, minted {data['minted']}, "
+               f"holding {data['holding']}, sold {data['sold']}")
+    try:
+        return _pnl_card_render(data, bg_path=bg_path,
+                                icon_bytes=icon_bytes), caption
+    except ImportError:
+        return None, ("PnL card needs Pillow, which is not installed "
+                      "on the host yet. Reinstall from the latest zip "
+                      "(requirements.txt now includes Pillow) and "
+                      "restart, then tap Share card again.\n\n"
+                      + caption)
+    except Exception as e:
+        print(f"[pnl] card render failed: {e}", flush=True)
+        return None, f"PnL card failed to render ({e}).\n\n{caption}"
+
+
+def _pnl_card_for_key(key):
+    """Thread-side: resolve one collection, fetch its sales through
+    the existing /pnl path, build the card. (png|None, text)."""
+    try:
+        with _PNL_LOCK:
+            coll = _pnl_stats["collections"].get(key)
+            coll = dict(coll, tokens=dict(coll.get("tokens") or {})) if coll else None
+        if not coll or not coll.get("tokens"):
+            return None, "That collection is no longer in PnL. Open PnL again."
+        sales_by_key, errors = _pnl_fetch_sales_for_collections([key])
+        if errors.get(key):
+            return None, "OpenSea sales check failed, try again"
+        return _pnl_card_build(coll, sales_by_key.get(key, {}),
+                               icon_bytes=_pnl_card_fetch_icon(coll))
+    except Exception as e:
+        print(f"[pnl] card for {key} failed: {e}", flush=True)
+        return None, "PnL card failed, try again."
+
+
+def _pnl_card_for_query(query):
+    try:
+        with _PNL_LOCK:
+            collections = {k: dict(v, tokens=dict(v.get("tokens") or {}))
+                           for k, v in _pnl_stats["collections"].items()}
+        collections = {k: c for k, c in collections.items() if c.get("tokens")}
+        if not collections:
+            return None, "No finished mints yet -- /pnl has nothing to show."
+        if not query:
+            names = ", ".join(_pnl_collection_label(c)
+                              for c in list(collections.values())[:10])
+            return None, f"Usage: /pnlcard <name>. Collections: {names}"
+        matches = [(k, c) for k, c in collections.items()
+                   if _pnl_matches_query(c, query)]
+        if not matches:
+            return None, f"No collection matches '{query}'. Use /pnl to see names."
+        if len(matches) > 1:
+            names = ", ".join(_pnl_collection_label(c) for _, c in matches[:10])
+            return None, f"'{query}' matches {len(matches)} collections: {names}."
+        return _pnl_card_for_key(matches[0][0])
+    except Exception as e:
+        print(f"[pnl] card query failed: {e}", flush=True)
+        return None, "PnL card failed, try again."
+
+
+async def cmd_pnlcard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """(v2.43.0) /pnlcard <name> -- share-card PNG for one collection.
+    Typed fallback for the Share card buttons on the PnL screen."""
+    if not await _owner_only(update):
+        return
+    query = " ".join(context.args) if context.args else None
+    png, text = await _run_cmd_in_telegram_executor(_pnl_card_for_query, query)
+    if png:
+        import io as _io
+        await update.message.reply_photo(photo=_io.BytesIO(png), caption=text)
+    else:
+        await update.message.reply_text(text)
 
 
 async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7863,20 +8317,31 @@ def _copy_funding_filter(w3, chain, wallets, all_wallets=None):
 
 
 def _copy_unfunded_text(chain, contract, watched, selected_labels,
-                        needed_wei):
+                        needed_wei, collection_name=None, slug=None):
     """The ONE concise message when no selected copy wallet can
     cover gas on this chain -- replacing the old per-wallet
-    insufficient-funds failure spam. Pure."""
+    insufficient-funds failure spam. Pure.
+
+    (v2.42.2) Names the collection and links it: the old text only
+    showed a truncated contract (0xa143...96fb), so the owner could
+    not tell WHICH mint was skipped (Halfface, 2026-12-15). Name and
+    slug come from _copy_opensea_collection; on a miss the full
+    contract is shown instead of the truncated one -- never an
+    invented name."""
     cfg = CHAINS.get(chain) or {}
     need = Web3.from_wei(int(needed_wei or 0), "ether")
+    name = str(collection_name or "").strip()
+    what = f"{name} ({_short_addr(contract)})" if name else str(contract)
+    link = (f"\nhttps://opensea.io/collection/{slug}"
+            if slug else "")
     return (f"👯 Copy skipped: {_copy_label(watched)} minted "
-            f"{_short_addr(contract)} on {cfg.get('name', chain)}, but "
+            f"{what} on {cfg.get('name', chain)}, but "
             f"none of your copy wallets ({', '.join(selected_labels)}) "
             f"can cover gas there (needs about {need} "
             f"{cfg.get('symbol', 'ETH')} each). Fund one, or pick "
             f"different copy wallets on the Copy mint screen. "
             f"Repeats of this drop stay quiet for "
-            f"{_copy_cooldown_secs() // 3600}h.")
+            f"{_copy_cooldown_secs() // 3600}h.{link}")
 
 
 # ---- v2.38.0: copy wallet names + on-demand activity -------------------
@@ -9799,44 +10264,58 @@ def _copy_poll_one_wallet_sync(entry):
     return candidates, newest, any_ok, any_429
 
 
+def _opensea_collection_info(chain_key, contract):
+    """(name, slug, image_url), any possibly None, from OpenSea.
+    (v2.43.0) Shared by copy messages and the PnL card icon.
+    Never raises; sync, call in a thread."""
+    try:
+        # (v2.42.2) The API slug lives in OPENSEA_API_CHAINS, not
+        # CHAINS -- reading CHAINS here (as v2.35.2 did) always
+        # missed, so the name lookup silently never worked.
+        cfg = OPENSEA_API_CHAINS.get(chain_key) or {}
+        api_chain = cfg.get("opensea_api_chain")
+        if not api_chain or not contract:
+            return None, None, None
+        status, data, _raw = _opensea_request(
+            "GET", f"/chain/{api_chain}/contract/{contract}", timeout=5)
+        if status != 200 or not isinstance(data, dict):
+            return None, None, None
+        slug = data.get("collection") or None
+        if not slug:
+            return None, None, None
+        status, data, _raw = _opensea_request(
+            "GET", f"/collections/{slug}", timeout=5)
+        if status != 200 or not isinstance(data, dict):
+            return None, slug, None
+        name = (data.get("name") or "").strip()
+        image_url = (data.get("image_url") or "").strip() or None
+        return (name or None), slug, image_url
+    except Exception:
+        return None, None, None
+
+
+def _copy_opensea_collection(chain_key, contract):
+    """(name, slug) for a copy job's contract from OpenSea, either
+    possibly None. Same lookups as _copy_opensea_collection_name;
+    the slug lets skip/alert messages link the collection page.
+    Never raises; sync, call in a thread."""
+    name, slug, _image_url = _opensea_collection_info(chain_key, contract)
+    return name, slug
+
+
 def _copy_opensea_collection_name(chain_key, contract):
     """Collection name for a copy job's contract, from OpenSea data.
 
     (v2.35.2) Copy job #6 (Ethereum, 2026-12-09) failed with no
     identifying info -- the result only said "Copied from
     0xBa61...4da1", so the owner could not tell which NFT the job
-    was for. The contract is known at detection time, and OpenSea
-    knows its collection name: contract -> slug (the same first
-    step _opensea_collection_fees already uses) -> GET
-    /collections/{slug} -> "name". Returns the name string, or None
-    when OpenSea has no name for the contract (no API chain, a 403,
-    an unknown contract, a timeout). Never raises; the caller falls
-    back to the on-chain name arm_job reads, and the result message
-    falls back further to "Unknown collection" with the contract
-    address -- a name is never invented. Sync: the copy paths call
-    it in a thread, never on the event loop. Short timeouts (5s per
-    call): a slow OpenSea must not stall the arm."""
-    try:
-        cfg = CHAINS.get(chain_key) or {}
-        api_chain = cfg.get("opensea_api_chain")
-        if not api_chain:
-            return None
-        status, data, _raw = _opensea_request(
-            "GET", f"/chain/{api_chain}/contract/{contract}", timeout=5)
-        if status != 200 or not isinstance(data, dict):
-            return None
-        slug = data.get("collection")
-        if not slug:
-            return None
-        status, data, _raw = _opensea_request(
-            "GET", f"/collections/{slug}", timeout=5)
-        if status != 200 or not isinstance(data, dict):
-            return None
-        name = (data.get("name") or "").strip()
-        return name or None
-    except Exception:
-        return None
-
+    was for. (v2.42.2) This read the API chain slug from CHAINS,
+    which has no such key, so it always returned None; it now
+    delegates to _copy_opensea_collection, which reads
+    OPENSEA_API_CHAINS. Returns the name or None; never raises,
+    never invents a name. Sync: call in a thread."""
+    name, _slug = _copy_opensea_collection(chain_key, contract)
+    return name
 
 async def _copy_after_arm(app, entry, job, arm_text, chain, contract,
                           token_ids, watched):
@@ -10197,13 +10676,23 @@ async def _copy_consider_candidate(app, entry, cand):
             f"({', '.join(unfunded_labels)})")
         if _copy_failure_message_allowed(chain, contract,
                                          "insufficient funds"):
+            # (v2.42.2) Name + link the skipped collection so the
+            # owner can tell which mint it was. Best effort, in a
+            # thread; a miss falls back to the full contract.
+            try:
+                _cname, _cslug = await asyncio.to_thread(
+                    _copy_opensea_collection, chain, contract)
+            except Exception:
+                _cname, _cslug = None, None
             try:
                 await app.bot.send_message(
                     chat_id=OWNER_ID,
                     text=_copy_unfunded_text(
                         chain, contract, watched,
                         [wallet_label(all_wallets, w)
-                         for w in selected], _needed))
+                         for w in selected], _needed,
+                        collection_name=_cname, slug=_cslug),
+                    **_NO_PREVIEW)
             except Exception as e:
                 print(f"[copy] unfunded message not sent: "
                       f"{_redact_urls_in_text(str(e))[:120]}",
@@ -16000,15 +16489,23 @@ async def run_job(app, jid):
         for i, part in enumerate(parts):
             last = i == len(parts) - 1
             try:
+                # (v2.42.1) No link preview on job messages: the
+                # explorer URL in a result used to spawn a Blockscout
+                # preview card under the message (seen live
+                # 2026-12-15, job #5). _NO_PREVIEW is defined with
+                # the button-UI section below; it exists by the time
+                # any job runs, and is {} on an old telegram lib.
                 await app.bot.send_message(chat_id=chat_id, text=part,
-                                           reply_markup=markup if last else None)
+                                           reply_markup=markup if last else None,
+                                           **_NO_PREVIEW)
             except Exception as e:
                 print(f"[telegram] job #{jid} message part {i + 1}/"
                       f"{len(parts)} not sent: "
                       f"{_redact_urls_in_text(str(e))[:200]}", flush=True)
                 if last and markup is not None:
                     try:
-                        await app.bot.send_message(chat_id=chat_id, text=part)
+                        await app.bot.send_message(chat_id=chat_id, text=part,
+                                                   **_NO_PREVIEW)
                     except Exception:
                         pass
 
@@ -17156,57 +17653,18 @@ async def run_job(app, jid):
             job["minted_tokens"] = _minted_tokens
         _mark_finished(job, "done" if any_minted else "failed",
                        " | ".join(results))
-        headline = "MINTED" if any_minted else "FAILED"
         # (v2.21.2) The plain-text fallback (only used when the HTML
-        # send below fails) is quiet by default now too: job number,
-        # project name, wallet, token id, tx hash, explorer link, and
-        # one short failure reason per failed wallet -- the full
-        # [fire-stages]/[rpc-result] log stays out of it. The job
-        # record (job["result"] via _mark_finished above, using
-        # `results` unchanged) and the server log both still hold
-        # the full detail; only this Telegram text is quieted.
-        _quiet_lines = []
-        for st in states:
-            label = st["label"]
-            short = st["short"]
-            if st.get("skip_reason"):
-                _quiet_lines.append(f"{label} ({short}): {st['skip_reason']}")
-            elif st.get("minted"):
-                _ids_txt = (", ".join(f"#{t}" for t in st["token_ids"])
-                           if st.get("token_ids") else
-                           (f"#{st['token_id']}" if st.get("token_id") is not None else "minted"))
-                _quiet_lines.append(
-                    f"{label} ({short}): MINTED {_ids_txt} "
-                    f"tx {st['tx_hash']} ({cfg['explorer']}/tx/{st['tx_hash']})")
-            else:
-                _reason = _short_failure_reason(st.get("last_error"))
-                if st.get("pending_note"):
-                    _reason += " (may still be pending, check the explorer)"
-                _quiet_lines.append(f"{label} ({short}): FAILED, {_reason}")
-        # (v2.29.0) One short line when the job fired early --
-        # part of the normal quiet result message, no extra ping.
-        _early_line = ""
-        if job.get("fired_early_secs"):
-            _early_line = (f"\nFired {int(job['fired_early_secs'])}s early "
-                           f"— stage opened early")
-        # (v2.35.2) The plain fallback carries the same copy line as
-        # the formatted result, so a copy job is identifiable even
-        # when the HTML send fails: name (or "Unknown collection")
-        # plus the full contract address.
-        _copy_line = ""
-        if job.get("copy_source"):
-            _cname = (job.get("copy_collection_name") or job.get("name")
-                      or "Unknown collection")
-            _caddr = job.get("contract") or ""
-            _copy_line = (f"\nCopied from {_copy_label(job['copy_source'])} — "
-                          f"{_cname} · {_caddr}")
-            # (v2.40.0) One line for selected wallets skipped pre-fire
-            # for gas, instead of a failure line each.
-            if job.get("copy_unfunded_skipped"):
-                _copy_line += ("\nSkipped (no gas on this chain): "
-                               + ", ".join(job["copy_unfunded_skipped"]))
-        _msg = (f"Job #{jid}{name_txt} {headline}:\n\n"
-                + "\n".join(_quiet_lines) + _copy_line + _early_line)
+        # send below fails) is quiet by default: job number, project
+        # name, wallet, token id, tx hash, explorer link, and one
+        # short failure reason per failed wallet. (v2.42.1) It now
+        # carries the same ✅/❌/👯 markers as the formatted result
+        # -- job #5 (Pigeonhood, 2026-12-15) landed as bare plain
+        # text with no green check and no buttons when the HTML
+        # send failed, which read like the check had been removed.
+        # The builder is pure (_fire_result_plain) so tests can
+        # drive it; the job record and server log still hold the
+        # full detail either way.
+        _msg = _fire_result_plain(job, jid, states, cfg, any_minted)
         # (v2.19.0) Formatted result (still a NEW message, so the
         # phone buzzes). Any HTML problem falls back to the plain
         # message above, so a result can never be lost.
@@ -17231,6 +17689,7 @@ async def run_job(app, jid):
                       f"job #{jid} {job.get('contract')} "
                       f"({_reason_sig})", flush=True)
         _sent_html = False
+        _html_rows = None
         if not _suppress_result:
             try:
                 _dbg = list(_stage_lines) + list(_rpc_lines[:_RPC_RESULT_TELEGRAM_MAX])
@@ -17244,12 +17703,31 @@ async def run_job(app, jid):
                                       if _html_rows else None),
                         **_NO_PREVIEW)
                     _sent_html = True
+                else:
+                    print(f"[telegram] job #{jid} formatted result too long "
+                          f"({len(_html_msg)} chars), using plain", flush=True)
             except Exception as e:
+                # (v2.42.1) Log the exception TYPE too: the job #5
+                # fallback left no way to tell a Telegram parse
+                # error from a network blip after the fact.
                 print(f"[telegram] job #{jid} formatted result not sent, using "
-                      f"plain: {_redact_urls_in_text(str(e))[:150]}", flush=True)
+                      f"plain: {type(e).__name__}: "
+                      f"{_redact_urls_in_text(str(e))[:150]}", flush=True)
             if not _sent_html:
+                # (v2.42.1) The fallback keeps the buttons: reuse the
+                # formatted result's rows when they were built (View
+                # tx / Show details / Mint more / Mute / Re-arm), so
+                # a failed HTML send no longer strips them. If the
+                # HTML build itself failed, rebuild the same rows
+                # from the job/states. say() already retries without
+                # markup if Telegram rejects the keyboard, so the
+                # result text itself can never be lost to a button.
+                _fb_rows = (_html_rows if _html_rows is not None else
+                            _fire_result_fallback_rows(job, jid, states, cfg,
+                                                       any_minted))
                 await say(_msg,
-                          markup=rearm_kb() if headline == "FAILED" else None)
+                          markup=(InlineKeyboardMarkup(_fb_rows)
+                                  if _fb_rows else None))
     finally:
         # (v2.29.0) Stop the fire-early poll on EVERY exit too,
         # before the probe: a job that fails or aborts mid-wait
@@ -18254,8 +18732,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/listings  your active listings\n"
         "/leaders [chain]  top 5 mint wallets by recent activity (default ethereum)\n"
         "/gas  mint wallet balances vs their gas reserve, every chain\n"
-        "/watchfloor <contract> <price_eth> [chain]  ping when a floor crosses that price\n"
-        "/unwatchfloor <contract> [chain]  stop watching a floor\n"
+        "/watchfloor <contract|opensea link> <price_eth> [chain]  ping when a floor crosses that price\n"
+        "/unwatchfloor <contract|opensea link> [chain]  stop watching a floor\n"
         "/watchlist  current floor watches and their live floors\n"
         "/drops [free] [chain]  upcoming & just-opened drops, risk flags\n"
         "/drops alerts on|off  free-drop alerts (default off); "
@@ -21688,7 +22166,8 @@ UI_SLOW = {"hold", "wbal", "wbals", "status", "probe", "fee", "lowcheck",
            "drops", "dropsfree",
            "replace", "wnew", "wfund",
            "leaderschain", "gas", "fwlist", "copyact", "copywact",
-           "mmgo", "csellgo", "sellw", "sellitem", "sellgo"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
+           "mmgo", "csellgo", "sellw", "sellitem", "sellgo",
+           "pnl", "pnlcard"}  # (v2.38.0) activity refresh + mint-more arm  # (v2.34.2) new network-bound hub
            # buttons; "leaders" renamed "leaderschain" in v2.34.3 (it is now
            # the network-bound report step, reached after the new, instant,
            # no-network chain-picker step "leaderspick" -- deliberately NOT
@@ -21760,6 +22239,199 @@ def _nav(back=None):
         row.append(_btn("⬅️ Back", *back))
     row.append(_btn("🏠 Home", "home"))
     return row
+
+
+# ---- search + pagination helpers (v2.44.0) -------------------------------
+SEARCH_KINDS = {"pnl_search", "sell_search", "hold_search",
+                "listings_search"}
+SEARCH_PAGE_PNL = 10
+SEARCH_MATCH_CAP = 10
+
+
+def _api_chain_to_key(api_chain):
+    api_chain = str(api_chain or "").lower()
+    for key, cfg in OPENSEA_API_CHAINS.items():
+        if (cfg or {}).get("opensea_api_chain") == api_chain:
+            return key
+    return api_chain if api_chain in CHAINS else None
+
+
+def _parse_nft_ref(text):
+    """Parse search input: plain name text, a raw contract, or a
+    pasted OpenSea link (collection / item / assets). Returns dict
+    with kind slug|item|contract|text plus slug/contract/chain
+    (internal chain key)/token_id/query. Pure, never raises."""
+    raw = str(text or "").strip()
+    low = raw.lower()
+    ref = {"kind": "text", "slug": None, "contract": None,
+           "chain": None, "token_id": None, "query": raw}
+    m = re.search(r"opensea\.io/collection/([a-z0-9][a-z0-9\-_]*)", low)
+    if m:
+        ref.update(kind="slug", slug=m.group(1))
+        return ref
+    m = re.search(r"opensea\.io/(?:item|assets)/([a-z0-9\-_]+)/"
+                  r"(0x[a-f0-9]{40})(?:/(\d+))?", low)
+    if m:
+        ref.update(kind="item", contract=m.group(2),
+                   chain=_api_chain_to_key(m.group(1)),
+                   token_id=m.group(3))
+        return ref
+    m = re.search(r"opensea\.io/assets/(0x[a-f0-9]{40})(?:/(\d+))?", low)
+    if m:
+        ref.update(kind="item", contract=m.group(1), chain="ethereum",
+                   token_id=m.group(2))
+        return ref
+    m = re.search(r"\b(0x[a-f0-9]{40})\b", low)
+    if m:
+        ref.update(kind="contract", contract=m.group(1))
+        return ref
+    return ref
+
+
+def _ref_matches_fields(ref, name=None, contract=None, chain=None,
+                        slug=None, token_id=None):
+    """Does one collection/holding match a parsed search ref?"""
+    if ref.get("contract"):
+        if (contract or "").lower() != ref["contract"]:
+            return False
+        if ref.get("chain") and chain and chain != ref["chain"]:
+            return False
+        if ref.get("token_id") and token_id is not None \
+                and str(token_id) != str(ref["token_id"]):
+            return False
+        return True
+    if ref.get("slug"):
+        want = ref["slug"]
+        return bool((slug and want in str(slug).lower())
+                    or want in _slugify(name)
+                    or _slugify(name) and _slugify(name) in want)
+    q = (ref.get("query") or "").strip().lower()
+    if not q:
+        return False
+    c = (contract or "").lower()
+    q_bare = q[2:] if q.startswith("0x") else q
+    c_bare = c[2:] if c.startswith("0x") else c
+    return bool((name and q in str(name).lower())
+                or (slug and q in str(slug).lower())
+                or (_slugify(q) and _slugify(q) in _slugify(name))
+                or (c_bare and q_bare and q_bare in c_bare)
+                or (token_id is not None and q == str(token_id)))
+
+
+def _item_matches_ref(item, ref):
+    return _ref_matches_fields(
+        ref, name=item.get("name"), contract=item.get("contract"),
+        chain=item.get("chain"), slug=item.get("slug"),
+        token_id=item.get("token_id"))
+
+
+def _search_items(items, query, cap=None):
+    """(matches, ref, total_matches) for holdings/listings items."""
+    ref = _parse_nft_ref(query)
+    matches = [it for it in (items or []) if _item_matches_ref(it, ref)]
+    total = len(matches)
+    if cap:
+        matches = matches[:cap]
+    return matches, ref, total
+
+
+def _search_pnl_collections(items, query, cap=SEARCH_MATCH_CAP):
+    """items: [(key, coll)]. Returns (matches, ref, total)."""
+    ref = _parse_nft_ref(query)
+    matches = [(k, c) for k, c in (items or [])
+               if _ref_matches_fields(
+                   ref, name=c.get("name"), contract=c.get("contract"),
+                   chain=c.get("chain"), slug=c.get("slug"))]
+    total = len(matches)
+    return (matches[:cap] if cap else matches), ref, total
+
+
+def _page_slice(items, page, per_page):
+    """(page_items, clamped_page, page_count). Pure."""
+    items = list(items or [])
+    per_page = max(1, int(per_page or 10))
+    pages = max(1, (len(items) + per_page - 1) // per_page)
+    try:
+        page = int(page or 0)
+    except Exception:
+        page = 0
+    page = min(max(0, page), pages - 1)
+    return items[page * per_page:(page + 1) * per_page], page, pages
+
+
+def _page_row(action, tok, page, pages):
+    """◀ Prev / Page x/y / Next ▶ row, or None when one page."""
+    if pages <= 1:
+        return None
+    parts = (tok,) if tok else ()
+    row = []
+    if page > 0:
+        row.append(_btn("◀ Prev", action, *(parts + (page - 1,))))
+    row.append(_btn(f"Page {page + 1}/{pages}", action,
+                    *(parts + (page,))))
+    if page < pages - 1:
+        row.append(_btn("Next ▶", action, *(parts + (page + 1,))))
+    return row
+
+
+def _resolve_unknown_ref(ref):
+    """Sync, thread-side: a pasted slug/contract that matched
+    nothing local -> {name, slug, contract, chain} from OpenSea,
+    or None. Never raises."""
+    try:
+        if ref.get("slug") and not ref.get("contract"):
+            drop = opensea_get_drop(ref["slug"], timeout=10)
+            if not drop:
+                return {"name": None, "slug": ref["slug"],
+                        "contract": None, "chain": None}
+            contract = (drop.get("contract_address") or "").lower() or None
+            chain = _api_chain_to_key(drop.get("chain"))
+            name = None
+            if contract and chain:
+                name, _slug, _img = _opensea_collection_info(chain, contract)
+            return {"name": name, "slug": ref["slug"],
+                    "contract": contract, "chain": chain}
+        contract = ref.get("contract")
+        if not contract:
+            return None
+        chains = [ref["chain"]] if ref.get("chain") else \
+            ["ethereum", "robinhood", "base", "arbitrum", "bsc",
+             "hyperevm"]
+        for chain in chains:
+            if not chain:
+                continue
+            name, slug, _img = _opensea_collection_info(chain, contract)
+            if slug or name:
+                return {"name": name, "slug": slug,
+                        "contract": contract, "chain": chain}
+        return {"name": None, "slug": None, "contract": contract,
+                "chain": ref.get("chain")}
+    except Exception:
+        return None
+
+
+def _scr_unknown_ref(info, context_label):
+    """Screen for a pasted link/contract not in Will's lists."""
+    name = (info or {}).get("name") or (info or {}).get("slug") \
+        or "That collection"
+    lines = [f"<b>{H(str(name))}</b>",
+             f"Not in your {H(context_label)} -- nothing minted/"
+             f"held here under it."]
+    if info and info.get("contract"):
+        lines.append(f"{H(_chain_name(info.get('chain')))} · "
+                     f"<code>{H(_short_addr(info['contract']))}</code>")
+    rows = []
+    if info and info.get("slug"):
+        rows.append([InlineKeyboardButton(
+            "🌊 Open on OpenSea",
+            url=f"https://opensea.io/collection/{info['slug']}")])
+    if info and info.get("contract") and info.get("chain"):
+        rows.append([_btn("👁 Watch floor", "watchref",
+                          _ui_handle(dict(info)))])
+    rows.append([_btn("🔍 Search again", "pnlsearch"),
+                 _btn("💰 PnL", "pnl")])
+    rows.append(_nav(back=("settings",)))
+    return "\n".join(lines), rows
 
 
 def _menu_keyboard():
@@ -22346,27 +23018,48 @@ def _tid_short(tid):
     return tid if len(tid) <= 12 else f"{tid[:6]}…{tid[-4:]}"
 
 
-def _scr_hold(items, notes, scope_parts, scope_label):
-    lines = [f"<b>🖼 NFTs in your mint wallets</b> · {H(scope_label)}"]
+def _scr_hold(items, notes, scope_parts, scope_label, page=0,
+              snap_tok=None, query=None):
+    """NFTs held (v2.44.0: paginated + 🔍 Search; list snapshot
+    rides a handle so paging/searching never re-reads chains)."""
+    if snap_tok is None:
+        snap_tok = _ui_handle({"kind": "hold_list", "items": list(items),
+                               "notes": list(notes or []),
+                               "scope": tuple(scope_parts),
+                               "label": scope_label})
+    shown, page, pages = _page_slice(items, page, UI_HOLDINGS_SHOWN)
+    start = page * UI_HOLDINGS_SHOWN
+    title = f"🖼 NFTs in your mint wallets · {scope_label}"
+    if query:
+        title += f" · search: {query}"
+    lines = [f"<b>{H(title[:90])}</b>"]
     if not items:
-        lines.append("None found.")
+        lines.append("None found." if not query
+                     else "No held NFT matches that.")
     else:
         lines.append("")
     rows, buttons = [], []
-    for n, it in enumerate(items[:UI_HOLDINGS_SHOWN], start=1):
+    for n, it in enumerate(shown, start=start + 1):
         lines.append(f"{n}. <b>{H(it['name'] or _short_addr(it['contract']))}</b> "
                      f"#{H(_tid_short(it['token_id']))} · w{it['wallet_no']} · "
                      f"{H(_chain_name(it['chain']))}"
-                     + (" · <i>explorer</i>" if it["source"] == "explorer" else ""))
+                     + (" · <i>explorer</i>" if it.get("source") == "explorer" else ""))
         buttons.append(_btn(f"📤 {n}", "hsend", _ui_handle(dict(it))))
     if len(items) > UI_HOLDINGS_SHOWN:
-        lines.append(f"<i>…and {len(items) - UI_HOLDINGS_SHOWN} more.</i>")
-    for note in notes:
+        lines.append(f"<i>{len(items)} held -- page {page + 1}/{pages}, "
+                     f"or 🔍 Search.</i>")
+    for note in notes or []:
         lines.append(f"<i>{H(note)}</i>")
     if buttons:
         lines.append("")
         lines.append("<i>Tap 📤 n to send that NFT to your main wallet.</i>")
     rows += _grid(buttons, per_row=4)
+    rows.append([_btn("🔍 Search held NFTs", "holdsearch", snap_tok)])
+    prow = _page_row("holdpage", snap_tok, page, pages)
+    if prow:
+        rows.append(prow)
+    if query:
+        rows.append([_btn("🖼 Show all held", "holdpage", snap_tok, 0)])
     rows.append([_btn("🔄 Refresh", "hold", *scope_parts)])
     rows.append(_nav(back=("wallets",)))
     return "\n".join(lines), rows
@@ -22522,6 +23215,89 @@ def _scr_settings(extra_title="", extra=""):
                               [_btn("🧾 Raw calldata mint", "mcd"), _btn("✅ WL check", "wlc")],
                               [_btn("👁 Floor watcher", "fw")],
                               _nav()]
+
+
+
+def _pnl_items_sorted():
+    try:
+        with _PNL_LOCK:
+            items = [(k, dict(v, tokens=dict(v.get("tokens") or {})))
+                     for k, v in _pnl_stats["collections"].items()]
+    except Exception:
+        items = []
+    items = [(k, c) for k, c in items if c.get("tokens")]
+    items.sort(key=lambda kv: (-len(kv[1]["tokens"]),
+                               str(kv[1].get("name") or "")))
+    return items
+
+
+def _scr_pnl(text, page=0, snap_tok=None):
+    """PnL screen (v2.44.0): report + Share card buttons paginated
+    over ALL collections, plus 🔍 Search (name, contract, or a
+    pasted OpenSea link). Report text rides a handle so paging
+    never refetches OpenSea sales."""
+    if snap_tok is None:
+        snap_tok = _ui_handle({"kind": "pnl_list", "text": text})
+    lines = ["<b>💰 PnL</b>", f"<pre>{H(text)}</pre>"]
+    items = _pnl_items_sorted()
+    shown, page, pages = _page_slice(items, page, SEARCH_PAGE_PNL)
+    rows = [[_btn("🔍 Search collections", "pnlsearch")]]
+    for key, coll in shown:
+        label = coll.get("name") or _short_addr(coll.get("contract"))
+        rows.append([_btn(f"🖼 Share card · {label}"[:60],
+                          "pnlcard", _ui_handle(key))])
+    if len(items) > SEARCH_PAGE_PNL:
+        lines.append(f"<i>{len(items)} collections -- page "
+                     f"{page + 1}/{pages}, or 🔍 Search by name, "
+                     f"contract, or OpenSea link.</i>")
+        prow = _page_row("pnlpage", snap_tok, page, pages)
+        if prow:
+            rows.append(prow)
+    rows.append(_nav(back=("settings",)))
+    return "\n".join(lines), rows
+
+
+def _scr_pnl_search(matches, total, query):
+    lines = [f"<b>🔍 PnL search</b> · {H(str(query)[:60])}"]
+    if not matches:
+        lines.append("No collection matches that.")
+    else:
+        lines.append(f"{total} match{'es' if total != 1 else ''}"
+                     + (f", showing {len(matches)}" if total > len(matches)
+                        else "") + " -- tap for its PnL card:")
+    rows = []
+    for key, coll in matches:
+        label = coll.get("name") or _short_addr(coll.get("contract"))
+        rows.append([_btn(
+            f"🖼 {label} · {_chain_name(coll.get('chain'))}"[:60],
+            "pnlcard", _ui_handle(key))])
+    rows.append([_btn("🔍 Search again", "pnlsearch"),
+                 _btn("💰 PnL", "pnl")])
+    rows.append(_nav(back=("settings",)))
+    return "\n".join(lines), rows
+
+
+def _scr_listings(page=0, query=None):
+    """Listings screen (v2.44.0): paginated 10/page + search."""
+    rows_all = [l for l in listings if l.get("status") == "active"]
+    if query:
+        rows_all = [l for l in rows_all
+                    if _item_matches_ref(l, _parse_nft_ref(query))]
+    _shown, page, pages = _page_slice(rows_all, page, 10)
+    text = _listings_text(page=page, per_page=10, query=query)
+    title = "Listings" + (f" · search: {query}" if query else "")
+    lines = [f"<b>📜 {H(title[:70])}</b>", f"<pre>{H(text)}</pre>"]
+    if len(rows_all) > 10:
+        lines.append(f"<i>{len(rows_all)} listings -- page "
+                     f"{page + 1}/{pages}.</i>")
+    rows = [[_btn("🔍 Search listings", "listsearch")]]
+    prow = _page_row("listpage", None, page, pages)
+    if prow and not query:
+        rows.append(prow)
+    if query:
+        rows.append([_btn("📜 All listings", "listings")])
+    rows.append(_nav(back=("settings",)))
+    return "\n".join(lines), rows
 
 
 def _scr_floorwatch(extra_title="", extra=""):
@@ -22934,18 +23710,29 @@ def _scr_sell_wallets(notice=""):
     return "\n".join(lines), rows
 
 
-def _scr_sell_holdings(items, notes, wallet_no):
-    """(v2.41.0) Sell step 2: the wallet's holdings as tap targets.
-    Already-listed tokens are marked; BSC tokens show with their
-    chain so the not-wired refusal is plain at tap time."""
-    lines = [f"<b>🏷 Sell — wallet {wallet_no} holdings</b>"]
+def _scr_sell_holdings(items, notes, wallet_no, page=0,
+                       snap_tok=None, query=None):
+    """Sell step 2 (v2.44.0: paginated + 🔍 Search within this
+    wallet; snapshot handle so paging never re-reads OpenSea).
+    Already-listed marked; BSC refusal stays plain at tap time."""
+    if snap_tok is None:
+        snap_tok = _ui_handle({"kind": "sell_list", "items": list(items),
+                               "notes": list(notes or []),
+                               "wallet_no": wallet_no})
+    shown, page, pages = _page_slice(items, page, SELL_HOLDINGS_SHOWN)
+    start = page * SELL_HOLDINGS_SHOWN
+    title = f"🏷 Sell — wallet {wallet_no} holdings"
+    if query:
+        title += f" · search: {query}"
+    lines = [f"<b>{H(title[:90])}</b>"]
     if not items:
-        lines.append("Nothing found in this wallet (checked this "
+        lines.append("No holding matches that." if query else
+                     "Nothing found in this wallet (checked this "
                      "bot's mints and OpenSea).")
     else:
         lines.append("")
     buttons = []
-    for n, it in enumerate(items[:SELL_HOLDINGS_SHOWN], start=1):
+    for n, it in enumerate(shown, start=start + 1):
         name = it.get("name") or _short_addr(it.get("contract"))
         lines.append(
             f"{n}. <b>{H(str(name))}</b> "
@@ -22955,11 +23742,18 @@ def _scr_sell_holdings(items, notes, wallet_no):
         buttons.append(_btn(f"🏷 {n}", "sellitem",
                             _ui_handle(dict(it))))
     if len(items) > SELL_HOLDINGS_SHOWN:
-        lines.append(f"<i>…and {len(items) - SELL_HOLDINGS_SHOWN} "
-                     f"more not shown.</i>")
+        lines.append(f"<i>{len(items)} holdings -- page "
+                     f"{page + 1}/{pages}, or 🔍 Search.</i>")
     for note in notes or []:
         lines.append(f"<i>{H(note)}</i>")
     rows = _grid(buttons, per_row=4) if buttons else []
+    rows.append([_btn("🔍 Search holdings", "sellsearch", snap_tok)])
+    prow = _page_row("sellpage", snap_tok, page, pages)
+    if prow:
+        rows.append(prow)
+    if query:
+        rows.append([_btn("🏷 Show all holdings", "sellpage",
+                          snap_tok, 0)])
     rows.append(_nav(back=("sell",)))
     return "\n".join(lines), rows
 
@@ -23262,6 +24056,11 @@ async def ui_router(update, context):
         return
     cd["ui_busy"] = time.monotonic()
     try:
+        # (v2.44.0) Any button tap cancels a pending search prompt,
+        # so search state never hijacks later text.
+        _pend = (context.user_data or {}).get("awaiting")
+        if _pend and _pend[0] in SEARCH_KINDS:
+            context.user_data.pop("awaiting", None)
         await _ui_dispatch(update, context, query, action, parts[1:])
     except Exception as e:
         print(f"[ui] {action} failed: {_redact_urls_in_text(str(e))[:200]}", flush=True)
@@ -23455,9 +24254,75 @@ async def _ui_dispatch(update, context, query, a, p):
         return await _ui_edit(query, *_scr_settings("Winrate", _winrate_text()), must=True)
     if a == "pnl":
         text = await asyncio.to_thread(_pnl_report, None)
-        return await _ui_edit(query, *_scr_settings("PnL", text), must=True)
+        return await _ui_edit(query, *_scr_pnl(text), must=True)
+    if a == "pnlcard":
+        key = _ui_payload(p[0]) if p else None
+        if not key:
+            return await _ui_edit(
+                query, "That Share card button expired. Open PnL again.",
+                [[_btn("💰 PnL", "pnl")], _nav(back=("settings",))])
+        png, text = await asyncio.to_thread(_pnl_card_for_key, key)
+        if png:
+            import io as _io
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=_io.BytesIO(png), caption=text)
+            return await _ui_edit(
+                query, "🖼 PnL card sent above -- long-press it to share.",
+                [[_btn("💰 PnL", "pnl")], _nav(back=("settings",))])
+        return await _ui_edit(query, H(text),
+                              [[_btn("💰 PnL", "pnl")],
+                               _nav(back=("settings",))])
+    if a == "pnlpage":
+        snap = _ui_payload(p[0]) if p else None
+        if not snap or snap.get("kind") != "pnl_list":
+            return await _ui_edit(
+                query, "That PnL list expired. Open PnL again.",
+                [[_btn("💰 PnL", "pnl")], _nav(back=("settings",))])
+        page = int(p[1]) if len(p) > 1 and str(p[1]).isdigit() else 0
+        return await _ui_edit(
+            query, *_scr_pnl(snap.get("text") or "", page=page,
+                             snap_tok=p[0]), must=True)
+    if a == "pnlsearch":
+        context.user_data["awaiting"] = ("pnl_search",
+                                         {"ts": time.monotonic()})
+        return await _ui_edit(
+            query,
+            "🔍 Send part of a collection name, a contract "
+            "address, or paste an OpenSea collection/item link.\n\n"
+            "Send /cancel to back out.",
+            [[_btn("✖ Cancel search", "pnl")],
+             _nav(back=("settings",))])
+    if a == "watchref":
+        info = _ui_payload(p[0]) if p else None
+        if not info or not info.get("contract") or not info.get("chain"):
+            return await _ui_edit(query, *_scr_floorwatch(
+                "That watch button expired."))
+        context.user_data["awaiting"] = ("watchfloor_price", dict(info))
+        return await _ui_edit(
+            query,
+            f"👁 Watch <b>{H(str(info.get('name') or info.get('slug') or 'collection'))}</b> "
+            f"on {H(_chain_name(info.get('chain')))} -- send the "
+            f"target floor price in ETH (e.g. 0.05). I ping once "
+            f"the floor crosses up through it.\n\n"
+            f"Send /cancel to back out.",
+            [_nav(back=("fw",))])
     if a == "listings":
-        return await _ui_edit(query, *_scr_settings("Listings", _listings_text()), must=True)
+        return await _ui_edit(query, *_scr_listings(), must=True)
+    if a == "listpage":
+        page = int(p[0]) if p and str(p[0]).isdigit() else 0
+        return await _ui_edit(query, *_scr_listings(page=page),
+                              must=True)
+    if a == "listsearch":
+        context.user_data["awaiting"] = ("listings_search",
+                                         {"ts": time.monotonic()})
+        return await _ui_edit(
+            query,
+            "🔍 Send part of a name, a contract, or paste an "
+            "OpenSea link to search your listings.\n\n"
+            "Send /cancel to back out.",
+            [[_btn("✖ Cancel search", "listings")],
+             _nav(back=("settings",))])
     if a == "mcd":
         context.user_data["awaiting"] = ("mintcalldata", None)
         return await _ui_edit(
@@ -23482,7 +24347,7 @@ async def _ui_dispatch(update, context, query, a, p):
         context.user_data["awaiting"] = ("watchfloor", None)
         return await _ui_edit(
             query,
-            "Send: <code>&lt;contract&gt; &lt;price_eth&gt; [chain]</code>\n\n"
+            "Send: <code>&lt;contract or OpenSea link&gt; &lt;price_eth&gt; [chain]</code>\n\n"
             "Same syntax as /watchfloor (default chain ethereum). "
             "Send /cancel to back out.",
             [_nav(back=("fw",))])
@@ -23490,7 +24355,7 @@ async def _ui_dispatch(update, context, query, a, p):
         context.user_data["awaiting"] = ("unwatchfloor", None)
         return await _ui_edit(
             query,
-            "Send: <code>&lt;contract&gt; [chain]</code>\n\n"
+            "Send: <code>&lt;contract or OpenSea link&gt; [chain]</code>\n\n"
             "Same syntax as /unwatchfloor (default chain ethereum). "
             "Send /cancel to back out.",
             [_nav(back=("fw",))])
@@ -23686,6 +24551,37 @@ async def _ui_dispatch(update, context, query, a, p):
             _sell_holdings_for_wallet, w["address"], i)
         return await _ui_edit(
             query, *_scr_sell_holdings(items, notes, i), must=True)
+    if a in ("holdpage", "holdsearch", "sellpage", "sellsearch"):
+        snap = _ui_payload(p[0]) if p else None
+        want = "hold_list" if a.startswith("hold") else "sell_list"
+        if not snap or snap.get("kind") != want:
+            return await _ui_edit(
+                query, "That list expired. Reopen it and try again.",
+                [[_btn("🖼 NFTs held", "hold", "all"),
+                  _btn("🏷 Sell", "sell")], _nav()])
+        if a in ("holdsearch", "sellsearch"):
+            kind = "hold_search" if a == "holdsearch" else "sell_search"
+            context.user_data["awaiting"] = (
+                kind, {"tok": p[0], "ts": time.monotonic()})
+            back = ("holdpage", p[0], 0) if a == "holdsearch" \
+                else ("sellpage", p[0], 0)
+            return await _ui_edit(
+                query,
+                "🔍 Send part of a name, a contract, a token id, "
+                "or paste an OpenSea collection/item link.\n\n"
+                "Send /cancel to back out.",
+                [[_btn("✖ Cancel search", *back)], _nav()])
+        page = int(p[1]) if len(p) > 1 and str(p[1]).isdigit() else 0
+        if a == "holdpage":
+            return await _ui_edit(
+                query, *_scr_hold(snap["items"], snap["notes"],
+                                  snap["scope"], snap["label"],
+                                  page=page, snap_tok=p[0]),
+                must=True)
+        return await _ui_edit(
+            query, *_scr_sell_holdings(snap["items"], snap["notes"],
+                                       snap["wallet_no"], page=page,
+                                       snap_tok=p[0]), must=True)
     if a == "sellitem":
         payload = _ui_payload(p[0]) if p else None
         if payload is None:
@@ -23786,6 +24682,67 @@ async def _ui_dispatch(update, context, query, a, p):
     return await _ui_edit(query, *_scr_home("That button is from an older version."))
 
 
+async def _search_command_escape(update, context):
+    """(v2.44.0) A /command during a search prompt cancels the
+    search; the command itself still runs (separate handler
+    group, no propagation stop)."""
+    try:
+        pend = (context.user_data or {}).get("awaiting")
+        if pend and pend[0] in SEARCH_KINDS:
+            context.user_data.pop("awaiting", None)
+    except Exception:
+        pass
+
+
+async def _search_text_reply(update, context, kind, extra, text):
+    """(v2.44.0) One typed search across PnL / Sell / held /
+    listings. Accepts name text, raw contract, or a pasted
+    OpenSea collection/item/assets link. Unknown slug/contract
+    resolves via OpenSea and offers view/watch instead of a
+    dead end. Sync reads run in a thread."""
+    bot, chat_id = context.bot, _chat_id_of(update)
+    if kind == "pnl_search":
+        items = _pnl_items_sorted()
+        matches, ref, total = _search_pnl_collections(items, text)
+        if matches:
+            await _ui_send(bot, chat_id,
+                           *_scr_pnl_search(matches, total, text))
+            return
+        if ref["kind"] in ("slug", "item", "contract"):
+            info = await asyncio.to_thread(_resolve_unknown_ref, ref)
+            if info:
+                await _ui_send(bot, chat_id,
+                               *_scr_unknown_ref(info, "PnL"))
+                return
+        await _ui_send(bot, chat_id, *_scr_pnl_search([], 0, text))
+        return
+    if kind == "listings_search":
+        await _ui_send(bot, chat_id, *_scr_listings(query=text))
+        return
+    tok = (extra or {}).get("tok")
+    snap = _ui_payload(tok) if tok else None
+    if not snap:
+        await update.message.reply_text(
+            "That list expired. Reopen it and search again.")
+        return
+    matches, ref, _total = _search_items(snap["items"], text)
+    if not matches and ref["kind"] in ("slug", "item", "contract"):
+        info = await asyncio.to_thread(_resolve_unknown_ref, ref)
+        if info:
+            where = ("Sell holdings" if kind == "sell_search"
+                     else "held NFTs")
+            await _ui_send(bot, chat_id,
+                           *_scr_unknown_ref(info, where))
+            return
+    if kind == "sell_search":
+        await _ui_send(bot, chat_id, *_scr_sell_holdings(
+            matches, [], snap["wallet_no"], snap_tok=tok, query=text))
+    else:
+        await _ui_send(bot, chat_id, *_scr_hold(
+            matches, [], snap["scope"], snap["label"],
+            snap_tok=tok, query=text))
+
+
 async def _awaiting_text_router(update, context):
     """Captures the next free-text message after certain hub buttons
     asked for one (Copy mint's Add wallet, a wallet's Rename, raw
@@ -23805,6 +24762,11 @@ async def _awaiting_text_router(update, context):
         return
     text = (update.message.text or "").strip()
     context.user_data.pop("awaiting", None)
+    # (v2.44.0) Search prompts expire after 5 minutes so a stale
+    # prompt never swallows unrelated text later.
+    if pending[0] in SEARCH_KINDS and isinstance(pending[1], dict) \
+            and time.monotonic() - pending[1].get("ts", 0) > 300:
+        return
     if text.lower() in ("/cancel", "cancel"):
         await update.message.reply_text("Cancelled.")
         return
@@ -23872,6 +24834,25 @@ async def _awaiting_text_router(update, context):
     if kind == "unwatchfloor":
         context.args = text.split()
         await cmd_unwatchfloor(update, context)
+        return
+    if kind in SEARCH_KINDS:
+        await _search_text_reply(update, context, kind, extra, text)
+        return
+    if kind == "watchfloor_price":
+        info = extra or {}
+        try:
+            price = Decimal(text)
+            if price <= 0:
+                raise ValueError
+        except Exception:
+            await update.message.reply_text(
+                "That price did not parse. Tap 👁 Watch floor and "
+                "try again, e.g. 0.05")
+            return
+        _ok, msg = _floorwatch_add(
+            info.get("contract"), info.get("chain"),
+            int(Web3.to_wei(price, "ether")))
+        await update.message.reply_text(msg)
         return
     if kind == "rename":
         wallet_no = extra
@@ -23966,6 +24947,97 @@ def _short_failure_reason(text):
     return short[:60] + ("…" if len(short) > 60 else "")
 
 
+
+def _fire_result_plain(job, jid, states, cfg, any_minted):
+    """The fire result as plain text (v2.42.1): the fallback sent
+    when the HTML result cannot be delivered. Same markers as
+    _fire_result_html -- ✅ headline and per minted wallet, ❌ on
+    failure, 👯 on the copied-from line, ⏭ on skips -- so the
+    fallback reads the same at a glance instead of looking like a
+    different, plainer bot. Pure over its inputs."""
+    headline = "MINTED" if any_minted else "FAILED"
+    head = "✅" if any_minted else "❌"
+    name = job.get("name")
+    if job.get("copy_source"):
+        name = job.get("copy_collection_name") or name
+    name_txt = f" ({name})" if name else ""
+    quiet_lines = []
+    for st in states:
+        label = st.get("label") or f"wallet {st.get('wi')}"
+        short = st.get("short") or ""
+        where = f"{label} ({short})" if short else str(label)
+        if st.get("skip_reason"):
+            quiet_lines.append(f"⏭ {where}: {st['skip_reason']}")
+        elif st.get("minted"):
+            ids_txt = (", ".join(f"#{t}" for t in st["token_ids"])
+                       if st.get("token_ids") else
+                       (f"#{st['token_id']}"
+                        if st.get("token_id") is not None else "minted"))
+            line = f"✅ {where}: MINTED {ids_txt}"
+            tx = st.get("tx_hash") or ""
+            if tx:
+                line += f" tx {tx}"
+                if cfg.get("explorer"):
+                    line += f" ({cfg['explorer']}/tx/{tx})"
+            quiet_lines.append(line)
+        else:
+            reason = _short_failure_reason(st.get("last_error"))
+            if st.get("pending_note"):
+                reason += " (may still be pending, check the explorer)"
+            quiet_lines.append(f"❌ {where}: FAILED, {reason}")
+    _copy_line = ""
+    if job.get("copy_source"):
+        cname = (job.get("copy_collection_name") or job.get("name")
+                 or "Unknown collection")
+        caddr = job.get("contract") or ""
+        _copy_line = (f"\n👯 Copied from {_copy_label(job['copy_source'])} — "
+                     f"{cname} · {caddr}")
+        if job.get("copy_unfunded_skipped"):
+            _copy_line += ("\n⏭ Skipped (no gas on this chain): "
+                          + ", ".join(job["copy_unfunded_skipped"]))
+    early_line = ""
+    if job.get("fired_early_secs"):
+        early_line = (f"\n⏰ Fired {int(job['fired_early_secs'])}s early "
+                      f"— stage opened early")
+    return (f"{head} Job #{jid}{name_txt} {headline}:\n\n"
+            + "\n".join(quiet_lines) + _copy_line + early_line)
+
+
+def _fire_result_fallback_rows(job, jid, states, cfg, any_minted):
+    """Buttons for the plain-text fire result (v2.42.1), mirroring
+    _fire_result_html's rows: View tx per minted wallet, Show
+    details when there is detail to show, Re-arm on failure, and
+    Mint more / Mute collection on copy jobs. Used when the HTML
+    build itself failed, so its rows never existed; when the HTML
+    was built but the send failed, run_job reuses those rows
+    directly. Pure over its inputs."""
+    minted = [st for st in states if st.get("minted")]
+    url_btns = []
+    for st in states:
+        tx = st.get("tx_hash") or ""
+        if st.get("minted") and tx and cfg.get("explorer"):
+            url_btns.append(InlineKeyboardButton(
+                f"🔎 tx {st.get('wi')}" if len(minted) > 1 else "🔎 View tx",
+                url=f"{cfg['explorer']}/tx/{tx}"))
+    rows = _grid(url_btns[:4], per_row=2)
+    if (job.get("fire_stages_lines") or job.get("rpc_result_lines")
+            or job.get("fire_metrics") or job.get("block_ts_minus_start")):
+        rows.append([InlineKeyboardButton(
+            "📋 Show details", callback_data=f"details:{jid}:show")])
+    if not any_minted:
+        rows.append([InlineKeyboardButton(
+            "🔁 Re-arm this job", callback_data=f"rearm:{jid}")])
+    if job.get("copy_source"):
+        copy_row = []
+        if any_minted:
+            copy_row.append(InlineKeyboardButton(
+                "➕ Mint more", callback_data=f"mintmore:{jid}"))
+        copy_row.append(InlineKeyboardButton(
+            "🔕 Mute collection", callback_data=f"copymute:{jid}"))
+        rows.append(copy_row)
+    return rows
+
+
 def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_details=False):
     """The fire result as HTML: bold headline, one line per wallet
     (job number, project name, wallet, token id, tx hash, explorer
@@ -24013,7 +25085,7 @@ def _fire_result_html(job, jid, states, cfg, any_minted, debug_lines, show_detai
         _cname = (job.get("copy_collection_name") or job.get("name")
                   or "Unknown collection")
         _caddr = job.get("contract") or ""
-        lines.append(f"👯 Copied from {_copy_label(job['copy_source'])} — "
+        lines.append(f"👯 Copied from {H(_copy_label(job['copy_source']))} — "
                      f"{H(str(_cname))} · <code>{H(str(_caddr))}</code>")
         # (v2.40.0) Selected wallets skipped pre-fire for gas: one
         # line, not a failure line each.
@@ -25542,19 +26614,30 @@ def _floorwatch_parse_watch_args(args):
     in this file already follows (_parse_wallet_picks,
     _resolve_check_target-style). A chain with no OpenSea floor
     mapping is refused here too, before anything is saved."""
-    usage = "Usage: /watchfloor <contract> <price_eth> [chain]  (default chain ethereum)"
+    usage = ("Usage: /watchfloor <contract|opensea link> <price_eth> "
+             "[chain]  (default chain ethereum)")
     if len(args) < 2:
         return None, None, None, usage
     contract = args[0]
+    ref_chain = None
+    # (v2.44.0) Pasted OpenSea item/assets link carries contract +
+    # chain; a collection slug link is resolved by the caller
+    # (network) before this pure parser runs.
+    _ref_fn = globals().get("_parse_nft_ref")
+    if _ref_fn is not None:
+        _ref = _ref_fn(contract)
+        if _ref.get("contract"):
+            contract, ref_chain = _ref["contract"], _ref.get("chain")
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
-        return None, None, None, "Bad contract address (need a 0x address, 40 hex chars).\n\n" + usage
+        return None, None, None, "Bad contract address (need a 0x address, 40 hex chars, or an OpenSea link).\n\n" + usage
     try:
         price_eth = Decimal(args[1])
         if price_eth <= 0:
             raise ValueError
     except Exception:
         return None, None, None, "Price must be a positive number.\n\n" + usage
-    chain_key = (args[2].lower() if len(args) > 2 else "ethereum")
+    chain_key = (args[2].lower() if len(args) > 2
+                 else (ref_chain or "ethereum"))
     if chain_key not in CHAINS:
         return None, None, None, f"Unknown chain '{chain_key}'.\n\n" + usage
     api_chain = (OPENSEA_API_CHAINS.get(chain_key) or {}).get("opensea_api_chain")
@@ -25570,7 +26653,20 @@ async def cmd_watchfloor(update: Update, context: ContextTypes.DEFAULT_TYPE):
     input is rejected with a usage message, never stored."""
     if not await _owner_only(update):
         return
-    contract, chain_key, target_wei, err = _floorwatch_parse_watch_args(list(context.args or []))
+    args = list(context.args or [])
+    if args:
+        ref = _parse_nft_ref(args[0])
+        if ref["kind"] == "slug":
+            info = await asyncio.to_thread(_resolve_unknown_ref, ref)
+            if not info or not info.get("contract"):
+                await update.message.reply_text(
+                    "Could not resolve that OpenSea collection link "
+                    "to a contract. Paste the contract instead.")
+                return
+            args = [info["contract"]] + args[1:]
+            if len(args) < 3 and info.get("chain"):
+                args.append(info["chain"])
+    contract, chain_key, target_wei, err = _floorwatch_parse_watch_args(args)
     if err:
         await update.message.reply_text(err)
         return
@@ -25587,10 +26683,22 @@ async def cmd_unwatchfloor(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: /unwatchfloor <contract> [chain]  (see /watchlist)")
         return
     contract = args[0]
+    ref = _parse_nft_ref(contract)
+    ref_chain = None
+    if ref["kind"] == "slug":
+        info = await asyncio.to_thread(_resolve_unknown_ref, ref)
+        if not info or not info.get("contract"):
+            await update.message.reply_text(
+                "Could not resolve that OpenSea collection link.")
+            return
+        contract, ref_chain = info["contract"], info.get("chain")
+    elif ref.get("contract"):
+        contract, ref_chain = ref["contract"], ref.get("chain")
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", contract):
-        await update.message.reply_text("Bad contract address (need a 0x address, 40 hex chars).")
+        await update.message.reply_text("Bad contract address (need a 0x address, 40 hex chars, or an OpenSea link).")
         return
-    chain_key = (args[1].lower() if len(args) > 1 else "ethereum")
+    chain_key = (args[1].lower() if len(args) > 1
+                 else (ref_chain or "ethereum"))
     if chain_key not in CHAINS:
         await update.message.reply_text(f"Unknown chain '{chain_key}'.")
         return
@@ -26743,6 +27851,7 @@ def _build_app():
     app.add_handler(CommandHandler("sell", cmd_sell))
     # (v2.30.0)
     app.add_handler(CommandHandler("pnl", cmd_pnl))
+    app.add_handler(CommandHandler("pnlcard", cmd_pnlcard))
     # (v2.20.0)
     app.add_handler(CommandHandler("mintcalldata", cmd_mintcalldata))
     app.add_handler(CommandHandler("wlcheck", cmd_wlcheck))
@@ -26826,6 +27935,8 @@ def _build_app():
     # group so it never competes with the conversation handler
     # above for the same update, and no-ops when nothing is
     # pending.
+    app.add_handler(MessageHandler(filters.COMMAND,
+                                   _search_command_escape), group=-1)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
                                    _awaiting_text_router), group=1)
 

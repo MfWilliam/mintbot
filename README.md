@@ -1,4 +1,4 @@
-# MintBot v2.42.0 — your personal FCFS minting bot
+# MintBot v2.44.0 — your personal FCFS minting bot
 
 You tell it a mint over Telegram, it prepares the transaction ahead of
 time, then submits it directly when the mint opens. No browser clicking
@@ -252,6 +252,35 @@ main wallet (like the Unicorn sale) is not included; `/pnl` says so
 in a permanent footnote. An OpenSea fetch failure fails the whole
 command with a plain line ("OpenSea sales check failed, try again"),
 never a half-filled table, never a crash.
+
+**Search + pagination (v2.44.0).** PnL, Sell holdings, NFTs held, and Listings now page through everything (Prev/Next) and have a **Search** button: type part of a name, a contract address, a token id, or paste an OpenSea collection/item link. A pasted link or contract that is not in your lists resolves on OpenSea and offers Open-on-OpenSea / Watch floor instead of a dead end. `/watchfloor` and `/unwatchfloor` also accept an OpenSea link instead of a contract.
+
+**PnL share card (v2.43.0).** Settings → **PnL** now has a
+**Share card** button per collection (top 10 by minted count;
+`/pnlcard <name>` typed fallback for the rest). It renders a
+1080x1080 PNG -- collection, chain, big PNL, %, minted/holding/sold
+-- and sends it as a photo to share. Variants: profit = green,
+loss = red, breakeven/still holding = yellow. Background files in
+the bot folder: `pnl_bg_profit.jpg`, `pnl_bg_loss.jpg`,
+`pnl_bg_neutral.jpg` override per variant; `pnl_bg.jpg` is the
+bundled default (Cook Note pixel art); delete it for a plain dark
+gradient. Needs Pillow (in requirements.txt); without it the bot
+says so in text instead of crashing. USD approx only for dollar
+stables; ETH profit shows no USD guess.
+
+**Copy-skip naming (v2.42.2).** When a copy is skipped because no
+selected copy wallet can cover gas, the message now names the
+collection and links its OpenSea page instead of showing only a
+truncated contract; on a lookup miss it shows the full contract.
+This also fixes the collection-name lookup itself, which read the
+OpenSea API chain slug from the wrong table and silently never
+worked.
+
+**Result fallback (v2.42.1).** If the formatted (HTML) mint result
+cannot be delivered, the plain-text fallback now carries the same
+✅/❌/👯 markers and the same buttons (View tx, Mint more, Mute
+collection, Re-arm) instead of arriving bare, and job messages no
+longer spawn explorer link-preview cards.
 
 **Sell (v2.41.0).** Tap **Sell** on the home screen (or `/sell`):
 pick a wallet, tap an NFT it holds (this bot's mints merged with
